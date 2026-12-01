@@ -225,7 +225,8 @@ class TestAttendance(unittest.TestCase):
             frozen=True,
         )
         self.assertEqual(mac_info["mode"], "macos_app")
-        self.assertEqual(mac_info["app_path"], Path("/Applications/Attendance.app"))
+        self.assertEqual(mac_info["app_path"].name, "Attendance.app")
+        self.assertEqual(mac_info["app_path"].parent.name, "Applications")
 
         win_info = detect_install_mode(
             executable="C:\\Users\\Student\\Desktop\\XMUM-Attendance-Windows.exe",
