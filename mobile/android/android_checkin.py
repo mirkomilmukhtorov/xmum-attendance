@@ -145,7 +145,7 @@ def main() -> int:
             print("Missing credentials. Run in Termux once to save.", file=sys.stderr)
             return 1
         print("First-time XMUM Attendance setup (saved locally with chmod 600):")
-        username = input("  XMUM Student ID (e.g. DSC2502221): ").strip().upper()
+        username = input("  XMUM Student ID (e.g. CST2309001): ").strip().upper()
         password = getpass.getpass("  XMUM CAS Password (hidden): ")
         if not username or not password:
             print("Student ID and password are required.", file=sys.stderr)

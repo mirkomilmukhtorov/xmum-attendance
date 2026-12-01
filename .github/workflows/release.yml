@@ -42,6 +42,7 @@ jobs:
             --name "XMUM-Attendance-Windows" `
             --icon "assets/icon.ico" `
             --add-data "assets/icon.png;assets" `
+            --add-data "assets/icon-52.png;assets" `
             --add-data "assets/icon.ico;assets" `
             --collect-data certifi `
             app_entry.py
@@ -67,8 +68,10 @@ jobs:
             --name "Attendance" \
             --icon "assets/icon.icns" \
             --add-data "assets/icon.png:assets" \
+            --add-data "assets/icon-52.png:assets" \
             --collect-data certifi \
             app_entry.py
+          codesign --force --deep --sign - "dist/Attendance.app"
           mkdir -p dmg_stage
           cp -R "dist/Attendance.app" dmg_stage/
           ln -s /Applications dmg_stage/Applications

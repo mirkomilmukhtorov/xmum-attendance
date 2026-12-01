@@ -21,6 +21,13 @@ from xmum_attendance.client import (
     run_attendance_checkin,
 )
 from xmum_attendance.credentials import clear_credentials, load_credentials, save_credentials
+from xmum_attendance.updater import (
+    check_for_update,
+    detect_install_mode,
+    is_allowed_download_url,
+    is_newer_version,
+    parse_version,
+)
 from xmum_attendance.wifi import (
     ensure_campus_wifi,
     is_campus_ip,
@@ -73,18 +80,18 @@ class TestAttendance(unittest.TestCase):
                 return 302, {"location": "http://acad.xmu.edu.my/#/index"}, b""
             if "/pc/tryLoginUserInfo" in url:
                 tr.cookies["Authorization"] = "jwt-abc"
-                return 200, {}, json.dumps({"data": {"userId": "DSC2502221", "userName": "MIRKO"}}).encode()
+                return 200, {}, json.dumps({"data": {"userId": "CST2309001", "userName": "STUDENT"}}).encode()
             raise AssertionError(url)
 
-        sess = login_cas_http("dsc2502221", "SecretPassword123", transport=FakeTransport(ok_handler))
+        sess = login_cas_http("cst2309001", "SecretPassword123", transport=FakeTransport(ok_handler))
         self.assertEqual(sess["auth_token"], "jwt-abc")
-        self.assertEqual(sess["extra_headers"]["loginuserid"], "DSC2502221")
+        self.assertEqual(sess["extra_headers"]["loginuserid"], "CST2309001")
 
         def bad_handler(url, method, headers, data, tr):
             return 200, {}, json.dumps({"data": {"code": "PASSERROR"}}).encode()
 
         with self.assertRaises(AuthError):
-            login_cas_http("dsc2502221", "wrong", transport=FakeTransport(bad_handler))
+            login_cas_http("cst2309001", "wrong", transport=FakeTransport(bad_handler))
 
     def test_run_attendance_checkin_submits_and_verifies(self):
         state = {"signed": False, "submits": 0}
@@ -119,13 +126,13 @@ class TestAttendance(unittest.TestCase):
 
         sess = {"transport": FakeTransport(handler), "auth_token": "jwt", "extra_headers": {}}
         now = dt.datetime(2026, 12, 1, 10, 15, tzinfo=dt.timezone(dt.timedelta(hours=8)))
-        res = run_attendance_checkin("DSC2502221", "p", code="4567", login_fn=lambda u, p: sess, now=now)
+        res = run_attendance_checkin("CST2309001", "p", code="4567", login_fn=lambda u, p: sess, now=now)
         self.assertEqual(res["status"], "signed_in")
         self.assertEqual(state["submits"], 1)
         self.assertTrue(res["results"][0]["verified"])
 
         # Re-run now sees already_signed_in with 0 submits
-        res2 = run_attendance_checkin("DSC2502221", "p", login_fn=lambda u, p: sess, now=now)
+        res2 = run_attendance_checkin("CST2309001", "p", login_fn=lambda u, p: sess, now=now)
         self.assertEqual(res2["status"], "already_signed_in")
         self.assertEqual(state["submits"], 1)
 
@@ -175,9 +182,9 @@ class TestAttendance(unittest.TestCase):
     def test_posix_credentials_save_load_clear(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / ".xmum-attendance.env"
-            save_credentials("dsc2502221", "My#Pass!1", platform="darwin", posix_path=p)
+            save_credentials("cst2309001", "My#Pass!1", platform="darwin", posix_path=p)
             u, pw = load_credentials(env={}, platform="darwin", posix_path=p)
-            self.assertEqual(u, "DSC2502221")
+            self.assertEqual(u, "CST2309001")
             self.assertEqual(pw, "My#Pass!1")
             if os.name == "posix":
                 self.assertEqual(os.stat(p).st_mode & 0o777, 0o600)
@@ -197,6 +204,69 @@ class TestAttendance(unittest.TestCase):
         self.assertTrue(ios_js.is_file())
         if shutil.which("node"):
             subprocess.run(["node", "--check", str(ios_js)], check=True)
+
+        self.assertTrue((root / "assets" / "icon-52.png").is_file())
+
+    def test_updater_versions_urls_install_modes_and_check(self):
+        self.assertEqual(parse_version("v1.1.0"), (1, 1, 0))
+        self.assertEqual(parse_version("1.2.3-rc1"), (1, 2, 3))
+        self.assertTrue(is_newer_version("v1.2.0", "1.1.0"))
+        self.assertFalse(is_newer_version("v1.1.0", "1.1.0"))
+        self.assertFalse(is_newer_version("v1.0.9", "1.1.0"))
+
+        self.assertTrue(is_allowed_download_url("https://github.com/mirkomilmukhtorov/xmum-attendance/releases/download/v1.1.0/XMUM-Attendance-macOS.dmg"))
+        self.assertTrue(is_allowed_download_url("https://objects.githubusercontent.com/some/file.dmg"))
+        self.assertFalse(is_allowed_download_url("http://github.com/test.dmg"))
+        self.assertFalse(is_allowed_download_url("https://evil.example.com/test.dmg"))
+
+        mac_info = detect_install_mode(
+            executable="/Applications/Attendance.app/Contents/MacOS/Attendance",
+            platform="darwin",
+            frozen=True,
+        )
+        self.assertEqual(mac_info["mode"], "macos_app")
+        self.assertEqual(mac_info["app_path"], Path("/Applications/Attendance.app"))
+
+        win_info = detect_install_mode(
+            executable="C:\\Users\\Student\\Desktop\\XMUM-Attendance-Windows.exe",
+            platform="win32",
+            frozen=True,
+        )
+        self.assertEqual(win_info["mode"], "windows_exe")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            git_dir = Path(tmp) / ".git"
+            git_dir.mkdir()
+            git_info = detect_install_mode(frozen=False, pkg_dir=Path(tmp))
+            self.assertEqual(git_info["mode"], "git_checkout")
+
+        payload = {
+            "tag_name": "v1.2.0",
+            "html_url": "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/tag/v1.2.0",
+            "body": "Bug fixes",
+            "assets": [
+                {
+                    "name": "XMUM-Attendance-macOS.dmg",
+                    "browser_download_url": "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/download/v1.2.0/XMUM-Attendance-macOS.dmg",
+                },
+                {
+                    "name": "XMUM-Attendance-Windows.exe",
+                    "browser_download_url": "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/download/v1.2.0/XMUM-Attendance-Windows.exe",
+                },
+            ],
+        }
+        upd = check_for_update("1.1.0", platform="darwin", fetch_fn=lambda u, h, t: (200, json.dumps(payload).encode()))
+        self.assertIsNotNone(upd)
+        self.assertEqual(upd["version"], "1.2.0")
+        self.assertEqual(upd["asset_name"], "XMUM-Attendance-macOS.dmg")
+
+        same = check_for_update("1.2.0", platform="darwin", fetch_fn=lambda u, h, t: (200, json.dumps(payload).encode()))
+        self.assertIsNone(same)
+
+        def boom(u, h, t):
+            raise RuntimeError("offline")
+
+        self.assertIsNone(check_for_update("1.1.0", platform="darwin", fetch_fn=boom))
 
 
 if __name__ == "__main__":

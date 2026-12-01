@@ -30,18 +30,21 @@ This app runs **directly on your own laptop or phone** in the classroom:
 
 1. Download **`XMUM-Attendance-Windows.exe`** from the [**Latest Release**](https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest).
 2. Double-click it *(if Windows SmartScreen shows "Windows protected your PC" because the open-source binary isn't EV-signed, click **More info → Run anyway** once)*.
-3. Enter your XMUM Student ID (`DSC...`) and CAS password once (encrypted with **Windows DPAPI**).
-4. Pin it to your Desktop or Taskbar. In class, click once — it auto-connects to `Student` / `Student-5G` and checks you in.
+3. Enter your XMUM Student ID (`e.g. CST2309001`) and CAS password once (encrypted with **Windows DPAPI**).
+4. Pin it to your Desktop or Taskbar. In class, click once — it auto-connects to `Student` / `Student-5G` and checks you in. Includes built-in **1-click auto-updates** starting from `v1.1.0`.
 
 ---
 
 ### macOS (Apple Silicon & Intel, macOS 12+)
 
-**Recommended (zero Gatekeeper warning — installs `Attendance.app` onto your Desktop):**
+**Recommended (zero Gatekeeper warning — installs `Attendance.app` onto your Desktop and auto-updates via `git pull`):**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/installers/install-mac.sh | bash
 ```
-Or download `XMUM-Attendance-macOS.dmg` from [**Releases**](https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest), open it, and drag `Attendance.app` to `Applications`. *(If macOS says an unsigned downloaded app can't be opened, run `xattr -cr /Applications/Attendance.app` once.)*
+Or download `XMUM-Attendance-macOS.dmg` from [**Releases**](https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest), open it, and drag `Attendance.app` to `Applications`. Starting from `v1.1.0`, the app checks GitHub Releases automatically and lets you install future updates in 1 click.
+
+> **Why does macOS say `"Attendance" Not Opened` / Unverified Developer for the `.dmg`?**  
+> Apple Gatekeeper warns on any app downloaded in a browser unless it is signed & notarized with a paid \$99/year Apple Developer ID certificate. Open-source builds use free ad-hoc signing instead. To allow it once: open **System Settings → Privacy & Security → Open Anyway**, run `xattr -cr /Applications/Attendance.app` in Terminal, or use the `install-mac.sh` command above.
 
 ---
 

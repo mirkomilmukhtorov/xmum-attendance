@@ -513,7 +513,7 @@ async function promptCredentials(existingUser = "") {
   const alert = new Alert();
   alert.title = "XMUM Attendance Setup";
   alert.message = "Credentials are saved securely in iOS Keychain on this device only.";
-  alert.addTextField("XMUM Student ID (e.g. DSC2502221)", existingUser);
+  alert.addTextField("XMUM Student ID (e.g. CST2309001)", existingUser);
   alert.addSecureTextField("CAS Password", "");
   alert.addAction("Save");
   alert.addCancelAction("Cancel");
