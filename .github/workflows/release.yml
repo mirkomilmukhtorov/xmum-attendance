@@ -1,0 +1,97 @@
+name: Test, Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-14]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+  build-windows:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install PyInstaller & certifi
+        run: python -m pip install --upgrade pip pyinstaller certifi
+      - name: Build Windows 10/11 EXE
+        run: |
+          pyinstaller --noconfirm --clean --onefile --windowed `
+            --name "XMUM-Attendance-Windows" `
+            --icon "assets/icon.ico" `
+            --add-data "assets/icon.png;assets" `
+            --add-data "assets/icon.ico;assets" `
+            --collect-data certifi `
+            app_entry.py
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: XMUM-Attendance-Windows
+          path: dist/XMUM-Attendance-Windows.exe
+
+  build-macos:
+    needs: test
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install PyInstaller & certifi
+        run: python3 -m pip install --upgrade pip pyinstaller certifi
+      - name: Build macOS Attendance.app
+        run: |
+          pyinstaller --noconfirm --clean --windowed \
+            --name "Attendance" \
+            --icon "assets/icon.icns" \
+            --add-data "assets/icon.png:assets" \
+            --collect-data certifi \
+            app_entry.py
+          ditto -c -k --sequesterRsrc --keepParent "dist/Attendance.app" "dist/XMUM-Attendance-macOS-AppleSilicon.zip"
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: XMUM-Attendance-macOS-AppleSilicon
+          path: dist/XMUM-Attendance-macOS-AppleSilicon.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/XMUM-Attendance-Windows/XMUM-Attendance-Windows.exe
+            release-assets/XMUM-Attendance-macOS-AppleSilicon/XMUM-Attendance-macOS-AppleSilicon.zip
+            mobile/ios/XMUM-Attendance-Scriptable.js
+            mobile/android/android_checkin.py
+            assets/icon.png

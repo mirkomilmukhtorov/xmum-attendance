@@ -1,0 +1,203 @@
+"""Comprehensive unit tests for XMUM Attendance (Windows 10/11, macOS, iOS, Android)."""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from xmum_attendance.cas_rsa import encrypt_cas_password
+from xmum_attendance.client import (
+    AuthError,
+    get_status_code,
+    is_class_active_now,
+    is_open_for_student,
+    is_signed_in,
+    login_cas_http,
+    run_attendance_checkin,
+)
+from xmum_attendance.credentials import clear_credentials, load_credentials, save_credentials
+from xmum_attendance.wifi import (
+    ensure_campus_wifi,
+    is_campus_ip,
+    parse_windows_profiles,
+    select_student_ssid,
+)
+
+
+class FakeTransport:
+    def __init__(self, handler):
+        self.handler = handler
+        self.cookies = {}
+
+    def request(self, url, method="GET", headers=None, data=None):
+        return self.handler(url, method, headers or {}, data, self)
+
+    def get_cookie(self, name):
+        return self.cookies.get(name, "")
+
+
+class TestAttendance(unittest.TestCase):
+    def test_rsa_matches_cas_js_vectors(self):
+        self.assertEqual(encrypt_cas_password(""), "")
+        # Verified exact match with modules/academic/casRsa.js
+        expected = (
+            "13b3d46b67b4fb725c124af09718045353b5d59fad7915334c453fed372811d4"
+            "7b4e734343e381cb4e5fb19d70c77a87d4bd2d24e7398f1fdeb4fda5c67ab345"
+            "e0ab0aeb01afc5fd447e64b855ca44a5497251ce803a60924aab050c9452eeed"
+            "e217b5491f0bfb50ef6edc1b350f3ad1a73f6058f27b39a6317670c9c0dfc3ce"
+        )
+        self.assertEqual(encrypt_cas_password("SecretPassword123"), expected)
+        self.assertEqual(encrypt_cas_password("  SecretPassword123  "), expected)
+
+    def test_status_helpers_handle_attendance_and_signin_status(self):
+        self.assertEqual(get_status_code({"attendanceStatus": "", "signInStatus": "1"}), "1")
+        self.assertTrue(is_signed_in({"attendanceStatus": "", "signInStatus": "1"}))
+        self.assertFalse(is_open_for_student({"settingId": "1", "attendanceStatus": "", "signInStatus": "1"}))
+        self.assertFalse(is_open_for_student({"settingId": "1", "attendanceStatus": "2"}))
+        self.assertTrue(is_open_for_student({"settingId": "1", "attendanceStatus": "0"}))
+        self.assertTrue(is_class_active_now({"startClassTime": "10:00", "endClassTime": "12:00"}, "10:15"))
+        self.assertFalse(is_class_active_now({"startClassTime": "10:00", "endClassTime": "12:00"}, "15:00"))
+
+    def test_login_cas_http_parses_top_level_ticket_and_rejects_bad_password(self):
+        def ok_handler(url, method, headers, data, tr):
+            if "/v1/tickets" in url:
+                self.assertEqual(headers.get("loginToken"), "loginToken")
+                return 200, {}, json.dumps({"tgt": "TGT-1", "ticket": "ST-LIVE"}).encode()
+            if "/pc/shiro-cas" in url:
+                tr.cookies["customsid"] = "sid-1"
+                return 302, {"location": "http://acad.xmu.edu.my/#/index"}, b""
+            if "/pc/tryLoginUserInfo" in url:
+                tr.cookies["Authorization"] = "jwt-abc"
+                return 200, {}, json.dumps({"data": {"userId": "DSC2502221", "userName": "MIRKO"}}).encode()
+            raise AssertionError(url)
+
+        sess = login_cas_http("dsc2502221", "SecretPassword123", transport=FakeTransport(ok_handler))
+        self.assertEqual(sess["auth_token"], "jwt-abc")
+        self.assertEqual(sess["extra_headers"]["loginuserid"], "DSC2502221")
+
+        def bad_handler(url, method, headers, data, tr):
+            return 200, {}, json.dumps({"data": {"code": "PASSERROR"}}).encode()
+
+        with self.assertRaises(AuthError):
+            login_cas_http("dsc2502221", "wrong", transport=FakeTransport(bad_handler))
+
+    def test_run_attendance_checkin_submits_and_verifies(self):
+        state = {"signed": False, "submits": 0}
+
+        def handler(url, method, headers, data, tr):
+            if "selectXnXqListTy" in url:
+                return 200, {}, json.dumps({"data": [{"semester": "2026/09", "sfdqxq": "1"}]}).encode()
+            if "attendanceStudent/query/opt" in url:
+                return 200, {}, json.dumps({
+                    "data": {
+                        "records": [{
+                            "arrangeDate": "2026-12-01",
+                            "courseCode": "AIT103",
+                            "courseName": "AI Foundations",
+                            "roomName": "A1#G08",
+                            "roomNumber": "88",
+                            "startClassTime": "10:00",
+                            "endClassTime": "12:00",
+                            "settingId": "set_99",
+                            "attendanceStatus": "1" if state["signed"] else "0",
+                        }]
+                    }
+                }).encode()
+            if "updateStuAttendance" in url:
+                state["submits"] += 1
+                payload = json.loads(data.decode())
+                self.assertEqual(payload["settingId"], "set_99")
+                self.assertEqual(payload["quickResponse"], "4567")
+                state["signed"] = True
+                return 200, {}, json.dumps({"meta": {"success": True, "statusCode": 200}, "data": True}).encode()
+            raise AssertionError(url)
+
+        sess = {"transport": FakeTransport(handler), "auth_token": "jwt", "extra_headers": {}}
+        now = dt.datetime(2026, 12, 1, 10, 15, tzinfo=dt.timezone(dt.timedelta(hours=8)))
+        res = run_attendance_checkin("DSC2502221", "p", code="4567", login_fn=lambda u, p: sess, now=now)
+        self.assertEqual(res["status"], "signed_in")
+        self.assertEqual(state["submits"], 1)
+        self.assertTrue(res["results"][0]["verified"])
+
+        # Re-run now sees already_signed_in with 0 submits
+        res2 = run_attendance_checkin("DSC2502221", "p", login_fn=lambda u, p: sess, now=now)
+        self.assertEqual(res2["status"], "already_signed_in")
+        self.assertEqual(state["submits"], 1)
+
+    def test_wifi_selection_and_windows_macos_switching(self):
+        self.assertTrue(is_campus_ip("10.68.102.2"))
+        self.assertFalse(is_campus_ip("129.221.154.149"))
+
+        # Never picks Student@APU
+        self.assertEqual(select_student_ssid(["Home", "Student@APU"]), "Student")
+        self.assertEqual(select_student_ssid(["Home", "Student", "Student@APU"]), "Student")
+        self.assertEqual(select_student_ssid(["Student", "Student-5G"]), "Student-5G")
+
+        win_out = (
+            "Profiles on interface Wi-Fi:\n\n"
+            "Group policy profiles (read only)\n"
+            "---------------------------------\n"
+            "    <None>\n\n"
+            "User profiles\n"
+            "-------------\n"
+            "    All User Profile     : HomeWiFi\n"
+            "    All User Profile     : Student-5G\n"
+            "    All User Profile     : Student@APU\n"
+        )
+        self.assertEqual(parse_windows_profiles(win_out), ["HomeWiFi", "Student-5G", "Student@APU"])
+
+        # Windows auto-switch mock
+        win_cmds = []
+        lookups = iter(["129.221.154.149", "10.68.102.2"])
+
+        def mock_win_run(cmd):
+            win_cmds.append(cmd)
+            if cmd[:3] == ["netsh", "wlan", "show"]:
+                return 0, win_out, ""
+            return 0, "Connection request was completed successfully.", ""
+
+        res = ensure_campus_wifi(
+            lookup_fn=lambda _: next(lookups, "10.68.102.2"),
+            run_fn=mock_win_run,
+            sleep_fn=lambda _: None,
+            platform="win32",
+        )
+        self.assertTrue(res["switched"])
+        self.assertTrue(res["on_campus"])
+        self.assertEqual(res["ssid"], "Student-5G")
+        self.assertEqual(win_cmds[-1], ["netsh", "wlan", "connect", "name=Student-5G"])
+
+    def test_posix_credentials_save_load_clear(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / ".xmum-attendance.env"
+            save_credentials("dsc2502221", "My#Pass!1", platform="darwin", posix_path=p)
+            u, pw = load_credentials(env={}, platform="darwin", posix_path=p)
+            self.assertEqual(u, "DSC2502221")
+            self.assertEqual(pw, "My#Pass!1")
+            if os.name == "posix":
+                self.assertEqual(os.stat(p).st_mode & 0o777, 0o600)
+            clear_credentials(platform="darwin", posix_path=p)
+            self.assertEqual(load_credentials(env={}, platform="darwin", posix_path=p), ("", ""))
+
+    def test_mobile_scripts_parity_and_syntax(self):
+        root = Path(__file__).resolve().parent.parent
+        android_py = root / "mobile" / "android" / "android_checkin.py"
+        # Syntax check & RSA parity
+        ns = {}
+        exec(compile(android_py.read_text(encoding="utf-8"), str(android_py), "exec"), ns)
+        for sample in ("SecretPassword123", "My!Pass#2026"):
+            self.assertEqual(ns["encrypt_cas_password"](sample), encrypt_cas_password(sample))
+
+        ios_js = root / "mobile" / "ios" / "XMUM-Attendance-Scriptable.js"
+        self.assertTrue(ios_js.is_file())
+        if shutil.which("node"):
+            subprocess.run(["node", "--check", str(ios_js)], check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

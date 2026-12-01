@@ -1,0 +1,86 @@
+<p align="center">
+  <img src="assets/icon.png" alt="XMUM Attendance Logo" width="120" />
+</p>
+
+<h1 align="center">XMUM Attendance</h1>
+
+<p align="center">
+  <strong>1-click local classroom attendance check-in for Windows 10/11, macOS, iPhone, and Android.</strong><br/>
+  Zero browser CORS issues · 100% local credentials · Auto-switches to Campus Wi-Fi (<code>Student</code> / <code>Student-5G</code>) on Desktop.
+</p>
+
+---
+
+## Why This Exists
+
+XMUM's Academic Portal (`acad.xmu.edu.my`) verifies classroom presence by checking your device's **Campus Wi-Fi IP (`10.x.x.x`)** and blocks third-party web requests with CORS.  
+This app runs **directly on your own laptop or phone** in the classroom:
+
+- **Auto-switches Wi-Fi to `Student` / `Student-5G`** (Windows 10/11 & macOS) if you're not on campus Wi-Fi yet.
+- **Saves your CAS login once** securely on your own device (**Windows DPAPI** on Windows 10/11, **iOS Keychain** on iPhone, `chmod 600` on macOS/Android) — zero external servers, zero telemetry.
+- **Signs in & verifies** that `acad.xmu.edu.my` actually recorded your attendance (with a PIN prompt if your lecturer sets one).
+
+> **Important:** This tool only works when you are **physically in the classroom** connected to XMUM Campus Wi-Fi (`Student` / `Student-5G`). It does not spoof IPs or locations.
+
+---
+
+## Downloads & Setup
+
+### Windows 10 & Windows 11 (1-Click `.exe`)
+
+1. Download **`XMUM-Attendance-Windows.exe`** from the [**Latest Release**](https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest).
+2. Double-click it *(if Windows SmartScreen shows "Windows protected your PC" because the open-source binary isn't EV-signed, click **More info → Run anyway** once)*.
+3. Enter your XMUM Student ID (`DSC...`) and CAS password once (encrypted with **Windows DPAPI**).
+4. Pin it to your Desktop or Taskbar. In class, click once — it auto-connects to `Student` / `Student-5G` and checks you in.
+
+---
+
+### macOS (Apple Silicon & Intel, macOS 12+)
+
+**Recommended (zero Gatekeeper warning — installs `Attendance.app` onto your Desktop):**
+```bash
+curl -fsSL https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/installers/install-mac.sh | bash
+```
+Or download `XMUM-Attendance-macOS-AppleSilicon.zip` from [**Releases**](https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest). *(If macOS says an unsigned downloaded app can't be opened, run `xattr -cr ~/Downloads/Attendance.app` once.)*
+
+---
+
+### iPhone (iOS Scriptable + Apple Shortcuts)
+
+1. Install [**Scriptable**](https://apps.apple.com/app/scriptable/id1405459188) (free on the App Store).
+2. Download [`XMUM-Attendance-Scriptable.js`](mobile/ios/XMUM-Attendance-Scriptable.js) (or copy-paste it into a new Scriptable script named `XMUM Attendance`).
+3. Tap **▶** once in Scriptable to save your XMUM ID & CAS password in **iOS Keychain**.
+4. **1-Tap Home Screen icon:** Open Apple **Shortcuts** → **`+`** → **Run Script (Scriptable)** → pick `XMUM Attendance` → turn **Run In App: OFF** & **Show When Run: OFF** → **Add to Home Screen** (optional: use [`assets/icon.png`](assets/icon.png) as the icon).
+   - *Tip:* Add a **Shortcuts Automation → Wi-Fi → When I join `Student`** to auto-run when you walk into class!
+
+---
+
+### Android (Termux + Termux:Widget)
+
+1. Install **Termux** & **Termux:Widget** (from F-Droid or GitHub Releases).
+2. Open Termux and run:
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/mobile/android/install-termux.sh | bash
+   ```
+3. Add the **Termux:Widget** shortcut to your Android Home Screen and tap **XMUM Attendance** in class.
+
+---
+
+## CLI / Power Usage (Any OS)
+
+```bash
+python3 app_entry.py --cli              # Run in terminal
+python3 app_entry.py --cli --status     # View today's classes without signing in
+python3 app_entry.py --cli --code 1234  # Submit with lecturer PIN
+python3 app_entry.py --cli --reset      # Clear saved credentials
+```
+
+---
+
+## Security & Privacy
+
+- Your XMUM Student ID and password **never leave your device** except to authenticate directly with `https://cas.xmu.edu.my/lyuapServer/v1/tickets` over HTTPS (using XMUM CAS's public RSA encryption).
+- **Windows:** Password encrypted per-user with Windows DPAPI (`CryptProtectData`).
+- **iOS:** Stored in Apple **iOS Keychain**.
+- **macOS / Android:** Stored locally in `~/.xmum-attendance.env` with `chmod 600`.
+- Pure Python standard library + zero third-party runtime packages — every line is auditable in [`xmum_attendance/`](xmum_attendance/).

@@ -1,0 +1,810 @@
+// Variables used by Scriptable.
+// These must be at the very top of the file. Do not edit.
+// icon-color: deep-green; icon-glyph: check-circle;
+//
+// XMUM 1-Tap Attendance Check-In for iOS Scriptable + Apple Shortcuts
+// Runs directly on your iPhone over Campus Wi-Fi (Student / Student-5G) with iOS Keychain credentials.
+
+const CAS_BASE = "https://cas.xmu.edu.my/lyuapServer";
+const ACAD_BASE = "https://acad.xmu.edu.my";
+const SHIRO_CAS_URL = `${ACAD_BASE}/pc/shiro-cas`;
+const TRY_LOGIN_URL = `${ACAD_BASE}/pc/tryLoginUserInfo`;
+const KEY_USER = "xmum_att_user";
+const KEY_PASS = "xmum_att_pass";
+const UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+// ---- Pure JS RSA encryption matching cas.xmu.edu.my ----
+const PUBLIC_EXPONENT = "010001";
+const MODULUS =
+  "00b5eeb166e069920e80bebd1fea4829d3d1f3216f2aabe79b6c47a3c18dcee5fd22c2e7ac519cab59198ece036dcf289ea8201e2a0b9ded307f8fb704136eaeb670286f5ad44e691005ba9ea5af04ada5367cd724b5a26fdb5120cc95b6431604bd219c6b7d83a6f8f24b43918ea988a76f93c333aa5a20991493d4eb1117e7b1";
+
+function createRsaEngine() {
+  let P, W;
+  const B = 16;
+  const R = B;
+  const F = 65536;
+  const K = F >>> 1;
+  const j = F * F;
+  const z = F - 1;
+  const V = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+  const H = [0, 32768, 49152, 57344, 61440, 63488, 64512, 65024, 65280, 65408, 65472, 65504, 65520, 65528, 65532, 65534, 65535];
+  const G = [0, 1, 3, 7, 15, 31, 63, 127, 255, 511, 1023, 2047, 4095, 8191, 16383, 32767, 65535];
+  let U;
+
+  function a(e) {
+    P = e;
+    W = new Array(P);
+    for (let t = 0; t < W.length; t++) W[t] = 0;
+    U = new BigIntObj();
+    U.digits[0] = 1;
+  }
+
+  function BigIntObj(e) {
+    this.digits = typeof e === "boolean" && e === true ? null : W.slice(0);
+    this.isNeg = false;
+  }
+
+  function cloneBigInt(e) {
+    const t = new BigIntObj(true);
+    t.digits = e.digits.slice(0);
+    t.isNeg = e.isNeg;
+    return t;
+  }
+
+  function reverseStr(e) {
+    let t = "";
+    for (let n = e.length - 1; n > -1; --n) t += e.charAt(n);
+    return t;
+  }
+
+  function hexToDigit(e) {
+    return e >= 48 && e <= 57 ? e - 48 : e >= 65 && e <= 90 ? 10 + e - 65 : e >= 97 && e <= 122 ? 10 + e - 97 : 0;
+  }
+
+  function parseHexChunk(e) {
+    let t = 0;
+    const n = Math.min(e.length, 4);
+    for (let i = 0; i < n; ++i) {
+      t <<= 4;
+      t |= hexToDigit(e.charCodeAt(i));
+    }
+    return t;
+  }
+
+  function biFromHex(e) {
+    const t = new BigIntObj();
+    for (let i = e.length, idx = 0; i > 0; i -= 4, ++idx) {
+      t.digits[idx] = parseHexChunk(e.substr(Math.max(i - 4, 0), Math.min(i, 4)));
+    }
+    return t;
+  }
+
+  function biAdd(e, t) {
+    let n;
+    if (e.isNeg !== t.isNeg) {
+      t.isNeg = !t.isNeg;
+      n = biSubtract(e, t);
+      t.isNeg = !t.isNeg;
+    } else {
+      n = new BigIntObj();
+      let i = 0;
+      for (let r = 0; r < e.digits.length; ++r) {
+        const sum = e.digits[r] + t.digits[r] + i;
+        n.digits[r] = sum % F;
+        i = Number(sum >= F);
+      }
+      n.isNeg = e.isNeg;
+    }
+    return n;
+  }
+
+  function biSubtract(e, t) {
+    let n;
+    if (e.isNeg !== t.isNeg) {
+      t.isNeg = !t.isNeg;
+      n = biAdd(e, t);
+      t.isNeg = !t.isNeg;
+    } else {
+      n = new BigIntObj();
+      let i = 0;
+      for (let r = 0; r < e.digits.length; ++r) {
+        const diff = e.digits[r] - t.digits[r] + i;
+        n.digits[r] = diff % F;
+        if (n.digits[r] < 0) n.digits[r] += F;
+        i = 0 - Number(diff < 0);
+      }
+      if (i === -1) {
+        i = 0;
+        for (let r = 0; r < e.digits.length; ++r) {
+          const diff = 0 - n.digits[r] + i;
+          n.digits[r] = diff % F;
+          if (n.digits[r] < 0) n.digits[r] += F;
+          i = 0 - Number(diff < 0);
+        }
+        n.isNeg = !e.isNeg;
+      } else {
+        n.isNeg = e.isNeg;
+      }
+    }
+    return n;
+  }
+
+  function biHighIndex(e) {
+    let t = e.digits.length - 1;
+    while (t > 0 && e.digits[t] === 0) --t;
+    return t;
+  }
+
+  function biNumBits(e) {
+    const n = biHighIndex(e);
+    let d = e.digits[n];
+    const o = (n + 1) * R;
+    let t = o;
+    for (; t > o - R && (32768 & d) === 0; --t) d <<= 1;
+    return t;
+  }
+
+  function biMultiply(e, t) {
+    const r = new BigIntObj();
+    const l = biHighIndex(e);
+    const s = biHighIndex(t);
+    for (let c = 0; c <= s; ++c) {
+      let n = 0;
+      let i = c;
+      for (let u = 0; u <= l; ++u, ++i) {
+        const prod = r.digits[i] + e.digits[u] * t.digits[c] + n;
+        r.digits[i] = prod & z;
+        n = prod >>> B;
+      }
+      r.digits[c + l + 1] = n;
+    }
+    r.isNeg = e.isNeg !== t.isNeg;
+    return r;
+  }
+
+  function biMultiplyDigit(e, t) {
+    const r = new BigIntObj();
+    const n = biHighIndex(e);
+    let carry = 0;
+    for (let l = 0; l <= n; ++l) {
+      const i = r.digits[l] + e.digits[l] * t + carry;
+      r.digits[l] = i & z;
+      carry = i >>> B;
+    }
+    r.digits[1 + n] = carry;
+    return r;
+  }
+
+  function arrayCopy(e, t, n, idx, o) {
+    const limit = Math.min(t + o, e.length);
+    for (let r = t, l = idx; r < limit; ++r, ++l) n[l] = e[r];
+  }
+
+  function biShiftLeft(e, t) {
+    const n = Math.floor(t / R);
+    const out = new BigIntObj();
+    arrayCopy(e.digits, 0, out.digits, n, out.digits.length - n);
+    const i = t % R;
+    const r = R - i;
+    for (let l = out.digits.length - 1, s = l - 1; l > 0; --l, --s) {
+      out.digits[l] = ((out.digits[l] << i) & z) | ((out.digits[s] & H[i]) >>> r);
+    }
+    out.digits[0] = (out.digits[0] << i) & z;
+    out.isNeg = e.isNeg;
+    return out;
+  }
+
+  function biShiftRight(e, t) {
+    const n = Math.floor(t / R);
+    const out = new BigIntObj();
+    arrayCopy(e.digits, n, out.digits, 0, e.digits.length - n);
+    const i = t % R;
+    const r = R - i;
+    for (let l = 0, s = l + 1; l < out.digits.length - 1; ++l, ++s) {
+      out.digits[l] = (out.digits[l] >>> i) | ((out.digits[s] & G[i]) << r);
+    }
+    out.digits[out.digits.length - 1] >>>= i;
+    out.isNeg = e.isNeg;
+    return out;
+  }
+
+  function biMultiplyByRadixPower(e, t) {
+    const n = new BigIntObj();
+    arrayCopy(e.digits, 0, n.digits, t, n.digits.length - t);
+    return n;
+  }
+
+  function biDivideByRadixPower(e, t) {
+    const n = new BigIntObj();
+    arrayCopy(e.digits, t, n.digits, 0, n.digits.length - t);
+    return n;
+  }
+
+  function biModuloByRadixPower(e, t) {
+    const n = new BigIntObj();
+    arrayCopy(e.digits, 0, n.digits, 0, t);
+    return n;
+  }
+
+  function biCompare(e, t) {
+    if (e.isNeg !== t.isNeg) return 1 - 2 * Number(e.isNeg);
+    for (let n = e.digits.length - 1; n >= 0; --n) {
+      if (e.digits[n] !== t.digits[n]) {
+        return e.isNeg ? 1 - 2 * Number(e.digits[n] > t.digits[n]) : 1 - 2 * Number(e.digits[n] < t.digits[n]);
+      }
+    }
+    return 0;
+  }
+
+  function biDivideModulo(e, t) {
+    let r = biNumBits(e);
+    let l = biNumBits(t);
+    const s = t.isNeg;
+    if (r < l) {
+      if (e.isNeg) {
+        const n = cloneBigInt(U);
+        n.isNeg = !t.isNeg;
+        e.isNeg = false;
+        t.isNeg = false;
+        const diff = biSubtract(t, e);
+        e.isNeg = true;
+        t.isNeg = s;
+        return [n, diff];
+      }
+      return [new BigIntObj(), cloneBigInt(e)];
+    }
+    let n = new BigIntObj();
+    let acc = e;
+    let c = Math.ceil(l / R) - 1;
+    let u = 0;
+    while (t.digits[c] < K) {
+      t = biShiftLeft(t, 1);
+      ++u;
+      ++l;
+      c = Math.ceil(l / R) - 1;
+    }
+    acc = biShiftLeft(acc, u);
+    r += u;
+    const d = Math.ceil(r / R) - 1;
+    let p = biMultiplyByRadixPower(t, d - c);
+    while (biCompare(acc, p) !== -1) {
+      ++n.digits[d - c];
+      acc = biSubtract(acc, p);
+    }
+    for (let m = d; m > c; --m) {
+      const w = m >= acc.digits.length ? 0 : acc.digits[m];
+      const b = m - 1 >= acc.digits.length ? 0 : acc.digits[m - 1];
+      const x = m - 2 >= acc.digits.length ? 0 : acc.digits[m - 2];
+      const T = c >= t.digits.length ? 0 : t.digits[c];
+      const S = c - 1 >= t.digits.length ? 0 : t.digits[c - 1];
+      n.digits[m - c - 1] = w === T ? z : Math.floor((w * F + b) / T);
+      let O = n.digits[m - c - 1] * (T * F + S);
+      let A = w * j + (b * F + x);
+      while (O > A) {
+        --n.digits[m - c - 1];
+        O = n.digits[m - c - 1] * (T * F + S);
+        A = w * F * F + (b * F + x);
+      }
+      p = biMultiplyByRadixPower(t, m - c - 1);
+      acc = biSubtract(acc, biMultiplyDigit(p, n.digits[m - c - 1]));
+      if (acc.isNeg) {
+        acc = biAdd(acc, p);
+        --n.digits[m - c - 1];
+      }
+    }
+    acc = biShiftRight(acc, u);
+    n.isNeg = e.isNeg !== s;
+    if (e.isNeg) {
+      n = s ? biAdd(n, U) : biSubtract(n, U);
+      t = biShiftRight(t, u);
+      acc = biSubtract(t, acc);
+    }
+    if (acc.digits[0] === 0 && biHighIndex(acc) === 0) acc.isNeg = false;
+    return [n, acc];
+  }
+
+  function BarrettMu(e) {
+    this.modulus = cloneBigInt(e);
+    this.k = biHighIndex(this.modulus) + 1;
+    const t = new BigIntObj();
+    t.digits[2 * this.k] = 1;
+    this.mu = biDivideModulo(t, this.modulus)[0];
+    this.bkplus1 = new BigIntObj();
+    this.bkplus1.digits[this.k + 1] = 1;
+    this.modulo = function (val) {
+      const q1 = biDivideByRadixPower(val, this.k - 1);
+      const q2 = biMultiply(q1, this.mu);
+      const q3 = biDivideByRadixPower(q2, this.k + 1);
+      const r1 = biModuloByRadixPower(val, this.k + 1);
+      const r2term = biMultiply(q3, this.modulus);
+      const r2 = biModuloByRadixPower(r2term, this.k + 1);
+      let diff = biSubtract(r1, r2);
+      if (diff.isNeg) diff = biAdd(diff, this.bkplus1);
+      while (biCompare(diff, this.modulus) >= 0) {
+        diff = biSubtract(diff, this.modulus);
+      }
+      return diff;
+    };
+    this.multiplyMod = function (x, y) {
+      return this.modulo(biMultiply(x, y));
+    };
+    this.powMod = function (x, y) {
+      let res = new BigIntObj();
+      res.digits[0] = 1;
+      let base = x;
+      let exp = y;
+      while (true) {
+        if ((1 & exp.digits[0]) !== 0) res = this.multiplyMod(res, base);
+        exp = biShiftRight(exp, 1);
+        if (exp.digits[0] === 0 && biHighIndex(exp) === 0) break;
+        base = this.multiplyMod(base, base);
+      }
+      return res;
+    };
+  }
+
+  function RSAKeyPair(e, t, n) {
+    this.e = biFromHex(e);
+    this.d = biFromHex(t);
+    this.m = biFromHex(n);
+    this.chunkSize = 2 * biHighIndex(this.m);
+    this.barrett = new BarrettMu(this.m);
+  }
+
+  function biToHexDigit(e) {
+    let t = "";
+    for (let n = 0; n < 4; ++n) {
+      t += V[15 & e];
+      e >>>= 4;
+    }
+    return reverseStr(t);
+  }
+
+  function biToHex(e) {
+    let t = "";
+    const n = biHighIndex(e);
+    for (let i = n; i > -1; --i) {
+      t += biToHexDigit(e.digits[i]);
+    }
+    return t;
+  }
+
+  function encryptedString(e, t) {
+    const n = [];
+    const len = t.length;
+    let i = 0;
+    while (i < len) {
+      n[i] = t.charCodeAt(i);
+      i++;
+    }
+    while (n.length % e.chunkSize !== 0) {
+      n[i++] = 0;
+    }
+    let out = "";
+    for (i = 0; i < n.length; i += e.chunkSize) {
+      const c = new BigIntObj();
+      let r = 0;
+      let l = i;
+      while (l < i + e.chunkSize) {
+        c.digits[r] = n[l++];
+        c.digits[r] += n[l++] << 8;
+        ++r;
+      }
+      const m = e.barrett.powMod(c, e.e);
+      out += biToHex(m) + " ";
+    }
+    return out.substring(0, out.length - 1);
+  }
+
+  a(131);
+  return {
+    encrypt(text, exponent = PUBLIC_EXPONENT, modulus = MODULUS) {
+      a(131);
+      const key = new RSAKeyPair(exponent, "", modulus);
+      return encryptedString(key, text);
+    },
+  };
+}
+
+const rsaEngine = createRsaEngine();
+
+function encryptCasPassword(password) {
+  if (!password) return "";
+  return rsaEngine.encrypt(String(password).replace(/\s+/g, ""));
+}
+
+// ---- Pure-JS helpers (zero Node dependencies) ----
+function toFormBody(obj) {
+  return Object.keys(obj)
+    .map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(obj[k] == null ? "" : String(obj[k]))}`)
+    .join("&");
+}
+
+function getMytParts(date = new Date()) {
+  const shifted = new Date(date.getTime() + 8 * 3600 * 1000);
+  const y = shifted.getUTCFullYear();
+  const m = String(shifted.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(shifted.getUTCDate()).padStart(2, "0");
+  const hh = String(shifted.getUTCHours()).padStart(2, "0");
+  const mm = String(shifted.getUTCMinutes()).padStart(2, "0");
+  return { dateISO: `${y}-${m}-${d}`, timeHHMM: `${hh}:${mm}`, year: y, month: Number(m) };
+}
+
+function inferSemesterId(date = new Date()) {
+  const { year, month } = getMytParts(date);
+  if (month >= 9) return `${year}/09`;
+  if (month === 1) return `${year - 1}/09`;
+  if (month <= 3) return `${year}/02`;
+  return `${year}/04`;
+}
+
+function getStatusCode(row) {
+  if (!row) return "";
+  const a = String(row.attendanceStatus == null ? "" : row.attendanceStatus).trim();
+  const s = String(row.signInStatus == null ? "" : row.signInStatus).trim();
+  if (a === "1" || s === "1") return "1";
+  if (a !== "") return a;
+  return s;
+}
+
+function isOpenForStudent(row) {
+  if (!row || !row.settingId) return false;
+  const st = getStatusCode(row);
+  return st !== "1" && st !== "2";
+}
+
+function isSignedIn(row) {
+  return getStatusCode(row) === "1";
+}
+
+function toMinutes(hhmm) {
+  const m = /^(\d{1,2}):(\d{2})/.exec(String(hhmm || "").trim());
+  return m ? Number(m[1]) * 60 + Number(m[2]) : -1;
+}
+
+function isClassActiveNow(cls, nowTimeHHMM) {
+  const nowM = toMinutes(nowTimeHHMM);
+  const startM = toMinutes(cls && (cls.startClassTime || cls.startTime));
+  const endM = toMinutes(cls && (cls.endClassTime || cls.endTime));
+  if (nowM < 0 || startM < 0 || endM < 0) return false;
+  return nowM >= startM - 5 && nowM <= endM + 5;
+}
+
+// ---- Scriptable HTTP & UI runtime ----
+function absorbResponseCookies(cookieMap, req) {
+  const resp = req.response || {};
+  const cookies = Array.isArray(resp.cookies) ? resp.cookies : [];
+  for (const c of cookies) {
+    if (!c || !c.name) continue;
+    if (!c.value || c.value === "deleteMe") cookieMap.delete(c.name);
+    else cookieMap.set(c.name, c.value);
+  }
+  const headers = resp.headers || {};
+  const setCookieEntries = [];
+  for (const k of Object.keys(headers)) {
+    if (k.toLowerCase() === "set-cookie") {
+      const v = headers[k];
+      if (Array.isArray(v)) {
+        for (const item of v) setCookieEntries.push(String(item));
+      } else if (v) {
+        for (const item of String(v).split(/,(?=[^;,\s]+=)/)) setCookieEntries.push(item);
+      }
+    }
+  }
+  for (const raw of setCookieEntries) {
+    const kv = raw.split(";")[0];
+    const eq = kv.indexOf("=");
+    if (eq <= 0) continue;
+    const name = kv.slice(0, eq).trim();
+    const val = kv.slice(eq + 1).trim();
+    if (!val || val === "deleteMe") cookieMap.delete(name);
+    else cookieMap.set(name, val);
+  }
+}
+
+function buildCookieHeader(cookieMap) {
+  const pairs = [];
+  for (const [k, v] of cookieMap.entries()) pairs.push(`${k}=${v}`);
+  return pairs.join("; ");
+}
+
+async function promptCredentials(existingUser = "") {
+  const alert = new Alert();
+  alert.title = "XMUM Attendance Setup";
+  alert.message = "Credentials are saved securely in iOS Keychain on this device only.";
+  alert.addTextField("XMUM Student ID (e.g. DSC2502221)", existingUser);
+  alert.addSecureTextField("CAS Password", "");
+  alert.addAction("Save");
+  alert.addCancelAction("Cancel");
+  const idx = await alert.presentAlert();
+  if (idx === -1) return null;
+  const u = (alert.textFieldValue(0) || "").trim().toUpperCase();
+  const p = alert.textFieldValue(1) || "";
+  if (!u || !p) return null;
+  Keychain.set(KEY_USER, u);
+  Keychain.set(KEY_PASS, p);
+  return { username: u, password: p };
+}
+
+async function ensureCredentials(forceReset = false) {
+  const savedUser = Keychain.contains(KEY_USER) ? Keychain.get(KEY_USER) : "";
+  const savedPass = Keychain.contains(KEY_PASS) ? Keychain.get(KEY_PASS) : "";
+  if (!forceReset && savedUser && savedPass) {
+    return { username: savedUser, password: savedPass };
+  }
+  return promptCredentials(savedUser);
+}
+
+async function loginCasScriptable(username, password) {
+  const ticketReq = new Request(`${CAS_BASE}/v1/tickets`);
+  ticketReq.method = "POST";
+  ticketReq.headers = {
+    "Content-Type": "application/x-www-form-urlencoded",
+    "X-Requested-With": "XMLHttpRequest",
+    loginToken: "loginToken",
+    "User-Agent": UA,
+  };
+  ticketReq.body = toFormBody({
+    username: username.trim().toUpperCase(),
+    password: encryptCasPassword(password),
+    service: SHIRO_CAS_URL,
+    loginType: "",
+    id: "",
+    code: "",
+    otpcode: "",
+  });
+
+  const ticketData = await ticketReq.loadJSON();
+  const errCode = ticketData && ticketData.data && ticketData.data.code;
+  if (["PASSERROR", "NOUSER", "USERLOCK", "USERDISABLED"].indexOf(errCode) >= 0) {
+    const err = new Error("CAS login failed. Check your Student ID and password.");
+    err.code = "ACAD_INVALID_LOGIN";
+    throw err;
+  }
+
+  const ticket = (ticketData && ticketData.ticket) || (ticketData && ticketData.data && ticketData.data.ticket);
+  if (!ticket) {
+    throw new Error((ticketData && ticketData.meta && ticketData.meta.message) || errCode || "CAS did not return ticket");
+  }
+
+  const cookieMap = new Map();
+  const shiroReq = new Request(`${SHIRO_CAS_URL}?ticket=${encodeURIComponent(ticket)}`);
+  shiroReq.method = "GET";
+  shiroReq.headers = { "User-Agent": UA };
+  shiroReq.onRedirect = () => null;
+  await shiroReq.load();
+  const shiroStatus = (shiroReq.response && shiroReq.response.statusCode) || 0;
+  absorbResponseCookies(cookieMap, shiroReq);
+
+  const infoReq = new Request(`${TRY_LOGIN_URL}?_t=${Math.floor(Date.now() / 1000)}`);
+  infoReq.method = "POST";
+  infoReq.body = "";
+  const infoHeaders = {
+    "User-Agent": UA,
+    "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+    "X-Requested-With": "XMLHttpRequest",
+    gatewayappid: "ly-cea-mlxyjwxt",
+    gatewayserviceid: "ly-cea-mlxyjwxt",
+  };
+  const shiroCookieHeader = buildCookieHeader(cookieMap);
+  if (shiroCookieHeader) {
+    infoHeaders.Cookie = shiroCookieHeader;
+  }
+  infoReq.headers = infoHeaders;
+  const infoData = await infoReq.loadJSON();
+  const infoStatus = (infoReq.response && infoReq.response.statusCode) || 0;
+  absorbResponseCookies(cookieMap, infoReq);
+
+  const d = (infoData && infoData.data) || {};
+  const authToken = cookieMap.get("Authorization") || d.authorization || d.tokenId || d.accessToken || "";
+  if (!authToken) {
+    throw new Error(
+      `Academic Portal session initialization failed (shiro:${shiroStatus}, info:${infoStatus}, cookies:${cookieMap.size})`
+    );
+  }
+
+  const extraHeaders = {};
+  if (d.userId) extraHeaders.loginuserid = String(d.userId);
+  if (d.userName && !/[^\x00-\xff]/.test(String(d.userName))) extraHeaders.loginusername = String(d.userName);
+  if (d.departmentId) extraHeaders.loginuserdepid = String(d.departmentId);
+  if (d.departmentName && !/[^\x00-\xff]/.test(String(d.departmentName))) extraHeaders.loginuserdepname = String(d.departmentName);
+  if (d.orgId) extraHeaders.loginuserorgid = String(d.orgId);
+
+  return { authToken, cookieMap, extraHeaders };
+}
+
+async function acadApi(session, apiPath, method = "POST", body = undefined) {
+  const sep = apiPath.indexOf("?") >= 0 ? "&" : "?";
+  const req = new Request(`${ACAD_BASE}${apiPath}${sep}_t=${Date.now()}`);
+  req.method = method;
+  const headers = {
+    "User-Agent": UA,
+    Accept: "application/json, text/plain, */*",
+    Origin: ACAD_BASE,
+    Referer: `${ACAD_BASE}/mobile/`,
+    gatewayappid: "ly-cea-mlxyjw-mobile",
+    originflag: "1",
+    "X-Requested-With": "XMLHttpRequest",
+    Authorization: session.authToken,
+    ...session.extraHeaders,
+  };
+  const cookieHeader = buildCookieHeader(session.cookieMap);
+  if (cookieHeader) headers.Cookie = cookieHeader;
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json;charset=UTF-8";
+    req.body = JSON.stringify(body);
+  }
+  req.headers = headers;
+  const json = await req.loadJSON();
+  absorbResponseCookies(session.cookieMap, req);
+  return json;
+}
+
+async function fetchSemesterId(session) {
+  try {
+    const res = await acadApi(session, "/mobile/api/jwxt-jcsj/common/semester/selectXnXqListTy", "GET");
+    const d = res && res.data;
+    if (typeof d === "string" && d.trim()) return d.trim();
+    if (Array.isArray(d) && d.length > 0) {
+      const todayISO = getMytParts().dateISO;
+      const flagged = d.find((r) => String(r && r.sfdqxq) === "1" || (r && r.sfdqxq === true));
+      if (flagged && (flagged.semester || flagged.semesterId)) return String(flagged.semester || flagged.semesterId).trim();
+      const byDate = d.find((r) => {
+        const start = String((r && r.ksrq) || "").slice(0, 10);
+        const end = String((r && r.jsrq) || "").slice(0, 10);
+        return start && end && start <= todayISO && todayISO <= end;
+      });
+      if (byDate && (byDate.semester || byDate.semesterId)) return String(byDate.semester || byDate.semesterId).trim();
+    }
+  } catch {}
+  return inferSemesterId();
+}
+
+async function fetchTodayClasses(session, semesterId) {
+  const { dateISO } = getMytParts();
+  const json = await acadApi(session, "/mobile/api/jwxt-ktkq/mobile/attendanceStudent/query/opt", "POST", {
+    pageNo: 1,
+    pageSize: 1000,
+    param: { menuType: "4", arrangeDate: dateISO, semesterId },
+  });
+  return (json && json.data && (json.data.records || json.data.list || json.data.rows)) || [];
+}
+
+async function notifyAndOutput(title, body, interactive, { offerWifiSettings = false } = {}) {
+  const n = new Notification();
+  n.title = title;
+  n.body = body;
+  await n.schedule().catch(() => {});
+
+  if (typeof Script !== "undefined" && Script.setShortcutOutput) {
+    Script.setShortcutOutput(`${title}: ${body}`);
+  }
+  if (interactive) {
+    const a = new Alert();
+    a.title = title;
+    a.message = body;
+    if (offerWifiSettings && typeof Safari !== "undefined" && Safari.open) {
+      a.addAction("Open Wi-Fi Settings");
+    }
+    a.addCancelAction("OK");
+    const idx = await a.presentAlert();
+    if (offerWifiSettings && idx === 0 && typeof Safari !== "undefined" && Safari.open) {
+      Safari.open("App-Prefs:WIFI");
+    }
+  }
+}
+
+async function runScriptable() {
+  const param = typeof args !== "undefined" && args.shortcutParameter ? String(args.shortcutParameter).trim() : "";
+  const interactive = typeof config !== "undefined" ? Boolean(config.runsInApp) : true;
+  const resetRequested = param.toLowerCase() === "reset";
+  let pinCode = resetRequested ? "" : param;
+
+  const creds = await ensureCredentials(resetRequested);
+  if (!creds) {
+    if (interactive) await notifyAndOutput("XMUM Attendance", "Setup cancelled.", false);
+    Script.complete();
+    return;
+  }
+
+  try {
+    const session = await loginCasScriptable(creds.username, creds.password);
+    const semesterId = await fetchSemesterId(session);
+    const classes = await fetchTodayClasses(session, semesterId);
+    const open = classes.filter(isOpenForStudent);
+
+    if (open.length === 0) {
+      const { timeHHMM } = getMytParts();
+      const activeSigned = classes.find((c) => isClassActiveNow(c, timeHHMM) && isSignedIn(c));
+      if (activeSigned) {
+        const label = `${activeSigned.courseCode || ""} ${activeSigned.courseName || ""}`.trim();
+        await notifyAndOutput("XMUM Attendance ✅", `Already signed in: ${label}`, interactive);
+      } else {
+        await notifyAndOutput("XMUM Attendance", "No open attendance slot right now.", interactive);
+      }
+      Script.complete();
+      return;
+    }
+
+    const cls = open[0];
+    const courseLabel = `${cls.courseCode || ""} ${cls.courseName || "Class"}`.trim();
+    const roomLabel = cls.roomName || cls.roomNumber || "Campus";
+
+    const submitPayload = {
+      menuType: "4",
+      settingId: String(cls.settingId),
+      roomNumber: String(cls.roomNumber || cls.roomIdRanges || ""),
+      studentId: creds.username,
+      attendanceStatus: "1",
+      modifySource: "2",
+    };
+    if (pinCode) submitPayload.quickResponse = pinCode;
+
+    let res = await acadApi(
+      session,
+      "/mobile/api/jwxt-ktkq/mobile/attendanceStudent/updateStuAttendance",
+      "POST",
+      submitPayload
+    );
+
+    let msg = (res && res.meta && res.meta.message) || "";
+    if ((!res || (res.meta && res.meta.success === false) || res.data === false) && !pinCode && interactive && /code|pin|验证码|签到码|口令/i.test(msg)) {
+      const pinAlert = new Alert();
+      pinAlert.title = "Attendance PIN Required";
+      pinAlert.message = `Enter code for ${courseLabel}:`;
+      pinAlert.addTextField("PIN / Code", "");
+      pinAlert.addAction("Sign In");
+      pinAlert.addCancelAction("Cancel");
+      if ((await pinAlert.presentAlert()) !== -1) {
+        pinCode = (pinAlert.textFieldValue(0) || "").trim();
+        if (pinCode) {
+          submitPayload.quickResponse = pinCode;
+          res = await acadApi(
+            session,
+            "/mobile/api/jwxt-ktkq/mobile/attendanceStudent/updateStuAttendance",
+            "POST",
+            submitPayload
+          );
+          msg = (res && res.meta && res.meta.message) || "";
+        }
+      }
+    }
+
+    const refreshed = await fetchTodayClasses(session, semesterId).catch(() => []);
+    const verified = refreshed.some((r) => String(r.settingId || "") === String(cls.settingId) && isSignedIn(r));
+    const ok = verified || (res && res.meta && res.meta.success === true) || (res && res.data === true);
+
+    if (ok) {
+      await notifyAndOutput("XMUM Attendance ✅", `Signed in: ${courseLabel} (${roomLabel})`, interactive);
+    } else {
+      const errDetail = msg || "Check that your iPhone is connected to Student / Student-5G Wi-Fi inside the classroom.";
+      await notifyAndOutput("XMUM Attendance ❌", errDetail, interactive, { offerWifiSettings: true });
+    }
+  } catch (err) {
+    if (err && err.code === "ACAD_INVALID_LOGIN" && interactive) {
+      const retry = new Alert();
+      retry.title = "CAS Login Failed";
+      retry.message = "Stored password was rejected. Update saved Keychain credentials?";
+      retry.addAction("Update Credentials");
+      retry.addCancelAction("Close");
+      if ((await retry.presentAlert()) === 0) {
+        await promptCredentials(creds.username);
+      }
+    } else {
+      const errMsg = (err && err.message) || "Unexpected error";
+      await notifyAndOutput("XMUM Attendance ❌", errMsg, interactive, {
+        offerWifiSettings: /network|offline|timed out|wifi|host|connect/i.test(errMsg),
+      });
+    }
+  }
+  Script.complete();
+}
+
+if (typeof Request !== "undefined" && typeof Keychain !== "undefined") {
+  runScriptable();
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { encryptCasPassword, toFormBody, getStatusCode, isOpenForStudent, isSignedIn };
+}
