@@ -8,7 +8,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 
 class _DataBlob(ctypes.Structure):
@@ -164,3 +164,48 @@ def clear_credentials(
                 t.unlink()
         except Exception:
             pass
+
+
+_DEFAULT_PREFS: Dict[str, Any] = {
+    "refresh_wifi": True,
+    "watch_enabled": False,
+}
+
+
+def default_prefs_path(platform: Optional[str] = None) -> Path:
+    plat = platform or sys.platform
+    if plat == "win32":
+        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return Path(base) / "XMUM-Attendance" / "prefs.json"
+    return Path.home() / ".xmum-attendance-prefs.json"
+
+
+def load_prefs(prefs_path: Optional[Path] = None, platform: Optional[str] = None) -> Dict[str, Any]:
+    out = dict(_DEFAULT_PREFS)
+    target = prefs_path or default_prefs_path(platform=platform)
+    if target.is_file():
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                out.update(raw)
+        except Exception:
+            pass
+    return out
+
+
+def save_prefs(
+    prefs: Dict[str, Any],
+    prefs_path: Optional[Path] = None,
+    platform: Optional[str] = None,
+) -> Path:
+    target = prefs_path or default_prefs_path(platform=platform)
+    merged = dict(_DEFAULT_PREFS)
+    merged.update(prefs or {})
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(merged, indent=2), encoding="utf-8")
+    if (platform or sys.platform) != "win32":
+        try:
+            os.chmod(target, 0o600)
+        except Exception:
+            pass
+    return target

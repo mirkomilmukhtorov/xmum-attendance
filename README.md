@@ -16,7 +16,8 @@
 XMUM's Academic Portal (`acad.xmu.edu.my`) verifies classroom presence by checking your device's **Campus Wi-Fi IP (`10.x.x.x`)** and blocks third-party web requests with CORS.  
 This app runs **directly on your own laptop or phone** in the classroom:
 
-- **Auto-switches Wi-Fi to `Student` / `Student-5G`** (Windows 10/11 & macOS) if you're not on campus Wi-Fi yet.
+- **Auto-switches & refreshes Campus Wi-Fi (`Student` / `Student-5G`)** (Windows 10/11 & macOS) before signing in, dropping sticky corridor APs so your laptop locks onto the classroom AP once seated.
+- **Smart Open-Attendance Notifications (`Watch: ON`)** polls your schedule in read-only mode and notifies you the moment a lecturer opens attendance — without blindly auto-submitting from a corridor.
 - **Saves your CAS login once** securely on your own device (**Windows DPAPI** on Windows 10/11, **iOS Keychain** on iPhone, `chmod 600` on macOS/Android) — zero external servers, zero telemetry.
 - **Signs in & verifies** that `acad.xmu.edu.my` actually recorded your attendance (with a PIN prompt if your lecturer sets one).
 
@@ -72,10 +73,12 @@ Or download `XMUM-Attendance-macOS.dmg` from [**Releases**](https://github.com/m
 ## CLI / Power Usage (Any OS)
 
 ```bash
-python3 app_entry.py --cli              # Run in terminal
-python3 app_entry.py --cli --status     # View today's classes without signing in
-python3 app_entry.py --cli --code 1234  # Submit with lecturer PIN
-python3 app_entry.py --cli --reset      # Clear saved credentials
+python3 app_entry.py --cli                    # Run in terminal
+python3 app_entry.py --cli --status           # View today's classes without signing in
+python3 app_entry.py --cli --watch            # Watch schedule & notify when attendance opens
+python3 app_entry.py --cli --no-wifi-refresh  # Skip AP roam refresh when already on Student Wi-Fi
+python3 app_entry.py --cli --code 1234        # Submit with lecturer PIN
+python3 app_entry.py --cli --reset            # Clear saved credentials
 ```
 
 ---

@@ -6,6 +6,7 @@ import ctypes
 import getpass
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -17,7 +18,14 @@ from .client import (
     is_signed_in,
     run_attendance_checkin,
 )
-from .credentials import clear_credentials, load_credentials, save_credentials
+from .credentials import (
+    clear_credentials,
+    load_credentials,
+    load_prefs,
+    save_credentials,
+    save_prefs,
+)
+from .notifier import AttendanceWatcher
 from .updater import apply_update, check_for_update
 from .wifi import ensure_campus_wifi
 
@@ -98,13 +106,38 @@ def run_cli(args: argparse.Namespace) -> int:
         save_credentials(username, password)
         _safe_print("Credentials saved locally.\n")
 
+    if args.watch:
+        _safe_print(f"Watching schedule in read-only mode for {username} (Ctrl+C to stop)...")
+
+        def on_open(newly_opened: List[Dict[str, Any]], _all: List[Dict[str, Any]]) -> None:
+            for c in newly_opened:
+                title = " ".join(p for p in (c.get("courseCode"), c.get("courseName")) if p)
+                _safe_print(f"[OPEN] {title} ({c.get('roomName') or 'Campus'}) is now open!")
+
+        def on_err(exc: Exception) -> None:
+            _safe_print(f"Watch note: {exc}", err=True)
+
+        watcher = AttendanceWatcher(username, password, on_open_classes=on_open, on_error=on_err)
+        watcher.start()
+        try:
+            while watcher.is_running():
+                time.sleep(1.0)
+        except KeyboardInterrupt:
+            _safe_print("\nStopped watching.")
+        finally:
+            watcher.stop()
+        return 0
+
     if not args.no_wifi_switch and not args.status:
-        _safe_print("Checking campus Wi-Fi...")
-        wifi = ensure_campus_wifi()
+        prefs = load_prefs()
+        do_refresh = (not args.no_wifi_refresh) and bool(prefs.get("refresh_wifi", True))
+        _safe_print("Refreshing campus Wi-Fi AP..." if do_refresh else "Checking campus Wi-Fi...")
+        wifi = ensure_campus_wifi(force_refresh=do_refresh)
         if wifi.get("already_on_campus"):
             _safe_print(f"Connected to campus network ({wifi.get('address')}).")
         elif wifi.get("switched") and wifi.get("on_campus"):
-            _safe_print(f"Switched Wi-Fi to {wifi.get('ssid')} ({wifi.get('address')}).")
+            verb = "Refreshed Wi-Fi AP on" if wifi.get("refreshed") else "Switched Wi-Fi to"
+            _safe_print(f"{verb} {wifi.get('ssid')} ({wifi.get('address')}).")
         elif wifi.get("switched"):
             _safe_print(f"Switched to {wifi.get('ssid')}, waiting for campus network...")
         elif wifi.get("error"):
@@ -272,6 +305,10 @@ def run_gui(args: argparse.Namespace) -> int:
 
         def set_text(self, text: str) -> None:
             self._text = text
+            self._redraw()
+
+        def set_variant(self, variant: str) -> None:
+            self._variant = variant
             self._redraw()
 
         def set_disabled(self, disabled: bool) -> None:
@@ -459,7 +496,7 @@ def run_gui(args: argparse.Namespace) -> int:
     root.configure(bg=C["BG"])
     root.resizable(False, False)
 
-    win_w, win_h = 460, 470
+    win_w, win_h = 460, 510
     sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
     root.geometry(f"{win_w}x{win_h}+{(sw - win_w) // 2}+{(sh - win_h) // 2}")
 
@@ -585,16 +622,35 @@ def run_gui(args: argparse.Namespace) -> int:
     card = tk.Frame(card_border, bg=C["SURFACE"], padx=20, pady=18)
     card.pack(fill="both", expand=True)
 
-    footer_slot = tk.Frame(main_area, bg=C["BG"])
-    footer_slot.pack(fill="x", pady=(14, 0))
+    controls_slot = tk.Frame(main_area, bg=C["BG"])
+    controls_slot.pack(fill="x", pady=(10, 0))
 
+    footer_slot = tk.Frame(main_area, bg=C["BG"])
+    footer_slot.pack(fill="x", pady=(10, 0))
+
+    prefs: Dict[str, Any] = load_prefs()
+    watcher_ref: List[Optional[AttendanceWatcher]] = [None]
     active_progress: List[SmoothProgressBar] = []
+
+    def stop_watcher() -> None:
+        w = watcher_ref[0]
+        if w is not None:
+            w.stop()
+            watcher_ref[0] = None
+
+    def on_close() -> None:
+        stop_watcher()
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", on_close)
 
     def clear_content() -> None:
         for p in active_progress:
             p.stop()
         active_progress.clear()
         for w in card.winfo_children():
+            w.destroy()
+        for w in controls_slot.winfo_children():
             w.destroy()
         for w in footer_slot.winfo_children():
             w.destroy()
@@ -646,6 +702,149 @@ def run_gui(args: argparse.Namespace) -> int:
 
             make_pill(row, badge_txt, b_bg, b_fg).pack(side="right", padx=(8, 0))
 
+    def start_watcher_if_enabled() -> None:
+        stop_watcher()
+        if not prefs.get("watch_enabled"):
+            return
+        u, p = load_credentials()
+        if not u or not p:
+            return
+
+        def on_open(newly_opened: List[Dict[str, Any]], all_classes: List[Dict[str, Any]]) -> None:
+            if newly_opened and root.winfo_exists():
+                root.after(0, lambda c=newly_opened[0], a=all_classes: show_open_alert(c, a))
+
+        w = AttendanceWatcher(u, p, on_open_classes=on_open)
+        watcher_ref[0] = w
+        w.start()
+
+    def build_controls_and_footer() -> None:
+        ctrl_row = tk.Frame(controls_slot, bg=C["BG"])
+        ctrl_row.pack(fill="x")
+
+        # Custom light-mode checkbox so macOS Dark Mode never styles native ttk/tk Checkbutton black
+        chk_frame = tk.Frame(ctrl_row, bg=C["BG"], cursor="hand2")
+        chk_frame.pack(side="left")
+
+        chk_canvas = tk.Canvas(chk_frame, width=18, height=18, bg=C["BG"], highlightthickness=0, bd=0, cursor="hand2")
+        chk_canvas.pack(side="left")
+        chk_lbl = tk.Label(
+            chk_frame, text="Refresh Wi-Fi AP", font=(FONT, 9, "bold"),
+            fg=C["MUTED"], bg=C["BG"], padx=6, cursor="hand2",
+        )
+        chk_lbl.pack(side="left")
+
+        def draw_chk() -> None:
+            chk_canvas.delete("all")
+            checked = bool(prefs.get("refresh_wifi", True))
+            if checked:
+                draw_round_rect(chk_canvas, 1, 1, 17, 17, 4, fill=C["PRIMARY"], outline=C["PRIMARY"], width=1)
+                chk_canvas.create_line(5, 9.5, 8, 12.5, 13.5, 6, fill="#FFFFFF", width=2.0, capstyle="round", joinstyle="round")
+            else:
+                draw_round_rect(chk_canvas, 1, 1, 17, 17, 4, fill=C["SURFACE"], outline=C["INPUT_BORDER"], width=1)
+
+        def toggle_refresh(_e: Any = None) -> None:
+            prefs["refresh_wifi"] = not bool(prefs.get("refresh_wifi", True))
+            save_prefs(prefs)
+            draw_chk()
+
+        draw_chk()
+        chk_canvas.bind("<Button-1>", toggle_refresh)
+        chk_lbl.bind("<Button-1>", toggle_refresh)
+
+        watch_btn_holder: List[Optional[RoundedButton]] = [None]
+
+        def toggle_watch() -> None:
+            new_val = not bool(prefs.get("watch_enabled", False))
+            prefs["watch_enabled"] = new_val
+            save_prefs(prefs)
+            btn = watch_btn_holder[0]
+            if btn is not None:
+                btn.set_text("Watch: ON" if new_val else "Watch: OFF")
+                btn.set_variant("primary" if new_val else "secondary")
+            if new_val:
+                start_watcher_if_enabled()
+            else:
+                stop_watcher()
+
+        watch_on = bool(prefs.get("watch_enabled", False))
+        watch_btn = RoundedButton(
+            ctrl_row,
+            text="Watch: ON" if watch_on else "Watch: OFF",
+            command=toggle_watch,
+            variant="primary" if watch_on else "secondary",
+            width=108,
+            height=28,
+            radius=7,
+            font_size=9,
+            bg_parent=C["BG"],
+        )
+        watch_btn.pack(side="right")
+        watch_btn_holder[0] = watch_btn
+
+        btn_check = RoundedButton(
+            footer_slot, text="Check Again", command=lambda: show_status_screen(),
+            variant="primary", width=130, height=38, bg_parent=C["BG"],
+        )
+        btn_check.pack(side="left")
+
+        btn_switch = RoundedButton(
+            footer_slot, text="Switch Account",
+            command=lambda: (stop_watcher(), clear_credentials(), show_login_screen()),
+            variant="secondary", width=140, height=38, bg_parent=C["BG"],
+        )
+        btn_switch.pack(side="left", padx=(10, 0))
+
+        btn_close = RoundedButton(
+            footer_slot, text="Close", command=on_close,
+            variant="secondary", width=96, height=38, bg_parent=C["BG"],
+        )
+        btn_close.pack(side="right")
+
+    def show_open_alert(course: Dict[str, Any], _all_classes: Optional[List[Dict[str, Any]]] = None) -> None:
+        clear_content()
+        StatusBadge(card, kind="warn").pack(pady=(4, 8))
+        tk.Label(
+            card, text="Attendance Open Now", font=(FONT, 14, "bold"),
+            fg=C["WARN_FG"], bg=C["SURFACE"],
+        ).pack()
+        tk.Label(
+            card, text="Check in once you are seated inside the classroom.",
+            font=(FONT, 9), fg=C["MUTED"], bg=C["SURFACE"],
+        ).pack(pady=(2, 12))
+
+        info_wrap = tk.Frame(card, bg=C["BORDER"], padx=1, pady=1)
+        info_wrap.pack(fill="x", pady=(0, 14))
+        info = tk.Frame(info_wrap, bg=C["SURFACE_ALT"], padx=14, pady=12)
+        info.pack(fill="x")
+
+        top_row = tk.Frame(info, bg=C["SURFACE_ALT"])
+        top_row.pack(fill="x")
+        title = " ".join(p for p in (course.get("courseCode"), course.get("courseName")) if p) or "Classroom Session"
+        tk.Label(
+            top_row, text=title, font=(FONT, 11, "bold"),
+            fg=C["TEXT"], bg=C["SURFACE_ALT"], anchor="w", wraplength=255, justify="left",
+        ).pack(side="left", fill="x", expand=True)
+        make_pill(top_row, "OPEN", C["WARN_BG"], C["WARN_FG"]).pack(side="right", padx=(8, 0))
+
+        room = course.get("roomName") or "Campus"
+        time_range = ""
+        if course.get("startClassTime") and course.get("endClassTime"):
+            time_range = f"  ·  {course.get('startClassTime')}–{course.get('endClassTime')}"
+        tk.Label(
+            info, text=f"Room {room}{time_range}", font=(FONT, 10),
+            fg=C["MUTED"], bg=C["SURFACE_ALT"], anchor="w",
+        ).pack(fill="x", pady=(4, 0))
+
+        cta_label = "Refresh Wi-Fi & Check In" if prefs.get("refresh_wifi", True) else "Check In Now"
+        RoundedButton(
+            card, text=cta_label, command=lambda: show_status_screen(),
+            variant="primary", width=376, height=40, radius=9, font_size=11,
+            bg_parent=C["SURFACE"],
+        ).pack(fill="x")
+
+        build_controls_and_footer()
+
     def show_status_screen(pin_code: str = "") -> None:
         clear_content()
         username, password = load_credentials()
@@ -653,7 +852,9 @@ def run_gui(args: argparse.Namespace) -> int:
             show_login_screen()
             return
 
-        status_var = tk.StringVar(value="Checking campus Wi-Fi...")
+        do_refresh = (not args.no_wifi_refresh) and bool(prefs.get("refresh_wifi", True))
+        init_status = "Refreshing campus Wi-Fi AP..." if (do_refresh and not args.no_wifi_switch and not args.status) else "Checking campus Wi-Fi..."
+        status_var = tk.StringVar(value=init_status)
         detail_var = tk.StringVar(value=f"Account · {username}")
 
         center_box = tk.Frame(card, bg=C["SURFACE"])
@@ -675,26 +876,6 @@ def run_gui(args: argparse.Namespace) -> int:
         prog.pack()
         prog.start()
         active_progress.append(prog)
-
-        def build_footer() -> None:
-            btn_check = RoundedButton(
-                footer_slot, text="Check Again", command=lambda: show_status_screen(),
-                variant="primary", width=130, height=38, bg_parent=C["BG"],
-            )
-            btn_check.pack(side="left")
-
-            btn_switch = RoundedButton(
-                footer_slot, text="Switch Account",
-                command=lambda: (clear_credentials(), show_login_screen()),
-                variant="secondary", width=140, height=38, bg_parent=C["BG"],
-            )
-            btn_switch.pack(side="left", padx=(10, 0))
-
-            btn_close = RoundedButton(
-                footer_slot, text="Close", command=root.destroy,
-                variant="secondary", width=96, height=38, bg_parent=C["BG"],
-            )
-            btn_close.pack(side="right")
 
         def finish_course(headline: str, badge_label: str, course: Dict[str, Any]) -> None:
             clear_content()
@@ -731,7 +912,8 @@ def run_gui(args: argparse.Namespace) -> int:
                 fg=C["MUTED"], bg=C["SURFACE_ALT"], anchor="w",
             ).pack(fill="x", pady=(4, 0))
 
-            build_footer()
+            build_controls_and_footer()
+            start_watcher_if_enabled()
 
         def finish_classes(headline: str, subtitle: str, classes: List[Dict[str, Any]]) -> None:
             clear_content()
@@ -746,7 +928,8 @@ def run_gui(args: argparse.Namespace) -> int:
                 fg=C["MUTED"], bg=C["SURFACE"], anchor="w",
             ).pack(fill="x", pady=(2, 0))
             render_classes_list(classes)
-            build_footer()
+            build_controls_and_footer()
+            start_watcher_if_enabled()
 
         def finish_error(headline: str, msg: str, ask_pin: bool = False) -> None:
             clear_content()
@@ -777,14 +960,16 @@ def run_gui(args: argparse.Namespace) -> int:
                 ).pack(side="left", padx=(8, 0))
                 pin_entry.entry.focus_set()
 
-            build_footer()
+            build_controls_and_footer()
+            start_watcher_if_enabled()
 
         def worker() -> None:
             try:
                 if not args.no_wifi_switch and not args.status:
-                    wifi = ensure_campus_wifi()
+                    wifi = ensure_campus_wifi(force_refresh=do_refresh)
                     if wifi.get("switched") and wifi.get("on_campus"):
-                        root.after(0, lambda s=wifi.get("ssid"): detail_var.set(f"Switched Wi-Fi to {s}"))
+                        verb = "Refreshed Wi-Fi AP on" if wifi.get("refreshed") else "Switched Wi-Fi to"
+                        root.after(0, lambda s=wifi.get("ssid"), v=verb: detail_var.set(f"{v} {s}"))
                     elif wifi.get("already_on_campus"):
                         root.after(0, lambda: detail_var.set("Connected to campus network"))
 
@@ -890,9 +1075,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--code", "-c", default="", help="Optional lecturer attendance PIN/code")
     parser.add_argument("--reset", action="store_true", help="Reset saved credentials")
     parser.add_argument("--no-wifi-switch", action="store_true", help="Do not automatically switch Wi-Fi")
+    parser.add_argument("--no-wifi-refresh", action="store_true", help="Do not force Wi-Fi AP re-association before check-in")
+    parser.add_argument("--watch", action="store_true", help="Watch schedule in read-only mode and notify when attendance opens")
     args = parser.parse_args(argv)
 
-    if args.cli:
+    if args.cli or args.watch:
         return run_cli(args)
 
     try:

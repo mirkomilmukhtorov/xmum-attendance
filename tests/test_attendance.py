@@ -20,7 +20,14 @@ from xmum_attendance.client import (
     login_cas_http,
     run_attendance_checkin,
 )
-from xmum_attendance.credentials import clear_credentials, load_credentials, save_credentials
+from xmum_attendance.credentials import (
+    clear_credentials,
+    load_credentials,
+    load_prefs,
+    save_credentials,
+    save_prefs,
+)
+from xmum_attendance.notifier import AttendanceWatcher, is_near_class_window, send_notification
 from xmum_attendance.updater import (
     check_for_update,
     detect_install_mode,
@@ -268,6 +275,97 @@ class TestAttendance(unittest.TestCase):
             raise RuntimeError("offline")
 
         self.assertIsNone(check_for_update("1.1.0", platform="darwin", fetch_fn=boom))
+
+    def test_wifi_force_refresh_prefs_notifier_and_watcher(self):
+        # macOS force_refresh cycles Wi-Fi power even when already holding 10.x.x.x IP
+        mac_cmds = []
+
+        def mock_mac_run(cmd):
+            mac_cmds.append(cmd)
+            if cmd == ["networksetup", "-listallhardwareports"]:
+                return 0, "Hardware Port: Wi-Fi\nDevice: en0\n", ""
+            if cmd == ["networksetup", "-listpreferredwirelessnetworks", "en0"]:
+                return 0, "Preferred networks on en0:\n\tStudent-5G\n", ""
+            return 0, "", ""
+
+        res_mac = ensure_campus_wifi(
+            lookup_fn=lambda _: "10.68.102.2",
+            run_fn=mock_mac_run,
+            sleep_fn=lambda _: None,
+            platform="darwin",
+            force_refresh=True,
+        )
+        self.assertTrue(res_mac["switched"])
+        self.assertTrue(res_mac["refreshed"])
+        self.assertIn(["networksetup", "-setairportpower", "en0", "off"], mac_cmds)
+        self.assertIn(["networksetup", "-setairportpower", "en0", "on"], mac_cmds)
+        self.assertIn(["networksetup", "-setairportnetwork", "en0", "Student-5G"], mac_cmds)
+
+        # Windows force_refresh disconnects before connecting even when already holding 10.x.x.x IP
+        win_cmds = []
+
+        def mock_win_run(cmd):
+            win_cmds.append(cmd)
+            if cmd[:3] == ["netsh", "wlan", "show"]:
+                return 0, "    All User Profile     : Student-5G\n", ""
+            return 0, "", ""
+
+        res_win = ensure_campus_wifi(
+            lookup_fn=lambda _: "10.68.102.2",
+            run_fn=mock_win_run,
+            sleep_fn=lambda _: None,
+            platform="win32",
+            force_refresh=True,
+        )
+        self.assertTrue(res_win["switched"])
+        self.assertTrue(res_win["refreshed"])
+        self.assertIn(["netsh", "wlan", "disconnect"], win_cmds)
+        self.assertIn(["netsh", "wlan", "connect", "name=Student-5G"], win_cmds)
+
+        # Preferences persistence
+        with tempfile.TemporaryDirectory() as tmp:
+            pp = Path(tmp) / "prefs.json"
+            self.assertEqual(load_prefs(prefs_path=pp, platform="darwin"), {"refresh_wifi": True, "watch_enabled": False})
+            save_prefs({"refresh_wifi": False, "watch_enabled": True}, prefs_path=pp, platform="darwin")
+            self.assertEqual(load_prefs(prefs_path=pp, platform="darwin"), {"refresh_wifi": False, "watch_enabled": True})
+
+        # Notifier commands
+        mac_notify_cmds = []
+        self.assertTrue(send_notification("XMUM", 'Open "MAT315"', platform="darwin", run_fn=lambda c: (mac_notify_cmds.append(c) or 0)))
+        self.assertEqual(mac_notify_cmds[0][0], "osascript")
+
+        win_notify_cmds = []
+        self.assertTrue(send_notification("XMUM", "Open 'MAT315'", platform="win32", run_fn=lambda c: (win_notify_cmds.append(c) or 0)))
+        self.assertEqual(win_notify_cmds[0][0], "powershell")
+
+        # Class window check & read-only AttendanceWatcher deduplication
+        classes = [{"courseCode": "MAT315", "courseName": "Time Series", "roomName": "A2#G11", "startClassTime": "14:00", "endClassTime": "16:00", "settingId": "s1", "attendanceStatus": "0"}]
+        self.assertTrue(is_near_class_window(classes, "13:52"))
+        self.assertFalse(is_near_class_window(classes, "12:00"))
+
+        calls = []
+        notices = []
+        opened_events = []
+
+        def fake_check(u, p, **kw):
+            calls.append(kw.get("status_only"))
+            return {"status": "status_only", "date_iso": "2026-12-01", "classes": classes}
+
+        watcher = AttendanceWatcher(
+            "CST2309001", "p",
+            on_open_classes=lambda new_c, _all: opened_events.extend(new_c),
+            check_fn=fake_check,
+            notify_fn=lambda t, m: notices.append((t, m)) or True,
+            now_fn=lambda: ("2026-12-01", "14:05", 2026, 12),
+        )
+        _, newly_1, near_1 = watcher.poll_once()
+        _, newly_2, near_2 = watcher.poll_once()
+        self.assertEqual(calls, [True, True])
+        self.assertTrue(near_1 and near_2)
+        self.assertEqual(len(newly_1), 1)
+        self.assertEqual(len(newly_2), 0)
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(len(opened_events), 1)
 
 
 if __name__ == "__main__":
