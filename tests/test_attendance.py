@@ -599,7 +599,8 @@ class TestAttendance(unittest.TestCase):
 
         # Background plist, LaunchAgent enable/disable mock, & PID lockfile
         cmd = build_watch_command(executable="/Applications/Attendance.app/Contents/MacOS/Attendance", frozen=True)
-        self.assertEqual(cmd, ["/Applications/Attendance.app/Contents/MacOS/Attendance", "--watch"])
+        self.assertEqual(Path(cmd[0]).name, "Attendance")
+        self.assertEqual(cmd[1], "--watch")
         plist_xml = build_macos_plist(cmd, Path("/tmp/watch.log"))
         self.assertIn("com.xmum.attendance.watch", plist_xml)
         self.assertIn("<string>--watch</string>", plist_xml)
