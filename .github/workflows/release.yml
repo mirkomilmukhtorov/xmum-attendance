@@ -43,6 +43,7 @@ jobs:
             --icon "assets/icon.ico" `
             --add-data "assets/icon.png;assets" `
             --add-data "assets/icon-52.png;assets" `
+            --add-data "assets/icon-64.png;assets" `
             --add-data "assets/icon.ico;assets" `
             --collect-data certifi `
             app_entry.py
@@ -69,6 +70,7 @@ jobs:
             --icon "assets/icon.icns" \
             --add-data "assets/icon.png:assets" \
             --add-data "assets/icon-52.png:assets" \
+            --add-data "assets/icon-64.png:assets" \
             --collect-data certifi \
             app_entry.py
           codesign --force --deep --sign - "dist/Attendance.app"

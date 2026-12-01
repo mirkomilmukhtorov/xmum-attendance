@@ -223,6 +223,7 @@ class TestAttendance(unittest.TestCase):
             subprocess.run(["node", "--check", str(ios_js)], check=True)
 
         self.assertTrue((root / "assets" / "icon-52.png").is_file())
+        self.assertTrue((root / "assets" / "icon-64.png").is_file())
 
     def test_updater_versions_urls_install_modes_and_check(self):
         self.assertEqual(parse_version("v1.1.0"), (1, 1, 0))

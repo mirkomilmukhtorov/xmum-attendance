@@ -56,6 +56,12 @@ PALETTE = {
     "DANGER_FG": "#B91C1C",
     "NEUTRAL_BG": "#EEF2EF",
     "NEUTRAL_FG": "#4B5563",
+    "HERO_BG": "#143E2B",
+    "HERO_ACCENT": "#2B7A54",
+    "HERO_SUB": "#B8DBC9",
+    "HERO_PILL_BG": "#1D5239",
+    "HERO_PILL_BORDER": "#2E7453",
+    "HERO_PILL_FG": "#DCF5E7",
 }
 
 
@@ -206,6 +212,63 @@ def _ui_font() -> str:
     if sys.platform == "darwin":
         return "Helvetica Neue"
     return "DejaVu Sans"
+
+
+def _style_macos_titlebar(root: Any, r: int, g: int, b: int) -> None:
+    """Tint native macOS titlebar seamlessly to match the hero banner."""
+    if sys.platform != "darwin":
+        return
+    try:
+        objc = ctypes.cdll.LoadLibrary("/usr/lib/libobjc.A.dylib")
+        ctypes.cdll.LoadLibrary("/System/Library/Frameworks/AppKit.framework/AppKit")
+        objc.objc_getClass.restype = ctypes.c_void_p
+        objc.objc_getClass.argtypes = [ctypes.c_char_p]
+        objc.sel_registerName.restype = ctypes.c_void_p
+        objc.sel_registerName.argtypes = [ctypes.c_char_p]
+
+        msg_void = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+        msg_cnt = ctypes.CFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+        msg_idx = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong)(("objc_msgSend", objc))
+        msg_bool = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool)(("objc_msgSend", objc))
+        msg_int = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long)(("objc_msgSend", objc))
+        msg_obj = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+        msg_rgba = ctypes.CFUNCTYPE(
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+        )(("objc_msgSend", objc))
+        msg_str = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p)(("objc_msgSend", objc))
+        msg_app = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+
+        nsapp = msg_void(objc.objc_getClass(b"NSApplication"), objc.sel_registerName(b"sharedApplication"))
+        wins = msg_void(nsapp, objc.sel_registerName(b"windows"))
+        if msg_cnt(wins, objc.sel_registerName(b"count")) > 0:
+            win = msg_idx(wins, objc.sel_registerName(b"objectAtIndex:"), 0)
+            color = msg_rgba(
+                objc.objc_getClass(b"NSColor"),
+                objc.sel_registerName(b"colorWithSRGBRed:green:blue:alpha:"),
+                r / 255.0, g / 255.0, b / 255.0, 1.0,
+            )
+            msg_bool(win, objc.sel_registerName(b"setTitlebarAppearsTransparent:"), True)
+            msg_int(win, objc.sel_registerName(b"setTitleVisibility:"), 1)
+            msg_obj(win, objc.sel_registerName(b"setBackgroundColor:"), color)
+    except Exception:
+        pass
+
+
+def _style_windows_titlebar(root: Any, r: int, g: int, b: int) -> None:
+    """Tint Windows 11 titlebar to match the XMUM green hero banner (no-op on Win 10)."""
+    if sys.platform != "win32":
+        return
+    try:
+        hwnd = ctypes.windll.user32.GetParent(root.winfo_id())  # type: ignore[attr-defined]
+        dwmapi = ctypes.windll.dwmapi  # type: ignore[attr-defined]
+        # COLORREF uses 0x00BBGGRR
+        caption_color = ctypes.c_int((b << 16) | (g << 8) | r)
+        text_color = ctypes.c_int(0x00FFFFFF)
+        dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(caption_color), 4)
+        dwmapi.DwmSetWindowAttribute(hwnd, 36, ctypes.byref(text_color), 4)
+    except Exception:
+        pass
 
 
 def run_gui(args: argparse.Namespace) -> int:
@@ -362,12 +425,12 @@ def run_gui(args: argparse.Namespace) -> int:
             self._showing_placeholder = False
             self._revealed = False
 
-            inner = tk.Frame(self, bg=C["SURFACE"], padx=10, pady=8)
+            inner = tk.Frame(self, bg=C["SURFACE"], padx=12, pady=10)
             inner.pack(fill="x", expand=True)
 
             self.entry = tk.Entry(
                 inner,
-                font=(FONT, 11),
+                font=(FONT, 12),
                 bg=C["SURFACE"],
                 fg=C["TEXT"],
                 insertbackground=C["PRIMARY"],
@@ -436,7 +499,7 @@ def run_gui(args: argparse.Namespace) -> int:
     class StatusBadge(tk.Canvas):
         def __init__(self, parent: tk.Misc, kind: str = "ok", bg_color: Optional[str] = None) -> None:
             bg = bg_color or C["SURFACE"]
-            super().__init__(parent, width=48, height=48, bg=bg, highlightthickness=0, bd=0)
+            super().__init__(parent, width=56, height=56, bg=bg, highlightthickness=0, bd=0)
             if kind == "ok":
                 fill, fg = C["SUCCESS_BG"], C["SUCCESS_FG"]
             elif kind == "warn":
@@ -444,14 +507,14 @@ def run_gui(args: argparse.Namespace) -> int:
             else:
                 fill, fg = C["DANGER_BG"], C["DANGER_FG"]
 
-            self.create_oval(3, 3, 45, 45, fill=fill, outline=fill)
+            self.create_oval(4, 4, 52, 52, fill=fill, outline=fill)
             if kind == "ok":
-                self.create_line(15, 25, 21, 31, 34, 17, fill=fg, width=3.2, capstyle="round", joinstyle="round")
+                self.create_line(18, 29, 25, 36, 39, 20, fill=fg, width=3.5, capstyle="round", joinstyle="round")
             elif kind == "warn":
-                self.create_oval(21, 21, 27, 27, fill=fg, outline=fg)
+                self.create_oval(24, 24, 32, 32, fill=fg, outline=fg)
             else:
-                self.create_line(24, 14, 24, 27, fill=fg, width=3.2, capstyle="round")
-                self.create_oval(22.3, 31.5, 25.7, 34.9, fill=fg, outline=fg)
+                self.create_line(28, 17, 28, 31, fill=fg, width=3.5, capstyle="round")
+                self.create_oval(26.1, 36.2, 29.9, 40.0, fill=fg, outline=fg)
 
     class SmoothProgressBar(tk.Canvas):
         def __init__(self, parent: tk.Misc, width: int = 280, height: int = 8) -> None:
@@ -507,14 +570,16 @@ def run_gui(args: argparse.Namespace) -> int:
     root.configure(bg=C["BG"])
     root.resizable(False, False)
 
-    win_w, win_h = 460, 510
+    win_w, win_h = 540, 600
     sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
     root.geometry(f"{win_w}x{win_h}+{(sw - win_w) // 2}+{(sh - win_h) // 2}")
+    root.after(20, lambda: (_style_macos_titlebar(root, 0x14, 0x3E, 0x2B), _style_windows_titlebar(root, 0x14, 0x3E, 0x2B)))
 
-    # Window & crisp header logo
+    # Window & crisp hero logo
     icon_ico = _resource_path("assets/icon.ico")
     icon_png = _resource_path("assets/icon.png")
     icon_52 = _resource_path("assets/icon-52.png")
+    icon_64 = _resource_path("assets/icon-64.png")
     if sys.platform == "win32" and icon_ico.is_file():
         try:
             root.iconbitmap(str(icon_ico))
@@ -527,48 +592,50 @@ def run_gui(args: argparse.Namespace) -> int:
             pass
 
     header_logo = None
-    if icon_52.is_file():
+    for candidate_icon in (icon_64, icon_52):
+        if candidate_icon.is_file():
+            try:
+                header_logo = tk.PhotoImage(file=str(candidate_icon))
+                break
+            except Exception:
+                header_logo = None
+    if header_logo is None and icon_png.is_file():
         try:
-            header_logo = tk.PhotoImage(file=str(icon_52))
-        except Exception:
-            header_logo = None
-    elif icon_png.is_file():
-        try:
-            header_logo = tk.PhotoImage(file=str(icon_png)).subsample(20, 20)
+            header_logo = tk.PhotoImage(file=str(icon_png)).subsample(16, 16)
         except Exception:
             header_logo = None
 
-    # Top Header Bar
-    header = tk.Frame(root, bg=C["SURFACE"], padx=20, pady=14)
+    # Unified XMUM Forest Green Hero Banner
+    header = tk.Frame(root, bg=C["HERO_BG"], padx=24, pady=18)
     header.pack(fill="x")
-    tk.Frame(root, bg=C["DIVIDER"], height=1).pack(fill="x")
+    tk.Frame(root, bg=C["HERO_ACCENT"], height=3).pack(fill="x")
 
     if header_logo is not None:
-        lbl_logo = tk.Label(header, image=header_logo, bg=C["SURFACE"], bd=0)
+        lbl_logo = tk.Label(header, image=header_logo, bg=C["HERO_BG"], bd=0)
         lbl_logo.image = header_logo
-        lbl_logo.pack(side="left", padx=(0, 12))
+        lbl_logo.pack(side="left", padx=(0, 14))
 
-    title_box = tk.Frame(header, bg=C["SURFACE"])
+    title_box = tk.Frame(header, bg=C["HERO_BG"])
     title_box.pack(side="left", fill="x", expand=True)
     tk.Label(
         title_box, text="XMUM Attendance",
-        font=(FONT, 15, "bold"), fg=C["PRIMARY"], bg=C["SURFACE"], anchor="w",
+        font=(FONT, 19, "bold"), fg="#FFFFFF", bg=C["HERO_BG"], anchor="w",
     ).pack(fill="x")
     tk.Label(
         title_box, text="1-Click Classroom Check-In",
-        font=(FONT, 10), fg=C["MUTED"], bg=C["SURFACE"], anchor="w",
-    ).pack(fill="x", pady=(1, 0))
+        font=(FONT, 11), fg=C["HERO_SUB"], bg=C["HERO_BG"], anchor="w",
+    ).pack(fill="x", pady=(2, 0))
 
-    ver_pill = tk.Frame(header, bg=C["BORDER"], padx=1, pady=1)
-    ver_pill.pack(side="right", anchor="n", pady=2)
+    ver_pill = tk.Frame(header, bg=C["HERO_PILL_BORDER"], padx=1, pady=1)
+    ver_pill.pack(side="right", anchor="n", pady=3)
     tk.Label(
         ver_pill, text=f"v{__version__}",
-        font=(FONT, 9, "bold"), fg=C["MUTED"], bg=C["BG"], padx=8, pady=2,
+        font=(FONT, 9, "bold"), fg=C["HERO_PILL_FG"], bg=C["HERO_PILL_BG"], padx=10, pady=3,
     ).pack()
 
     # Auto-update banner slot (shown smoothly when a newer release exists)
     banner_slot = tk.Frame(root, bg=C["BG"])
-    banner_slot.pack(fill="x", padx=20)
+    banner_slot.pack(fill="x", padx=24)
 
     def show_update_banner(update_info: Dict[str, Any]) -> None:
         for child in banner_slot.winfo_children():
@@ -625,19 +692,19 @@ def run_gui(args: argparse.Namespace) -> int:
         upd_btn_holder[0] = btn
 
     # Main content frame + bottom footer slot
-    main_area = tk.Frame(root, bg=C["BG"], padx=20, pady=16)
+    main_area = tk.Frame(root, bg=C["BG"], padx=24, pady=18)
     main_area.pack(fill="both", expand=True)
 
     card_border = tk.Frame(main_area, bg=C["BORDER"], padx=1, pady=1)
     card_border.pack(fill="both", expand=True)
-    card = tk.Frame(card_border, bg=C["SURFACE"], padx=20, pady=18)
+    card = tk.Frame(card_border, bg=C["SURFACE"], padx=24, pady=22)
     card.pack(fill="both", expand=True)
 
     controls_slot = tk.Frame(main_area, bg=C["BG"])
-    controls_slot.pack(fill="x", pady=(10, 0))
+    controls_slot.pack(fill="x", pady=(12, 0))
 
     footer_slot = tk.Frame(main_area, bg=C["BG"])
-    footer_slot.pack(fill="x", pady=(10, 0))
+    footer_slot.pack(fill="x", pady=(12, 0))
 
     prefs: Dict[str, Any] = load_prefs()
     watcher_ref: List[Optional[AttendanceWatcher]] = [None]
@@ -688,17 +755,17 @@ def run_gui(args: argparse.Namespace) -> int:
             left = tk.Frame(row, bg=C["SURFACE_ALT"])
             left.pack(side="left", fill="x", expand=True)
             title = " ".join(p for p in (c.get("courseCode"), c.get("courseName")) if p) or "Class"
-            if len(title) > 28:
-                title = title[:27].rstrip() + "…"
+            if len(title) > 36:
+                title = title[:35].rstrip() + "…"
             room = c.get("roomName") or "Campus"
             time_str = f"{c.get('startClassTime') or '--:--'}–{c.get('endClassTime') or '--:--'}"
 
             tk.Label(
-                left, text=title, font=(FONT, 10, "bold"),
+                left, text=title, font=(FONT, 11, "bold"),
                 fg=C["TEXT"], bg=C["SURFACE_ALT"], anchor="w",
             ).pack(fill="x")
             tk.Label(
-                left, text=f"{time_str}  ·  {room}", font=(FONT, 9),
+                left, text=f"{time_str}  ·  {room}", font=(FONT, 10),
                 fg=C["MUTED"], bg=C["SURFACE_ALT"], anchor="w",
             ).pack(fill="x")
 
@@ -736,11 +803,11 @@ def run_gui(args: argparse.Namespace) -> int:
         default_val: bool,
     ) -> tk.Frame:
         chk_frame = tk.Frame(parent, bg=C["BG"], cursor="hand2")
-        chk_canvas = tk.Canvas(chk_frame, width=17, height=17, bg=C["BG"], highlightthickness=0, bd=0, cursor="hand2")
+        chk_canvas = tk.Canvas(chk_frame, width=19, height=19, bg=C["BG"], highlightthickness=0, bd=0, cursor="hand2")
         chk_canvas.pack(side="left")
         chk_lbl = tk.Label(
-            chk_frame, text=label, font=(FONT, 9, "bold"),
-            fg=C["MUTED"], bg=C["BG"], padx=5, cursor="hand2",
+            chk_frame, text=label, font=(FONT, 10, "bold"),
+            fg=C["MUTED"], bg=C["BG"], padx=6, cursor="hand2",
         )
         chk_lbl.pack(side="left")
 
@@ -748,10 +815,10 @@ def run_gui(args: argparse.Namespace) -> int:
             chk_canvas.delete("all")
             checked = bool(prefs.get(pref_key, default_val))
             if checked:
-                draw_round_rect(chk_canvas, 1, 1, 16, 16, 4, fill=C["PRIMARY"], outline=C["PRIMARY"], width=1)
-                chk_canvas.create_line(4.5, 9.0, 7.5, 12.0, 13.0, 5.5, fill="#FFFFFF", width=2.0, capstyle="round", joinstyle="round")
+                draw_round_rect(chk_canvas, 1, 1, 18, 18, 4, fill=C["PRIMARY"], outline=C["PRIMARY"], width=1)
+                chk_canvas.create_line(5.0, 10.0, 8.2, 13.2, 14.2, 6.2, fill="#FFFFFF", width=2.2, capstyle="round", joinstyle="round")
             else:
-                draw_round_rect(chk_canvas, 1, 1, 16, 16, 4, fill=C["SURFACE"], outline=C["INPUT_BORDER"], width=1)
+                draw_round_rect(chk_canvas, 1, 1, 18, 18, 4, fill=C["SURFACE"], outline=C["INPUT_BORDER"], width=1)
 
         def toggle(_e: Any = None) -> None:
             prefs[pref_key] = not bool(prefs.get(pref_key, default_val))
@@ -782,9 +849,19 @@ def run_gui(args: argparse.Namespace) -> int:
         ctrl_row.pack(fill="x")
 
         make_checkbox(ctrl_row, "Refresh Wi-Fi", "refresh_wifi", True).pack(side="left")
-        make_checkbox(ctrl_row, "Sync APs", "sync_room_ap", True).pack(side="left", padx=(10, 0))
+        make_checkbox(ctrl_row, "Sync APs", "sync_room_ap", True).pack(side="left", padx=(14, 0))
 
         watch_btn_holder: List[Optional[RoundedButton]] = [None]
+        watch_hint_holder: List[Optional[tk.Label]] = [None]
+
+        def update_watch_hint(enabled: bool) -> None:
+            lbl = watch_hint_holder[0]
+            if lbl is None:
+                return
+            if enabled:
+                lbl.pack(fill="x", pady=(5, 0))
+            else:
+                lbl.pack_forget()
 
         def toggle_watch() -> None:
             new_val = not bool(prefs.get("watch_enabled", False))
@@ -794,6 +871,7 @@ def run_gui(args: argparse.Namespace) -> int:
             if btn is not None:
                 btn.set_text("Watch: ON" if new_val else "Watch: OFF")
                 btn.set_variant("primary" if new_val else "secondary")
+            update_watch_hint(new_val)
             if new_val:
                 start_watcher_if_enabled()
             else:
@@ -805,75 +883,83 @@ def run_gui(args: argparse.Namespace) -> int:
             text="Watch: ON" if watch_on else "Watch: OFF",
             command=toggle_watch,
             variant="primary" if watch_on else "secondary",
-            width=102,
-            height=28,
-            radius=7,
-            font_size=9,
+            width=116,
+            height=32,
+            radius=8,
+            font_size=10,
             bg_parent=C["BG"],
         )
         watch_btn.pack(side="right")
         watch_btn_holder[0] = watch_btn
 
+        watch_hint = tk.Label(
+            controls_slot,
+            text="Watching schedule in background — alerts you when attendance opens",
+            font=(FONT, 9), fg=C["SUCCESS_FG"], bg=C["BG"], anchor="w",
+        )
+        watch_hint_holder[0] = watch_hint
+        update_watch_hint(watch_on)
+
         btn_check = RoundedButton(
             footer_slot, text="Check Again", command=lambda: show_status_screen(),
-            variant="primary", width=130, height=38, bg_parent=C["BG"],
+            variant="primary", width=154, height=42, font_size=11, bg_parent=C["BG"],
         )
         btn_check.pack(side="left")
 
         btn_switch = RoundedButton(
             footer_slot, text="Switch Account",
             command=lambda: (stop_watcher(), clear_credentials(), show_login_screen()),
-            variant="secondary", width=140, height=38, bg_parent=C["BG"],
+            variant="secondary", width=166, height=42, font_size=11, bg_parent=C["BG"],
         )
-        btn_switch.pack(side="left", padx=(10, 0))
+        btn_switch.pack(side="left", padx=(12, 0))
 
         btn_close = RoundedButton(
             footer_slot, text="Close", command=on_close,
-            variant="secondary", width=96, height=38, bg_parent=C["BG"],
+            variant="secondary", width=112, height=42, font_size=11, bg_parent=C["BG"],
         )
         btn_close.pack(side="right")
 
     def show_open_alert(course: Dict[str, Any], _all_classes: Optional[List[Dict[str, Any]]] = None) -> None:
         clear_content()
-        StatusBadge(card, kind="warn").pack(pady=(2, 6))
+        StatusBadge(card, kind="warn").pack(pady=(4, 10))
         tk.Label(
-            card, text="Attendance Open Now", font=(FONT, 14, "bold"),
+            card, text="Attendance Open Now", font=(FONT, 16, "bold"),
             fg=C["WARN_FG"], bg=C["SURFACE"],
         ).pack()
         tk.Label(
             card, text="Check in once you are seated inside the classroom.",
-            font=(FONT, 9), fg=C["MUTED"], bg=C["SURFACE"],
-        ).pack(pady=(2, 10))
+            font=(FONT, 10), fg=C["MUTED"], bg=C["SURFACE"],
+        ).pack(pady=(3, 14))
 
         info_wrap = tk.Frame(card, bg=C["BORDER"], padx=1, pady=1)
-        info_wrap.pack(fill="x", pady=(0, 12))
-        info = tk.Frame(info_wrap, bg=C["SURFACE_ALT"], padx=14, pady=10)
+        info_wrap.pack(fill="x", pady=(0, 16))
+        info = tk.Frame(info_wrap, bg=C["SURFACE_ALT"], padx=16, pady=14)
         info.pack(fill="x")
 
         top_row = tk.Frame(info, bg=C["SURFACE_ALT"])
         top_row.pack(fill="x")
         title = " ".join(p for p in (course.get("courseCode"), course.get("courseName")) if p) or "Classroom Session"
         tk.Label(
-            top_row, text=title, font=(FONT, 11, "bold"),
-            fg=C["TEXT"], bg=C["SURFACE_ALT"], anchor="w", wraplength=255, justify="left",
+            top_row, text=title, font=(FONT, 12, "bold"),
+            fg=C["TEXT"], bg=C["SURFACE_ALT"], anchor="w", wraplength=320, justify="left",
         ).pack(side="left", fill="x", expand=True)
-        make_pill(top_row, "OPEN", C["WARN_BG"], C["WARN_FG"]).pack(side="right", padx=(8, 0))
+        make_pill(top_row, "OPEN", C["WARN_BG"], C["WARN_FG"]).pack(side="right", padx=(10, 0))
 
         room = course.get("roomName") or "Campus"
         time_range = ""
         if course.get("startClassTime") and course.get("endClassTime"):
             time_range = f"  ·  {course.get('startClassTime')}–{course.get('endClassTime')}"
         tk.Label(
-            info, text=f"Room {room}{time_range}", font=(FONT, 10),
+            info, text=f"Room {room}{time_range}", font=(FONT, 11),
             fg=C["MUTED"], bg=C["SURFACE_ALT"], anchor="w",
-        ).pack(fill="x", pady=(4, 0))
+        ).pack(fill="x", pady=(5, 0))
 
         ap_var = tk.StringVar(value="Checking classroom Wi-Fi AP...")
         lbl_ap = tk.Label(
-            info, textvariable=ap_var, font=(FONT, 9, "bold"),
+            info, textvariable=ap_var, font=(FONT, 10, "bold"),
             fg=C["SUBTLE"], bg=C["SURFACE_ALT"], anchor="w",
         )
-        lbl_ap.pack(fill="x", pady=(4, 0))
+        lbl_ap.pack(fill="x", pady=(5, 0))
 
         def check_ap_bg() -> None:
             sync_on = (not args.no_ap_sync) and bool(prefs.get("sync_room_ap", True))
@@ -889,7 +975,7 @@ def run_gui(args: argparse.Namespace) -> int:
         cta_label = "Refresh Wi-Fi & Check In" if prefs.get("refresh_wifi", True) else "Check In Now"
         RoundedButton(
             card, text=cta_label, command=lambda: show_status_screen(),
-            variant="primary", width=376, height=40, radius=9, font_size=11,
+            variant="primary", width=444, height=44, radius=9, font_size=12,
             bg_parent=C["SURFACE"],
         ).pack(fill="x")
 
@@ -911,56 +997,56 @@ def run_gui(args: argparse.Namespace) -> int:
         center_box.pack(expand=True, fill="both")
 
         lbl_status = tk.Label(
-            center_box, textvariable=status_var, font=(FONT, 13, "bold"),
-            fg=C["TEXT"], bg=C["SURFACE"], wraplength=370, justify="center",
+            center_box, textvariable=status_var, font=(FONT, 15, "bold"),
+            fg=C["TEXT"], bg=C["SURFACE"], wraplength=440, justify="center",
         )
-        lbl_status.pack(pady=(34, 6))
+        lbl_status.pack(pady=(56, 8))
 
         lbl_detail = tk.Label(
-            center_box, textvariable=detail_var, font=(FONT, 10),
-            fg=C["MUTED"], bg=C["SURFACE"], wraplength=370, justify="center",
+            center_box, textvariable=detail_var, font=(FONT, 11),
+            fg=C["MUTED"], bg=C["SURFACE"], wraplength=440, justify="center",
         )
-        lbl_detail.pack(pady=(0, 18))
+        lbl_detail.pack(pady=(0, 22))
 
-        prog = SmoothProgressBar(center_box, width=260, height=8)
+        prog = SmoothProgressBar(center_box, width=320, height=9)
         prog.pack()
         prog.start()
         active_progress.append(prog)
 
         def finish_course(headline: str, badge_label: str, course: Dict[str, Any]) -> None:
             clear_content()
-            StatusBadge(card, kind="ok").pack(pady=(6, 10))
+            StatusBadge(card, kind="ok").pack(pady=(14, 12))
             tk.Label(
-                card, text=headline, font=(FONT, 14, "bold"),
+                card, text=headline, font=(FONT, 16, "bold"),
                 fg=C["SUCCESS_FG"], bg=C["SURFACE"],
             ).pack()
             tk.Label(
-                card, text=f"Signed in as {username}", font=(FONT, 9),
+                card, text=f"Signed in as {username}", font=(FONT, 10),
                 fg=C["SUBTLE"], bg=C["SURFACE"],
-            ).pack(pady=(2, 14))
+            ).pack(pady=(3, 18))
 
             info_wrap = tk.Frame(card, bg=C["BORDER"], padx=1, pady=1)
             info_wrap.pack(fill="x", pady=(2, 4))
-            info = tk.Frame(info_wrap, bg=C["SURFACE_ALT"], padx=14, pady=12)
+            info = tk.Frame(info_wrap, bg=C["SURFACE_ALT"], padx=16, pady=14)
             info.pack(fill="x")
 
             top_row = tk.Frame(info, bg=C["SURFACE_ALT"])
             top_row.pack(fill="x")
             title = " ".join(p for p in (course.get("courseCode"), course.get("courseName")) if p) or "Classroom Session"
             tk.Label(
-                top_row, text=title, font=(FONT, 11, "bold"),
-                fg=C["TEXT"], bg=C["SURFACE_ALT"], anchor="w", wraplength=255, justify="left",
+                top_row, text=title, font=(FONT, 12, "bold"),
+                fg=C["TEXT"], bg=C["SURFACE_ALT"], anchor="w", wraplength=320, justify="left",
             ).pack(side="left", fill="x", expand=True)
-            make_pill(top_row, badge_label, C["SUCCESS_BG"], C["SUCCESS_FG"]).pack(side="right", padx=(8, 0))
+            make_pill(top_row, badge_label, C["SUCCESS_BG"], C["SUCCESS_FG"]).pack(side="right", padx=(10, 0))
 
             room = course.get("roomName") or "Campus"
             time_range = ""
             if course.get("startClassTime") and course.get("endClassTime"):
                 time_range = f"  ·  {course.get('startClassTime')}–{course.get('endClassTime')}"
             tk.Label(
-                info, text=f"Room {room}{time_range}", font=(FONT, 10),
+                info, text=f"Room {room}{time_range}", font=(FONT, 11),
                 fg=C["MUTED"], bg=C["SURFACE_ALT"], anchor="w",
-            ).pack(fill="x", pady=(4, 0))
+            ).pack(fill="x", pady=(5, 0))
 
             build_controls_and_footer()
             launch_ap_report(course)
@@ -969,13 +1055,13 @@ def run_gui(args: argparse.Namespace) -> int:
         def finish_classes(headline: str, subtitle: str, classes: List[Dict[str, Any]]) -> None:
             clear_content()
             hdr = tk.Frame(card, bg=C["SURFACE"])
-            hdr.pack(fill="x", pady=(0, 4))
+            hdr.pack(fill="x", pady=(0, 6))
             tk.Label(
-                hdr, text=headline, font=(FONT, 12, "bold"),
+                hdr, text=headline, font=(FONT, 14, "bold"),
                 fg=C["TEXT"], bg=C["SURFACE"], anchor="w",
             ).pack(fill="x")
             tk.Label(
-                hdr, text=subtitle, font=(FONT, 9),
+                hdr, text=subtitle, font=(FONT, 10),
                 fg=C["MUTED"], bg=C["SURFACE"], anchor="w",
             ).pack(fill="x", pady=(2, 0))
             render_classes_list(classes)
@@ -984,15 +1070,15 @@ def run_gui(args: argparse.Namespace) -> int:
 
         def finish_error(headline: str, msg: str, ask_pin: bool = False) -> None:
             clear_content()
-            StatusBadge(card, kind="err").pack(pady=(6 if ask_pin else 14, 10))
+            StatusBadge(card, kind="err").pack(pady=(12 if ask_pin else 24, 12))
             tk.Label(
-                card, text=headline, font=(FONT, 13, "bold"),
+                card, text=headline, font=(FONT, 15, "bold"),
                 fg=C["DANGER_FG"], bg=C["SURFACE"],
             ).pack()
             tk.Label(
-                card, text=msg, font=(FONT, 10), fg=C["MUTED"], bg=C["SURFACE"],
-                wraplength=360, justify="center",
-            ).pack(pady=(6, 12))
+                card, text=msg, font=(FONT, 11), fg=C["MUTED"], bg=C["SURFACE"],
+                wraplength=440, justify="center",
+            ).pack(pady=(8, 16))
 
             if ask_pin:
                 pin_row = tk.Frame(card, bg=C["SURFACE"])
@@ -1004,11 +1090,11 @@ def run_gui(args: argparse.Namespace) -> int:
                         show_status_screen(pin_code=val)
 
                 pin_entry = StyledEntry(pin_row, placeholder="Enter PIN", on_submit=submit_pin)
-                pin_entry.pack(side="left", ipadx=24)
+                pin_entry.pack(side="left", ipadx=28)
                 RoundedButton(
                     pin_row, text="Submit", command=submit_pin,
-                    variant="primary", width=94, height=36, bg_parent=C["SURFACE"],
-                ).pack(side="left", padx=(8, 0))
+                    variant="primary", width=106, height=40, font_size=11, bg_parent=C["SURFACE"],
+                ).pack(side="left", padx=(10, 0))
                 pin_entry.entry.focus_set()
 
             build_controls_and_footer()
@@ -1062,19 +1148,19 @@ def run_gui(args: argparse.Namespace) -> int:
         clear_content()
 
         tk.Label(
-            card, text="Sign in with XMUM CAS", font=(FONT, 13, "bold"),
+            card, text="Sign in with XMUM CAS", font=(FONT, 15, "bold"),
             fg=C["TEXT"], bg=C["SURFACE"], anchor="w",
         ).pack(fill="x")
         tk.Label(
             card, text="Saved locally on this device only — never sent anywhere else.",
-            font=(FONT, 9), fg=C["MUTED"], bg=C["SURFACE"], anchor="w", wraplength=370, justify="left",
-        ).pack(fill="x", pady=(3, 14))
+            font=(FONT, 10), fg=C["MUTED"], bg=C["SURFACE"], anchor="w", wraplength=440, justify="left",
+        ).pack(fill="x", pady=(4, 18))
 
-        tk.Label(card, text="Student ID", font=(FONT, 10, "bold"), fg=C["TEXT"], bg=C["SURFACE"], anchor="w").pack(fill="x")
+        tk.Label(card, text="Student ID", font=(FONT, 11, "bold"), fg=C["TEXT"], bg=C["SURFACE"], anchor="w").pack(fill="x")
         ent_user = StyledEntry(card, placeholder="CST2309001")
-        ent_user.pack(fill="x", pady=(4, 12))
+        ent_user.pack(fill="x", pady=(5, 14))
 
-        tk.Label(card, text="CAS Password", font=(FONT, 10, "bold"), fg=C["TEXT"], bg=C["SURFACE"], anchor="w").pack(fill="x")
+        tk.Label(card, text="CAS Password", font=(FONT, 11, "bold"), fg=C["TEXT"], bg=C["SURFACE"], anchor="w").pack(fill="x")
         err_var = tk.StringVar(value="")
 
         def on_save() -> None:
@@ -1087,20 +1173,20 @@ def run_gui(args: argparse.Namespace) -> int:
             show_status_screen()
 
         ent_pass = StyledEntry(card, placeholder="Enter CAS password", is_password=True, on_submit=on_save)
-        ent_pass.pack(fill="x", pady=(4, 6))
+        ent_pass.pack(fill="x", pady=(5, 8))
 
-        tk.Label(card, textvariable=err_var, font=(FONT, 9), fg=C["DANGER_FG"], bg=C["SURFACE"], anchor="w").pack(fill="x", pady=(2, 8))
+        tk.Label(card, textvariable=err_var, font=(FONT, 10), fg=C["DANGER_FG"], bg=C["SURFACE"], anchor="w").pack(fill="x", pady=(2, 10))
 
         RoundedButton(
             card, text="Save & Check In", command=on_save,
-            variant="primary", width=376, height=40, radius=9, font_size=11,
+            variant="primary", width=444, height=44, radius=9, font_size=12,
             bg_parent=C["SURFACE"],
-        ).pack(fill="x", pady=(4, 10))
+        ).pack(fill="x", pady=(4, 14))
 
         tk.Label(
             card,
             text="Optional Room-AP Sync shares only anonymous classroom + Wi-Fi BSSID (never your ID/password). Toggle off anytime via Sync APs.",
-            font=(FONT, 8), fg=C["SUBTLE"], bg=C["SURFACE"], anchor="w", wraplength=372, justify="left",
+            font=(FONT, 9), fg=C["SUBTLE"], bg=C["SURFACE"], anchor="w", wraplength=440, justify="left",
         ).pack(fill="x")
 
         ent_user.entry.focus_set()
