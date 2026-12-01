@@ -7,9 +7,13 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 
+from server.ap_registry_server import RoomAPStore, create_server
 from xmum_attendance.cas_rsa import encrypt_cas_password
 from xmum_attendance.client import (
     AuthError,
@@ -28,6 +32,12 @@ from xmum_attendance.credentials import (
     save_prefs,
 )
 from xmum_attendance.notifier import AttendanceWatcher, is_near_class_window, send_notification
+from xmum_attendance.room_ap import (
+    check_room_ap_match,
+    parse_macos_wifi_summary,
+    parse_windows_wifi_interface,
+    report_verified_room_ap,
+)
 from xmum_attendance.updater import (
     check_for_update,
     detect_install_mode,
@@ -325,9 +335,15 @@ class TestAttendance(unittest.TestCase):
         # Preferences persistence
         with tempfile.TemporaryDirectory() as tmp:
             pp = Path(tmp) / "prefs.json"
-            self.assertEqual(load_prefs(prefs_path=pp, platform="darwin"), {"refresh_wifi": True, "watch_enabled": False})
-            save_prefs({"refresh_wifi": False, "watch_enabled": True}, prefs_path=pp, platform="darwin")
-            self.assertEqual(load_prefs(prefs_path=pp, platform="darwin"), {"refresh_wifi": False, "watch_enabled": True})
+            self.assertEqual(
+                load_prefs(prefs_path=pp, platform="darwin"),
+                {"refresh_wifi": True, "watch_enabled": False, "sync_room_ap": True},
+            )
+            save_prefs({"refresh_wifi": False, "watch_enabled": True, "sync_room_ap": False}, prefs_path=pp, platform="darwin")
+            self.assertEqual(
+                load_prefs(prefs_path=pp, platform="darwin"),
+                {"refresh_wifi": False, "watch_enabled": True, "sync_room_ap": False},
+            )
 
         # Notifier commands
         mac_notify_cmds = []
@@ -366,6 +382,107 @@ class TestAttendance(unittest.TestCase):
         self.assertEqual(len(newly_2), 0)
         self.assertEqual(len(notices), 1)
         self.assertEqual(len(opened_events), 1)
+
+    def test_room_ap_parsing_client_and_registry_server(self):
+        win_out = (
+            "    Name                   : Wi-Fi\n"
+            "    State                  : connected\n"
+            "    SSID                   : Student-5G\n"
+            "    AP BSSID               : AA-BB-CC-DD-EE-11\n"
+            "    Band                   : 5 GHz\n"
+            "    Signal                 : 86%\n"
+        )
+        win_info = parse_windows_wifi_interface(win_out)
+        self.assertEqual(win_info["ssid"], "Student-5G")
+        self.assertEqual(win_info["bssid"], "aa:bb:cc:dd:ee:11")
+        self.assertEqual(win_info["band"], "5 GHz")
+        self.assertEqual(win_info["signal_pct"], 86)
+        self.assertFalse(win_info["redacted"])
+
+        mac_out = "  BSSID : <redacted>\n  SSID : <redacted>\n"
+        mac_info = parse_macos_wifi_summary(mac_out)
+        self.assertEqual(mac_info["bssid"], "")
+        self.assertTrue(mac_info["redacted"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "rooms.db"
+            cache_path = Path(tmp) / "room_aps.json"
+
+            # Store validation & HTTP server round-trip
+            srv = create_server(host="127.0.0.1", port=0, db_path=db_path)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            base_url = f"http://127.0.0.1:{port}"
+            try:
+                # 1. Local only when sync_enabled=False
+                posts = []
+                r_off = report_verified_room_ap(
+                    "A2#G11",
+                    win_info,
+                    sync_enabled=False,
+                    cache_path=cache_path,
+                    platform="darwin",
+                    post_fn=lambda u, p, to: posts.append(u),
+                )
+                self.assertTrue(r_off["recorded_local"])
+                self.assertFalse(r_off["synced"])
+                self.assertEqual(posts, [])
+
+                # 2. Real HTTP POST to live test server when sync_enabled=True
+                r_on = report_verified_room_ap(
+                    "A2#G11",
+                    win_info,
+                    sync_enabled=True,
+                    registry_url=base_url,
+                    cache_path=cache_path,
+                    platform="darwin",
+                )
+                self.assertTrue(r_on["recorded_local"])
+                self.assertTrue(r_on["synced"])
+                self.assertEqual(r_on["seenCount"], 1)
+
+                # 3. GET /health, GET room, GET lookup
+                with urllib.request.urlopen(f"{base_url}/health") as resp:
+                    health = json.loads(resp.read().decode())
+                self.assertEqual(health, {"ok": True, "rooms": 1, "aps": 1})
+
+                with urllib.request.urlopen(f"{base_url}/api/v1/lookup?bssid=aa:bb:cc:dd:ee:11") as resp:
+                    lookup = json.loads(resp.read().decode())
+                self.assertEqual(lookup["matches"][0]["roomName"], "A2#G11")
+
+                # 4. Bad BSSID rejected with 400
+                req = urllib.request.Request(
+                    f"{base_url}/api/v1/rooms/report",
+                    data=json.dumps({"roomName": "A2#G11", "bssid": "00:00:00:00:00:00"}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req)
+                self.assertEqual(ctx.exception.code, 400)
+                ctx.exception.close()
+
+                # 5. Match / mismatch / redacted detection
+                m_ok = check_room_ap_match("A2#G11", win_info, sync_enabled=True, registry_url=base_url, cache_path=cache_path, platform="darwin")
+                self.assertEqual(m_ok["status"], "matched")
+
+                m_diff = check_room_ap_match(
+                    "A2#G11",
+                    {"bssid": "aa:bb:cc:dd:ee:99", "redacted": False},
+                    sync_enabled=True,
+                    registry_url=base_url,
+                    cache_path=cache_path,
+                    platform="darwin",
+                )
+                self.assertEqual(m_diff["status"], "different_ap")
+
+                m_red = check_room_ap_match("A2#G11", mac_info, sync_enabled=True, registry_url=base_url, cache_path=cache_path, platform="darwin")
+                self.assertEqual(m_red["status"], "redacted")
+            finally:
+                srv.shutdown()
+                srv.store.close()
+                srv.server_close()
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ from .credentials import (
     save_prefs,
 )
 from .notifier import AttendanceWatcher
+from .room_ap import check_room_ap_match, get_current_wifi_info, report_verified_room_ap
 from .updater import apply_update, check_for_update
 from .wifi import ensure_campus_wifi
 
@@ -162,15 +163,25 @@ def run_cli(args: argparse.Namespace) -> int:
         c = outcome["course"]
         title = " ".join(p for p in (c.get("courseCode"), c.get("courseName")) if p)
         _safe_print(f"Already signed in for {title} ({c.get('roomName') or 'Campus'})!")
+        try:
+            sync_on = (not args.no_ap_sync) and bool(load_prefs().get("sync_room_ap", True))
+            report_verified_room_ap(c.get("roomName") or "", get_current_wifi_info(), sync_enabled=sync_on)
+        except Exception:
+            pass
         return 0
     if st == "none_open":
         _safe_print(f"No open attendance slot right now ({outcome['date_iso']}).")
         _safe_print(_format_classes_lines(outcome["classes"]))
         return 0
     if st == "signed_in":
+        sync_on = (not args.no_ap_sync) and bool(load_prefs().get("sync_room_ap", True))
         for r in outcome["results"]:
             title = " ".join(p for p in (r.get("courseCode"), r.get("courseName")) if p)
             _safe_print(f"Signed in & verified: {title} ({r.get('roomName') or 'Campus'})")
+            try:
+                report_verified_room_ap(r.get("roomName") or "", get_current_wifi_info(), sync_enabled=sync_on)
+            except Exception:
+                pass
         return 0
 
     _safe_print(f"Attendance sign-in failed: {outcome.get('message') or 'Unknown error'}", err=True)
@@ -718,39 +729,60 @@ def run_gui(args: argparse.Namespace) -> int:
         watcher_ref[0] = w
         w.start()
 
+    def make_checkbox(
+        parent: tk.Misc,
+        label: str,
+        pref_key: str,
+        default_val: bool,
+    ) -> tk.Frame:
+        chk_frame = tk.Frame(parent, bg=C["BG"], cursor="hand2")
+        chk_canvas = tk.Canvas(chk_frame, width=17, height=17, bg=C["BG"], highlightthickness=0, bd=0, cursor="hand2")
+        chk_canvas.pack(side="left")
+        chk_lbl = tk.Label(
+            chk_frame, text=label, font=(FONT, 9, "bold"),
+            fg=C["MUTED"], bg=C["BG"], padx=5, cursor="hand2",
+        )
+        chk_lbl.pack(side="left")
+
+        def draw() -> None:
+            chk_canvas.delete("all")
+            checked = bool(prefs.get(pref_key, default_val))
+            if checked:
+                draw_round_rect(chk_canvas, 1, 1, 16, 16, 4, fill=C["PRIMARY"], outline=C["PRIMARY"], width=1)
+                chk_canvas.create_line(4.5, 9.0, 7.5, 12.0, 13.0, 5.5, fill="#FFFFFF", width=2.0, capstyle="round", joinstyle="round")
+            else:
+                draw_round_rect(chk_canvas, 1, 1, 16, 16, 4, fill=C["SURFACE"], outline=C["INPUT_BORDER"], width=1)
+
+        def toggle(_e: Any = None) -> None:
+            prefs[pref_key] = not bool(prefs.get(pref_key, default_val))
+            save_prefs(prefs)
+            draw()
+
+        draw()
+        chk_canvas.bind("<Button-1>", toggle)
+        chk_lbl.bind("<Button-1>", toggle)
+        return chk_frame
+
+    def launch_ap_report(course: Dict[str, Any]) -> None:
+        room = str(course.get("roomName") or "").strip()
+        if not room:
+            return
+        sync_on = (not args.no_ap_sync) and bool(prefs.get("sync_room_ap", True))
+
+        def bg() -> None:
+            try:
+                report_verified_room_ap(room, get_current_wifi_info(), sync_enabled=sync_on)
+            except Exception:
+                pass
+
+        threading.Thread(target=bg, daemon=True).start()
+
     def build_controls_and_footer() -> None:
         ctrl_row = tk.Frame(controls_slot, bg=C["BG"])
         ctrl_row.pack(fill="x")
 
-        # Custom light-mode checkbox so macOS Dark Mode never styles native ttk/tk Checkbutton black
-        chk_frame = tk.Frame(ctrl_row, bg=C["BG"], cursor="hand2")
-        chk_frame.pack(side="left")
-
-        chk_canvas = tk.Canvas(chk_frame, width=18, height=18, bg=C["BG"], highlightthickness=0, bd=0, cursor="hand2")
-        chk_canvas.pack(side="left")
-        chk_lbl = tk.Label(
-            chk_frame, text="Refresh Wi-Fi AP", font=(FONT, 9, "bold"),
-            fg=C["MUTED"], bg=C["BG"], padx=6, cursor="hand2",
-        )
-        chk_lbl.pack(side="left")
-
-        def draw_chk() -> None:
-            chk_canvas.delete("all")
-            checked = bool(prefs.get("refresh_wifi", True))
-            if checked:
-                draw_round_rect(chk_canvas, 1, 1, 17, 17, 4, fill=C["PRIMARY"], outline=C["PRIMARY"], width=1)
-                chk_canvas.create_line(5, 9.5, 8, 12.5, 13.5, 6, fill="#FFFFFF", width=2.0, capstyle="round", joinstyle="round")
-            else:
-                draw_round_rect(chk_canvas, 1, 1, 17, 17, 4, fill=C["SURFACE"], outline=C["INPUT_BORDER"], width=1)
-
-        def toggle_refresh(_e: Any = None) -> None:
-            prefs["refresh_wifi"] = not bool(prefs.get("refresh_wifi", True))
-            save_prefs(prefs)
-            draw_chk()
-
-        draw_chk()
-        chk_canvas.bind("<Button-1>", toggle_refresh)
-        chk_lbl.bind("<Button-1>", toggle_refresh)
+        make_checkbox(ctrl_row, "Refresh Wi-Fi", "refresh_wifi", True).pack(side="left")
+        make_checkbox(ctrl_row, "Sync APs", "sync_room_ap", True).pack(side="left", padx=(10, 0))
 
         watch_btn_holder: List[Optional[RoundedButton]] = [None]
 
@@ -773,7 +805,7 @@ def run_gui(args: argparse.Namespace) -> int:
             text="Watch: ON" if watch_on else "Watch: OFF",
             command=toggle_watch,
             variant="primary" if watch_on else "secondary",
-            width=108,
+            width=102,
             height=28,
             radius=7,
             font_size=9,
@@ -803,7 +835,7 @@ def run_gui(args: argparse.Namespace) -> int:
 
     def show_open_alert(course: Dict[str, Any], _all_classes: Optional[List[Dict[str, Any]]] = None) -> None:
         clear_content()
-        StatusBadge(card, kind="warn").pack(pady=(4, 8))
+        StatusBadge(card, kind="warn").pack(pady=(2, 6))
         tk.Label(
             card, text="Attendance Open Now", font=(FONT, 14, "bold"),
             fg=C["WARN_FG"], bg=C["SURFACE"],
@@ -811,11 +843,11 @@ def run_gui(args: argparse.Namespace) -> int:
         tk.Label(
             card, text="Check in once you are seated inside the classroom.",
             font=(FONT, 9), fg=C["MUTED"], bg=C["SURFACE"],
-        ).pack(pady=(2, 12))
+        ).pack(pady=(2, 10))
 
         info_wrap = tk.Frame(card, bg=C["BORDER"], padx=1, pady=1)
-        info_wrap.pack(fill="x", pady=(0, 14))
-        info = tk.Frame(info_wrap, bg=C["SURFACE_ALT"], padx=14, pady=12)
+        info_wrap.pack(fill="x", pady=(0, 12))
+        info = tk.Frame(info_wrap, bg=C["SURFACE_ALT"], padx=14, pady=10)
         info.pack(fill="x")
 
         top_row = tk.Frame(info, bg=C["SURFACE_ALT"])
@@ -835,6 +867,24 @@ def run_gui(args: argparse.Namespace) -> int:
             info, text=f"Room {room}{time_range}", font=(FONT, 10),
             fg=C["MUTED"], bg=C["SURFACE_ALT"], anchor="w",
         ).pack(fill="x", pady=(4, 0))
+
+        ap_var = tk.StringVar(value="Checking classroom Wi-Fi AP...")
+        lbl_ap = tk.Label(
+            info, textvariable=ap_var, font=(FONT, 9, "bold"),
+            fg=C["SUBTLE"], bg=C["SURFACE_ALT"], anchor="w",
+        )
+        lbl_ap.pack(fill="x", pady=(4, 0))
+
+        def check_ap_bg() -> None:
+            sync_on = (not args.no_ap_sync) and bool(prefs.get("sync_room_ap", True))
+            res = check_room_ap_match(str(room), sync_enabled=sync_on)
+            st = res.get("status", "unknown")
+            msg = str(res.get("message") or "")
+            color = C["SUCCESS_FG"] if st == "matched" else (C["WARN_FG"] if st == "different_ap" else C["SUBTLE"])
+            if lbl_ap.winfo_exists():
+                root.after(0, lambda m=msg, col=color: (ap_var.set(m), lbl_ap.config(fg=col)) if lbl_ap.winfo_exists() else None)
+
+        threading.Thread(target=check_ap_bg, daemon=True).start()
 
         cta_label = "Refresh Wi-Fi & Check In" if prefs.get("refresh_wifi", True) else "Check In Now"
         RoundedButton(
@@ -913,6 +963,7 @@ def run_gui(args: argparse.Namespace) -> int:
             ).pack(fill="x", pady=(4, 0))
 
             build_controls_and_footer()
+            launch_ap_report(course)
             start_watcher_if_enabled()
 
         def finish_classes(headline: str, subtitle: str, classes: List[Dict[str, Any]]) -> None:
@@ -1044,7 +1095,13 @@ def run_gui(args: argparse.Namespace) -> int:
             card, text="Save & Check In", command=on_save,
             variant="primary", width=376, height=40, radius=9, font_size=11,
             bg_parent=C["SURFACE"],
-        ).pack(fill="x", pady=(4, 0))
+        ).pack(fill="x", pady=(4, 10))
+
+        tk.Label(
+            card,
+            text="Optional Room-AP Sync shares only anonymous classroom + Wi-Fi BSSID (never your ID/password). Toggle off anytime via Sync APs.",
+            font=(FONT, 8), fg=C["SUBTLE"], bg=C["SURFACE"], anchor="w", wraplength=372, justify="left",
+        ).pack(fill="x")
 
         ent_user.entry.focus_set()
 
@@ -1076,6 +1133,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--reset", action="store_true", help="Reset saved credentials")
     parser.add_argument("--no-wifi-switch", action="store_true", help="Do not automatically switch Wi-Fi")
     parser.add_argument("--no-wifi-refresh", action="store_true", help="Do not force Wi-Fi AP re-association before check-in")
+    parser.add_argument("--no-ap-sync", action="store_true", help="Do not sync anonymous Room-AP BSSIDs with community VPS")
     parser.add_argument("--watch", action="store_true", help="Watch schedule in read-only mode and notify when attendance opens")
     args = parser.parse_args(argv)
 

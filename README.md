@@ -77,16 +77,20 @@ python3 app_entry.py --cli                    # Run in terminal
 python3 app_entry.py --cli --status           # View today's classes without signing in
 python3 app_entry.py --cli --watch            # Watch schedule & notify when attendance opens
 python3 app_entry.py --cli --no-wifi-refresh  # Skip AP roam refresh when already on Student Wi-Fi
+python3 app_entry.py --cli --no-ap-sync       # Disable anonymous Room-AP sync to VPS
 python3 app_entry.py --cli --code 1234        # Submit with lecturer PIN
 python3 app_entry.py --cli --reset            # Clear saved credentials
 ```
 
 ---
 
-## Security & Privacy
+## Security, Privacy & Community Room-AP Registry
 
-- Your XMUM Student ID and password **never leave your device** except to authenticate directly with `https://cas.xmu.edu.my/lyuapServer/v1/tickets` over HTTPS (using XMUM CAS's public RSA encryption).
-- **Windows:** Password encrypted per-user with Windows DPAPI (`CryptProtectData`).
-- **iOS:** Stored in Apple **iOS Keychain**.
-- **macOS / Android:** Stored locally in `~/.xmum-attendance.env` with `chmod 600`.
-- Pure Python standard library + zero third-party runtime packages — every line is auditable in [`xmum_attendance/`](xmum_attendance/).
+- **Credentials never leave your device** except to authenticate directly with `https://cas.xmu.edu.my/lyuapServer/v1/tickets` over HTTPS (using XMUM CAS's public RSA encryption).
+  - **Windows:** Password encrypted per-user with Windows DPAPI (`CryptProtectData`).
+  - **iOS:** Stored in Apple **iOS Keychain**.
+  - **macOS / Android:** Stored locally in `~/.xmum-attendance.env` with `chmod 600`.
+- **Optional Community Room-AP Registry (`https://xmum-ap.149-118-48-80.sslip.io`):**
+  - After a verified classroom sign-in, if **Sync APs** is enabled (default ON in GUI; disable anytime via the **Sync APs** checkbox or `--no-ap-sync`), the app shares **only** the anonymous classroom name, Wi-Fi AP BSSID, SSID/band, and signal % (`{roomName, bssid, ssid, band, signalPct}`) — **never** your Student ID, password, or identity.
+  - When **Watch: ON** detects open attendance, it checks whether your laptop is on the classroom's mapped AP or needs a Wi-Fi AP refresh once seated. *(Note: macOS Sonoma/Sequoia hides BSSIDs unless Location Services access is granted, so Windows 10/11 contributes most room APs.)*
+- Pure Python standard library + zero third-party runtime packages — every line is auditable in [`xmum_attendance/`](xmum_attendance/) and [`server/`](server/).

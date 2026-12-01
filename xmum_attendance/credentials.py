@@ -169,6 +169,7 @@ def clear_credentials(
 _DEFAULT_PREFS: Dict[str, Any] = {
     "refresh_wifi": True,
     "watch_enabled": False,
+    "sync_room_ap": True,
 }
 
 
