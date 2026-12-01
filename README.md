@@ -41,7 +41,7 @@ This app runs **directly on your own laptop or phone** in the classroom:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/installers/install-mac.sh | bash
 ```
-Or download `XMUM-Attendance-macOS-AppleSilicon.zip` from [**Releases**](https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest). *(If macOS says an unsigned downloaded app can't be opened, run `xattr -cr ~/Downloads/Attendance.app` once.)*
+Or download `XMUM-Attendance-macOS.dmg` from [**Releases**](https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest), open it, and drag `Attendance.app` to `Applications`. *(If macOS says an unsigned downloaded app can't be opened, run `xattr -cr /Applications/Attendance.app` once.)*
 
 ---
 
