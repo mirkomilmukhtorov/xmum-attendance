@@ -263,37 +263,53 @@ def _ui_font() -> str:
 
 
 def _style_macos_titlebar(root: Any, r: int, g: int, b: int) -> None:
-    """Tint native macOS titlebar seamlessly to match the hero banner."""
+    """Merge content behind macOS traffic lights (FullSizeContentView) and tint titlebar."""
     if sys.platform != "darwin":
         return
     try:
-        objc = ctypes.cdll.LoadLibrary("/usr/lib/libobjc.A.dylib")
+        objc = ctypes.CDLL(None)
+        if not hasattr(objc, "objc_getClass"):
+            objc = ctypes.cdll.LoadLibrary("/usr/lib/libobjc.A.dylib")
         ctypes.cdll.LoadLibrary("/System/Library/Frameworks/AppKit.framework/AppKit")
         objc.objc_getClass.restype = ctypes.c_void_p
         objc.objc_getClass.argtypes = [ctypes.c_char_p]
         objc.sel_registerName.restype = ctypes.c_void_p
         objc.sel_registerName.argtypes = [ctypes.c_char_p]
 
-        msg_void = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-        msg_cnt = ctypes.CFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-        msg_idx = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong)(("objc_msgSend", objc))
-        msg_bool = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool)(("objc_msgSend", objc))
-        msg_int = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long)(("objc_msgSend", objc))
-        msg_obj = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-        msg_rgba = ctypes.CFUNCTYPE(
+        msg_void = ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+        msg_cnt = ctypes.PYFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+        msg_idx = ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong)(("objc_msgSend", objc))
+        msg_bool = ctypes.PYFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool)(("objc_msgSend", objc))
+        msg_int = ctypes.PYFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long)(("objc_msgSend", objc))
+        msg_set_ulong = ctypes.PYFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong)(("objc_msgSend", objc))
+        msg_obj = ctypes.PYFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+        msg_cstr = ctypes.PYFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+        msg_rgba = ctypes.PYFUNCTYPE(
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
         )(("objc_msgSend", objc))
 
         nsapp = msg_void(objc.objc_getClass(b"NSApplication"), objc.sel_registerName(b"sharedApplication"))
         wins = msg_void(nsapp, objc.sel_registerName(b"windows"))
-        if msg_cnt(wins, objc.sel_registerName(b"count")) > 0:
-            win = msg_idx(wins, objc.sel_registerName(b"objectAtIndex:"), 0)
-            color = msg_rgba(
-                objc.objc_getClass(b"NSColor"),
-                objc.sel_registerName(b"colorWithSRGBRed:green:blue:alpha:"),
-                r / 255.0, g / 255.0, b / 255.0, 1.0,
-            )
+        cnt = msg_cnt(wins, objc.sel_registerName(b"count"))
+        color = msg_rgba(
+            objc.objc_getClass(b"NSColor"),
+            objc.sel_registerName(b"colorWithSRGBRed:green:blue:alpha:"),
+            r / 255.0, g / 255.0, b / 255.0, 1.0,
+        )
+        sel_utf8 = objc.sel_registerName(b"UTF8String")
+        for i in range(cnt):
+            win = msg_idx(wins, objc.sel_registerName(b"objectAtIndex:"), i)
+            cls_obj = msg_void(win, objc.sel_registerName(b"className"))
+            cls_name = msg_cstr(cls_obj, sel_utf8).decode(errors="ignore") if cls_obj else ""
+            title_obj = msg_void(win, objc.sel_registerName(b"title"))
+            title_str = msg_cstr(title_obj, sel_utf8).decode(errors="ignore") if title_obj else ""
+            if "TK" not in cls_name and "Tk" not in cls_name and title_str != "XMUM Attendance":
+                continue
+
+            mask = msg_cnt(win, objc.sel_registerName(b"styleMask"))
+            if not (mask & (1 << 15)):
+                msg_set_ulong(win, objc.sel_registerName(b"setStyleMask:"), mask | (1 << 15))
             msg_bool(win, objc.sel_registerName(b"setTitlebarAppearsTransparent:"), True)
             msg_int(win, objc.sel_registerName(b"setTitleVisibility:"), 1)
             msg_obj(win, objc.sel_registerName(b"setBackgroundColor:"), color)
@@ -341,10 +357,17 @@ def run_gui(args: argparse.Namespace) -> int:
     def sc(px: int) -> int:
         return max(1, int(round(px * dpi_scale)))
 
-    win_w, win_h = sc(560), sc(688)
+    win_w = sc(560)
+    win_h = sc(706 if sys.platform == "darwin" else 688)
     sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
     root.geometry(f"{win_w}x{win_h}+{(sw - win_w) // 2}+{(sh - win_h) // 2}")
-    root.after(20, lambda: (_style_macos_titlebar(root, 0x14, 0x3E, 0x2B), _style_windows_titlebar(root, 0x14, 0x3E, 0x2B)))
+
+    def apply_native_chrome() -> None:
+        _style_macos_titlebar(root, 0x14, 0x3E, 0x2B)
+        _style_windows_titlebar(root, 0x14, 0x3E, 0x2B)
+
+    for delay_ms in (40, 180, 500):
+        root.after(delay_ms, apply_native_chrome)
 
     def draw_round_rect(
         canvas: tk.Canvas,
@@ -662,26 +685,48 @@ def run_gui(args: argparse.Namespace) -> int:
         except Exception:
             header_logo = None
 
-    # Clean XMUM Forest Green Hero Banner (no version pill)
-    header = tk.Frame(root, bg=C["HERO_BG"], padx=sc(24), pady=sc(16))
-    header.pack(fill="x")
+    # Clean XMUM Forest Green Hero Banner (merges behind macOS traffic lights)
+    header_pad_y = (sc(34), sc(16)) if sys.platform == "darwin" else (sc(16), sc(16))
+    header_outer = tk.Frame(root, bg=C["HERO_BG"], padx=sc(24))
+    header_outer.pack(fill="x")
+    header = tk.Frame(header_outer, bg=C["HERO_BG"])
+    header.pack(fill="x", pady=header_pad_y)
     tk.Frame(root, bg=C["HERO_ACCENT"], height=sc(3)).pack(fill="x")
 
+    drag_widgets: List[Any] = [header_outer, header]
     if header_logo is not None:
         lbl_logo = tk.Label(header, image=header_logo, bg=C["HERO_BG"], bd=0)
         lbl_logo.image = header_logo
         lbl_logo.pack(side="left", padx=(0, sc(14)))
+        drag_widgets.append(lbl_logo)
 
     title_box = tk.Frame(header, bg=C["HERO_BG"])
     title_box.pack(side="left", fill="x", expand=True)
-    tk.Label(
+    lbl_title = tk.Label(
         title_box, text="XMUM Attendance",
         font=(FONT, 19, "bold"), fg="#FFFFFF", bg=C["HERO_BG"], anchor="w",
-    ).pack(fill="x")
-    tk.Label(
+    )
+    lbl_title.pack(fill="x")
+    lbl_sub = tk.Label(
         title_box, text="1-Click Classroom Check-In",
         font=(FONT, 11), fg=C["HERO_SUB"], bg=C["HERO_BG"], anchor="w",
-    ).pack(fill="x", pady=(sc(2), 0))
+    )
+    lbl_sub.pack(fill="x", pady=(sc(2), 0))
+    drag_widgets.extend([title_box, lbl_title, lbl_sub])
+
+    if sys.platform == "darwin":
+        drag_origin = [0, 0]
+
+        def _on_drag_start(evt: Any) -> None:
+            drag_origin[0] = evt.x_root - root.winfo_x()
+            drag_origin[1] = evt.y_root - root.winfo_y()
+
+        def _on_drag_move(evt: Any) -> None:
+            root.geometry(f"+{evt.x_root - drag_origin[0]}+{evt.y_root - drag_origin[1]}")
+
+        for dw in drag_widgets:
+            dw.bind("<ButtonPress-1>", _on_drag_start)
+            dw.bind("<B1-Motion>", _on_drag_move)
 
     # Auto-update banner slot (shown smoothly when a newer release exists)
     banner_slot = tk.Frame(root, bg=C["BG"])
