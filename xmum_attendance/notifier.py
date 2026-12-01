@@ -1,4 +1,4 @@
-"""Native desktop notifications and read-only open-attendance watcher."""
+"""Native desktop notifications and smart back-to-back open-attendance watcher."""
 from __future__ import annotations
 
 import shutil
@@ -7,7 +7,13 @@ import sys
 import threading
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from .client import get_kl_now, is_open_for_student, run_attendance_checkin
+from .client import (
+    fetch_classes_for_date,
+    get_kl_now,
+    get_status_code,
+    is_open_for_student,
+    is_signed_in,
+)
 
 
 def _escape_applescript(text: str) -> str:
@@ -56,11 +62,11 @@ def send_notification(
                 f"$n.BalloonTipTitle = '{_escape_ps_single(title)}'; "
                 f"$n.BalloonTipText = '{_escape_ps_single(message)}'; "
                 "$n.Visible = $true; "
-                "$n.ShowBalloonTip(6000); "
-                "Start-Sleep -Seconds 6; "
+                "$n.ShowBalloonTip(7000); "
+                "Start-Sleep -Seconds 7; "
                 "$n.Dispose()"
             )
-            res = runner(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script])
+            res = runner(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", ps_script])
             rc = res[0] if isinstance(res, tuple) else int(res)
             return rc == 0
 
@@ -98,8 +104,53 @@ def is_near_class_window(classes: List[Dict[str, Any]], now_hhmm: str, lead_minu
     return False
 
 
+def compute_next_poll_delay(
+    classes: List[Dict[str, Any]],
+    now_hhmm: str,
+    *,
+    lead_minutes: int = 10,
+    active_interval: float = 8.0,
+    idle_interval: float = 300.0,
+) -> Tuple[float, Optional[Dict[str, Any]]]:
+    """Compute adaptive poll interval so back-to-back classes are checked fast from start-10m."""
+    for c in classes or []:
+        if is_open_for_student(c):
+            return float(active_interval), c
+
+    now_m = _hhmm_to_minutes(now_hhmm)
+    if now_m is None:
+        return float(idle_interval), None
+
+    unsigned = [
+        c for c in (classes or [])
+        if not is_signed_in(c) and get_status_code(c) != "2"
+    ]
+
+    for c in unsigned:
+        start_m = _hhmm_to_minutes(str(c.get("startClassTime") or ""))
+        end_m = _hhmm_to_minutes(str(c.get("endClassTime") or ""))
+        if start_m is None or end_m is None:
+            continue
+        if (start_m - lead_minutes) <= now_m <= end_m:
+            return float(active_interval), c
+
+    next_candidates: List[Tuple[int, Dict[str, Any]]] = []
+    for c in unsigned:
+        start_m = _hhmm_to_minutes(str(c.get("startClassTime") or ""))
+        if start_m is not None and now_m < (start_m - lead_minutes):
+            next_candidates.append((start_m - lead_minutes, c))
+
+    if next_candidates:
+        next_candidates.sort(key=lambda item: item[0])
+        wake_m, next_cls = next_candidates[0]
+        secs_until = max(float(active_interval), float((wake_m - now_m) * 60))
+        return min(float(idle_interval), secs_until), next_cls
+
+    return float(idle_interval), None
+
+
 class AttendanceWatcher:
-    """Polls today's schedule in read-only mode and notifies when attendance opens."""
+    """Polls today's schedule in read-only mode (fast 8s near/during class, rolls to next class)."""
 
     def __init__(
         self,
@@ -109,9 +160,10 @@ class AttendanceWatcher:
         on_open_classes: Optional[Callable[[List[Dict[str, Any]], List[Dict[str, Any]]], None]] = None,
         on_status_update: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_error: Optional[Callable[[Exception], None]] = None,
-        active_interval: float = 45.0,
+        active_interval: float = 8.0,
         idle_interval: float = 300.0,
-        check_fn: Callable[..., Dict[str, Any]] = run_attendance_checkin,
+        lead_minutes: int = 10,
+        check_fn: Optional[Callable[..., Dict[str, Any]]] = None,
         notify_fn: Callable[[str, str], bool] = send_notification,
         now_fn: Callable[[], Tuple[str, str, int, int]] = get_kl_now,
     ) -> None:
@@ -122,11 +174,16 @@ class AttendanceWatcher:
         self.on_error = on_error
         self.active_interval = float(active_interval)
         self.idle_interval = float(idle_interval)
+        self.lead_minutes = int(lead_minutes)
         self.check_fn = check_fn
         self.notify_fn = notify_fn
         self.now_fn = now_fn
 
         self.notified_keys: Set[str] = set()
+        self._last_date: str = ""
+        self._session: Optional[Dict[str, Any]] = None
+        self._semester_id: Optional[str] = None
+        self._last_delay: float = self.idle_interval
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -135,10 +192,26 @@ class AttendanceWatcher:
 
     def poll_once(self) -> Tuple[Dict[str, Any], List[Dict[str, Any]], bool]:
         """Run one read-only schedule check. Never auto-submits attendance."""
-        outcome = self.check_fn(self.username, self.password, status_only=True)
+        date_now, now_hhmm, _, _ = self.now_fn()
+        if self._last_date and date_now != self._last_date:
+            self.notified_keys.clear()
+        self._last_date = date_now
+
+        if self.check_fn is not None:
+            outcome = self.check_fn(self.username, self.password, status_only=True)
+        else:
+            outcome = fetch_classes_for_date(
+                self.username,
+                self.password,
+                date_iso=date_now,
+                session=self._session,
+                semester_id=self._semester_id,
+            )
+            self._session = outcome.get("session")
+            self._semester_id = outcome.get("semester_id")
+
         classes: List[Dict[str, Any]] = list(outcome.get("classes") or [])
-        date_iso = str(outcome.get("date_iso") or self.now_fn()[0])
-        _, now_hhmm, _, _ = self.now_fn()
+        date_iso = str(outcome.get("date_iso") or date_now)
 
         open_list = [c for c in classes if is_open_for_student(c)]
         newly_opened: List[Dict[str, Any]] = []
@@ -162,19 +235,28 @@ class AttendanceWatcher:
         if self.on_status_update is not None:
             self.on_status_update(outcome)
 
-        near = bool(open_list) or is_near_class_window(classes, now_hhmm)
+        delay, _ = compute_next_poll_delay(
+            classes,
+            now_hhmm,
+            lead_minutes=self.lead_minutes,
+            active_interval=self.active_interval,
+            idle_interval=self.idle_interval,
+        )
+        self._last_delay = delay
+        near = bool(open_list) or is_near_class_window(classes, now_hhmm, lead_minutes=self.lead_minutes)
         return outcome, newly_opened, near
 
     def _loop(self) -> None:
         while not self._stop_event.is_set():
             wait_sec = self.idle_interval
             try:
-                _, _, near = self.poll_once()
-                wait_sec = self.active_interval if near else self.idle_interval
+                self.poll_once()
+                wait_sec = self._last_delay
             except Exception as exc:
+                self._session = None
                 if self.on_error is not None:
                     self.on_error(exc)
-                wait_sec = self.active_interval
+                wait_sec = max(self.active_interval, 20.0)
             self._stop_event.wait(wait_sec)
 
     def start(self) -> None:

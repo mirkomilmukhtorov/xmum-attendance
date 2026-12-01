@@ -296,6 +296,7 @@ def report_verified_room_ap(
     wifi_info: Dict[str, Any],
     *,
     sync_enabled: bool = True,
+    min_signal_pct: int = 55,
     registry_url: Optional[str] = None,
     cache_path: Optional[Path] = None,
     platform: Optional[str] = None,
@@ -309,9 +310,12 @@ def report_verified_room_ap(
         reason = "redacted" if wifi_info.get("redacted") else "missing_bssid"
         return {"recorded_local": False, "synced": False, "reason": reason}
 
+    sig = wifi_info.get("signal_pct")
+    if isinstance(sig, int) and sig < min_signal_pct:
+        return {"recorded_local": False, "synced": False, "reason": "weak_signal"}
+
     ssid = str(wifi_info.get("ssid") or "").strip()
     band = str(wifi_info.get("band") or "").strip()
-    sig = wifi_info.get("signal_pct")
     record_local_room_ap(
         norm_room,
         norm_bssid,

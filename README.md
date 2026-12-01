@@ -16,9 +16,10 @@
 XMUM's Academic Portal (`acad.xmu.edu.my`) verifies classroom presence by checking your device's **Campus Wi-Fi IP (`10.x.x.x`)** and blocks third-party web requests with CORS.  
 This app runs **directly on your own laptop or phone** in the classroom:
 
-- **Auto-switches & refreshes Campus Wi-Fi (`Student` / `Student-5G`)** (Windows 10/11 & macOS) before signing in, dropping sticky corridor APs so your laptop locks onto the classroom AP once seated.
-- **Smart Open-Attendance Notifications (`Watch: ON`)** polls your schedule in read-only mode and notifies you the moment a lecturer opens attendance — without blindly auto-submitting from a corridor.
-- **Saves your CAS login once** securely on your own device (**Windows DPAPI** on Windows 10/11, **iOS Keychain** on iPhone, `chmod 600` on macOS/Android) — zero external servers, zero telemetry.
+- **Auto-switches & refreshes Campus Wi-Fi (`Student` / `Student-5G`)** (Windows 10/11 & macOS, Per-Monitor HiDPI on Win 10/11) before signing in, dropping sticky corridor APs so your laptop locks onto the classroom AP once seated.
+- **Yesterday / Today / Tomorrow Schedule View:** Browse past attendance, today's live slots, and tomorrow's upcoming classes & rooms directly inside the app (or via `--date tomorrow`).
+- **True Background Alerts (`Watch: ON` + `Hide & Watch`):** Checks every 8 seconds starting **10 minutes before each class** (and seamlessly rolls over across back-to-back classes) via a background macOS LaunchAgent / Windows startup task — firing a desktop notification even when the window is hidden or closed, without blindly auto-submitting from a corridor.
+- **Saves your CAS login once** securely outside the app bundle (**Windows DPAPI** in `%APPDATA%\XMUM-Attendance\`, **iOS Keychain** on iPhone, `chmod 600` in `~/.xmum-attendance.env` on macOS/Android) — **100% preserved across every app update**.
 - **Signs in & verifies** that `acad.xmu.edu.my` actually recorded your attendance (with a PIN prompt if your lecturer sets one).
 
 > **Important:** This tool only works when you are **physically in the classroom** connected to XMUM Campus Wi-Fi (`Student` / `Student-5G`). It does not spoof IPs or locations.
@@ -75,6 +76,7 @@ Or download `XMUM-Attendance-macOS.dmg` from [**Releases**](https://github.com/m
 ```bash
 python3 app_entry.py --cli                    # Run in terminal
 python3 app_entry.py --cli --status           # View today's classes without signing in
+python3 app_entry.py --cli --status -d tomorrow  # View yesterday / tomorrow / YYYY-MM-DD
 python3 app_entry.py --cli --watch            # Watch schedule & notify when attendance opens
 python3 app_entry.py --cli --no-wifi-refresh  # Skip AP roam refresh when already on Student Wi-Fi
 python3 app_entry.py --cli --no-ap-sync       # Disable anonymous Room-AP sync to VPS

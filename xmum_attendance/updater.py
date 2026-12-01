@@ -169,6 +169,7 @@ def check_for_update(
         "asset_url": asset_url,
         "asset_name": asset_name,
         "notes": str(data.get("body") or ""),
+        "preserves_login_note": "Saved login & settings stay preserved.",
     }
 
 
@@ -269,6 +270,8 @@ def apply_update(
             return {"status": "restarting", "message": "Update ready — restarting Attendance..."}
 
         subprocess.run(["open", str(dmg_path)], check=False)
+        if str(app_path).startswith("/Volumes/"):
+            return {"status": "manual_dmg", "message": "Drag Attendance.app to Applications first so 1-click updates work."}
         return {"status": "manual_dmg", "message": "Opened installer DMG. Drag Attendance.app to Applications."}
 
     if mode == "windows_exe":

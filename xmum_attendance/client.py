@@ -421,6 +421,52 @@ def submit_attendance(
     )
 
 
+def offset_date_iso(today_iso: str, delta_days: int) -> str:
+    """Return ISO date shifted by delta_days (e.g., -1 Yesterday, +1 Tomorrow)."""
+    base = _dt.date.fromisoformat(str(today_iso or get_kl_now()[0])[:10])
+    return (base + _dt.timedelta(days=int(delta_days))).isoformat()
+
+
+def fetch_classes_for_date(
+    username: str,
+    password: str,
+    date_iso: Optional[str] = None,
+    *,
+    session: Optional[Dict[str, Any]] = None,
+    semester_id: Optional[str] = None,
+    login_fn: Optional[Callable[[str, str], Dict[str, Any]]] = None,
+    now: Optional[_dt.datetime] = None,
+) -> Dict[str, Any]:
+    """Fetch classes for any date_iso, reusing session/semester when valid."""
+    target_date = date_iso or get_kl_now(now)[0]
+    auth_fn = login_fn or login_cas_http
+    sess = session
+    sem = semester_id
+
+    if sess is None:
+        sess = auth_fn(username, password)
+        sem = sem or fetch_current_semester(sess, now=now)
+
+    try:
+        if not sem:
+            sem = fetch_current_semester(sess, now=now)
+        classes = fetch_daily_classes(sess, date_iso=target_date, semester_id=sem, now=now)
+    except PortalError:
+        if session is None:
+            raise
+        sess = auth_fn(username, password)
+        sem = fetch_current_semester(sess, now=now)
+        classes = fetch_daily_classes(sess, date_iso=target_date, semester_id=sem, now=now)
+
+    return {
+        "status": "status_only",
+        "date_iso": target_date,
+        "semester_id": sem,
+        "classes": classes,
+        "session": sess,
+    }
+
+
 def run_attendance_checkin(
     username: str,
     password: str,
@@ -428,15 +474,28 @@ def run_attendance_checkin(
     status_only: bool = False,
     login_fn: Optional[Callable[[str, str], Dict[str, Any]]] = None,
     now: Optional[_dt.datetime] = None,
+    session: Optional[Dict[str, Any]] = None,
+    semester_id: Optional[str] = None,
+    date_iso: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Authenticate, check today's attendance, sign in if open, and verify confirmation."""
-    date_iso, time_hhmm, _, _ = get_kl_now(now)
-    session = (login_fn or login_cas_http)(username, password)
-    semester_id = fetch_current_semester(session, now=now)
-    classes = fetch_daily_classes(session, date_iso=date_iso, semester_id=semester_id, now=now)
+    """Authenticate, check attendance for date_iso (default today), sign in if open, and verify confirmation."""
+    today_iso, time_hhmm, _, _ = get_kl_now(now)
+    target_date = date_iso or today_iso
+    fetched = fetch_classes_for_date(
+        username,
+        password,
+        date_iso=target_date,
+        session=session,
+        semester_id=semester_id,
+        login_fn=login_fn,
+        now=now,
+    )
+    sess = fetched["session"]
+    sem = fetched["semester_id"]
+    classes = fetched["classes"]
 
     if status_only:
-        return {"status": "status_only", "date_iso": date_iso, "semester_id": semester_id, "classes": classes}
+        return fetched
 
     open_classes = [c for c in classes if is_open_for_student(c)]
     if not open_classes:
@@ -444,12 +503,19 @@ def run_attendance_checkin(
         if active_signed:
             return {
                 "status": "already_signed_in",
-                "date_iso": date_iso,
-                "semester_id": semester_id,
+                "date_iso": target_date,
+                "semester_id": sem,
                 "course": active_signed,
                 "classes": classes,
+                "session": sess,
             }
-        return {"status": "none_open", "date_iso": date_iso, "semester_id": semester_id, "classes": classes}
+        return {
+            "status": "none_open",
+            "date_iso": target_date,
+            "semester_id": sem,
+            "classes": classes,
+            "session": sess,
+        }
 
     results = []
     for cls in open_classes:
@@ -457,7 +523,7 @@ def run_attendance_checkin(
         err_msg = ""
         try:
             submit_res = submit_attendance(
-                session,
+                sess,
                 setting_id=cls["settingId"],
                 room_number=cls.get("roomNumber") or "",
                 student_id=username,
@@ -483,7 +549,7 @@ def run_attendance_checkin(
         )
 
     try:
-        refreshed = fetch_daily_classes(session, date_iso=date_iso, semester_id=semester_id, now=now)
+        refreshed = fetch_daily_classes(sess, date_iso=target_date, semester_id=sem, now=now)
     except Exception:
         refreshed = []
 
@@ -509,9 +575,10 @@ def run_attendance_checkin(
     first_fail = next((r for r in results if not r["submitted"] and not r["verified"]), None)
     return {
         "status": "signed_in" if all_ok else "failed",
-        "date_iso": date_iso,
-        "semester_id": semester_id,
+        "date_iso": target_date,
+        "semester_id": sem,
         "results": results,
         "classes": refreshed or classes,
+        "session": sess,
         "message": first_fail["message"] if first_fail else "",
     }

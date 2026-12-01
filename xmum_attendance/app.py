@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import datetime as _dt
 import getpass
 import sys
 import threading
@@ -11,11 +12,20 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from . import __version__
+from .background import (
+    acquire_watch_lock,
+    disable_background_watch,
+    enable_background_watch,
+    release_watch_lock,
+)
 from .client import (
     AuthError,
+    fetch_classes_for_date,
+    get_kl_now,
     get_status_code,
     is_open_for_student,
     is_signed_in,
+    offset_date_iso,
     run_attendance_checkin,
 )
 from .credentials import (
@@ -59,9 +69,6 @@ PALETTE = {
     "HERO_BG": "#143E2B",
     "HERO_ACCENT": "#2B7A54",
     "HERO_SUB": "#B8DBC9",
-    "HERO_PILL_BG": "#1D5239",
-    "HERO_PILL_BORDER": "#2E7453",
-    "HERO_PILL_FG": "#DCF5E7",
 }
 
 
@@ -76,16 +83,28 @@ def _safe_print(msg: str, err: bool = False) -> None:
         print(msg, file=stream)
 
 
+def _resolve_date_arg(date_arg: Optional[str]) -> Optional[str]:
+    val = str(date_arg or "").strip().lower()
+    if not val or val == "today":
+        return None
+    today_iso, _, _, _ = get_kl_now()
+    if val == "yesterday":
+        return offset_date_iso(today_iso, -1)
+    if val == "tomorrow":
+        return offset_date_iso(today_iso, 1)
+    return _dt.date.fromisoformat(val).isoformat()
+
+
 def _format_classes_lines(classes: List[Dict[str, Any]]) -> str:
     if not classes:
-        return "No classes scheduled today."
+        return "No classes scheduled."
     lines = []
     for c in classes:
         if is_signed_in(c):
             badge = "Signed In"
         elif is_open_for_student(c):
             badge = "OPEN"
-        elif str(c.get("attendanceStatus") or "") == "2":
+        elif get_status_code(c) == "2":
             badge = "N/A"
         else:
             badge = "Not Open"
@@ -114,7 +133,10 @@ def run_cli(args: argparse.Namespace) -> int:
         _safe_print("Credentials saved locally.\n")
 
     if args.watch:
-        _safe_print(f"Watching schedule in read-only mode for {username} (Ctrl+C to stop)...")
+        if not acquire_watch_lock():
+            _safe_print("XMUM Attendance background watcher is already running.")
+            return 0
+        _safe_print(f"Watching schedule in background mode for {username} (Ctrl+C to stop)...")
 
         def on_open(newly_opened: List[Dict[str, Any]], _all: List[Dict[str, Any]]) -> None:
             for c in newly_opened:
@@ -133,9 +155,18 @@ def run_cli(args: argparse.Namespace) -> int:
             _safe_print("\nStopped watching.")
         finally:
             watcher.stop()
+            release_watch_lock()
         return 0
 
-    if not args.no_wifi_switch and not args.status:
+    try:
+        target_date = _resolve_date_arg(getattr(args, "date", None))
+    except ValueError:
+        _safe_print("Invalid --date value. Use today, yesterday, tomorrow, or YYYY-MM-DD.", err=True)
+        return 2
+
+    status_mode = bool(args.status or target_date)
+
+    if not args.no_wifi_switch and not status_mode:
         prefs = load_prefs()
         do_refresh = (not args.no_wifi_refresh) and bool(prefs.get("refresh_wifi", True))
         _safe_print("Refreshing campus Wi-Fi AP..." if do_refresh else "Checking campus Wi-Fi...")
@@ -152,7 +183,13 @@ def run_cli(args: argparse.Namespace) -> int:
 
     _safe_print(f"Checking attendance for {username}...")
     try:
-        outcome = run_attendance_checkin(username, password, code=args.code or "", status_only=args.status)
+        outcome = run_attendance_checkin(
+            username,
+            password,
+            code=args.code or "",
+            status_only=status_mode,
+            date_iso=target_date,
+        )
     except AuthError as exc:
         _safe_print(f"Error: {exc}", err=True)
         return 3
@@ -162,7 +199,7 @@ def run_cli(args: argparse.Namespace) -> int:
 
     st = outcome["status"]
     if st == "status_only":
-        _safe_print(f"\nToday's classes ({outcome['date_iso']}):")
+        _safe_print(f"\nSchedule ({outcome['date_iso']}):")
         _safe_print(_format_classes_lines(outcome["classes"]))
         return 0
     if st == "already_signed_in":
@@ -197,6 +234,17 @@ def run_cli(args: argparse.Namespace) -> int:
 def _enable_windows_dpi_awareness() -> None:
     if sys.platform != "win32":
         return
+    try:
+        # PerMonitorV2 (-4) crispest on Windows 10/11
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # type: ignore[attr-defined]
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # type: ignore[attr-defined]
+        return
+    except Exception:
+        pass
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)  # type: ignore[attr-defined]
     except Exception:
@@ -236,8 +284,6 @@ def _style_macos_titlebar(root: Any, r: int, g: int, b: int) -> None:
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
         )(("objc_msgSend", objc))
-        msg_str = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p)(("objc_msgSend", objc))
-        msg_app = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
 
         nsapp = msg_void(objc.objc_getClass(b"NSApplication"), objc.sel_registerName(b"sharedApplication"))
         wins = msg_void(nsapp, objc.sel_registerName(b"windows"))
@@ -256,15 +302,16 @@ def _style_macos_titlebar(root: Any, r: int, g: int, b: int) -> None:
 
 
 def _style_windows_titlebar(root: Any, r: int, g: int, b: int) -> None:
-    """Tint Windows 11 titlebar to match the XMUM green hero banner (no-op on Win 10)."""
+    """Tint Windows 11 caption & border to match XMUM Forest Green (no-op on Win 10)."""
     if sys.platform != "win32":
         return
     try:
         hwnd = ctypes.windll.user32.GetParent(root.winfo_id())  # type: ignore[attr-defined]
         dwmapi = ctypes.windll.dwmapi  # type: ignore[attr-defined]
-        # COLORREF uses 0x00BBGGRR
         caption_color = ctypes.c_int((b << 16) | (g << 8) | r)
         text_color = ctypes.c_int(0x00FFFFFF)
+        # DWMWA_BORDER_COLOR (34), DWMWA_CAPTION_COLOR (35), DWMWA_TEXT_COLOR (36)
+        dwmapi.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(caption_color), 4)
         dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(caption_color), 4)
         dwmapi.DwmSetWindowAttribute(hwnd, 36, ctypes.byref(text_color), 4)
     except Exception:
@@ -277,6 +324,27 @@ def run_gui(args: argparse.Namespace) -> int:
 
     FONT = _ui_font()
     C = PALETTE
+
+    root = tk.Tk()
+    root.title("XMUM Attendance")
+    root.configure(bg=C["BG"])
+    root.resizable(False, False)
+
+    # Scale pixel dimensions proportionally on HiDPI Windows 10/11 displays; macOS scales natively
+    dpi_scale = 1.0
+    if sys.platform == "win32":
+        try:
+            dpi_scale = max(1.0, min(2.5, float(root.winfo_fpixels("1i")) / 96.0))
+        except Exception:
+            dpi_scale = 1.0
+
+    def sc(px: int) -> int:
+        return max(1, int(round(px * dpi_scale)))
+
+    win_w, win_h = sc(560), sc(688)
+    sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+    root.geometry(f"{win_w}x{win_h}+{(sw - win_w) // 2}+{(sh - win_h) // 2}")
+    root.after(20, lambda: (_style_macos_titlebar(root, 0x14, 0x3E, 0x2B), _style_windows_titlebar(root, 0x14, 0x3E, 0x2B)))
 
     def draw_round_rect(
         canvas: tk.Canvas,
@@ -328,8 +396,8 @@ def run_gui(args: argparse.Namespace) -> int:
             parent_bg = bg_parent or str(parent.cget("bg"))
             super().__init__(
                 parent,
-                width=width,
-                height=height,
+                width=sc(width),
+                height=sc(height),
                 bg=parent_bg,
                 highlightthickness=0,
                 bd=0,
@@ -338,7 +406,7 @@ def run_gui(args: argparse.Namespace) -> int:
             self._command = command
             self._text = text
             self._variant = variant
-            self._radius = radius
+            self._radius = sc(radius)
             self._font = (FONT, font_size, "bold")
             self._disabled = False
             self._hovered = False
@@ -425,7 +493,7 @@ def run_gui(args: argparse.Namespace) -> int:
             self._showing_placeholder = False
             self._revealed = False
 
-            inner = tk.Frame(self, bg=C["SURFACE"], padx=12, pady=10)
+            inner = tk.Frame(self, bg=C["SURFACE"], padx=sc(12), pady=sc(10))
             inner.pack(fill="x", expand=True)
 
             self.entry = tk.Entry(
@@ -451,7 +519,7 @@ def run_gui(args: argparse.Namespace) -> int:
                     bg=C["SURFACE"],
                     fg=C["MUTED"],
                     cursor="hand2",
-                    padx=4,
+                    padx=sc(4),
                 )
                 self._toggle_lbl.pack(side="right")
                 self._toggle_lbl.bind("<Button-1>", self._toggle_reveal)
@@ -497,9 +565,10 @@ def run_gui(args: argparse.Namespace) -> int:
             return self.entry.get()
 
     class StatusBadge(tk.Canvas):
-        def __init__(self, parent: tk.Misc, kind: str = "ok", bg_color: Optional[str] = None) -> None:
+        def __init__(self, parent: tk.Misc, kind: str = "ok", bg_color: Optional[str] = None, size: int = 56) -> None:
             bg = bg_color or C["SURFACE"]
-            super().__init__(parent, width=56, height=56, bg=bg, highlightthickness=0, bd=0)
+            sz = sc(size)
+            super().__init__(parent, width=sz, height=sz, bg=bg, highlightthickness=0, bd=0)
             if kind == "ok":
                 fill, fg = C["SUCCESS_BG"], C["SUCCESS_FG"]
             elif kind == "warn":
@@ -507,20 +576,23 @@ def run_gui(args: argparse.Namespace) -> int:
             else:
                 fill, fg = C["DANGER_BG"], C["DANGER_FG"]
 
-            self.create_oval(4, 4, 52, 52, fill=fill, outline=fill)
+            pad = sc(4)
+            self.create_oval(pad, pad, sz - pad, sz - pad, fill=fill, outline=fill)
+            lw = max(2.0, 3.3 * (sz / 56.0))
             if kind == "ok":
-                self.create_line(18, 29, 25, 36, 39, 20, fill=fg, width=3.5, capstyle="round", joinstyle="round")
+                self.create_line(sz * 0.32, sz * 0.52, sz * 0.45, sz * 0.64, sz * 0.70, sz * 0.36, fill=fg, width=lw, capstyle="round", joinstyle="round")
             elif kind == "warn":
-                self.create_oval(24, 24, 32, 32, fill=fg, outline=fg)
+                self.create_oval(sz * 0.43, sz * 0.43, sz * 0.57, sz * 0.57, fill=fg, outline=fg)
             else:
-                self.create_line(28, 17, 28, 31, fill=fg, width=3.5, capstyle="round")
-                self.create_oval(26.1, 36.2, 29.9, 40.0, fill=fg, outline=fg)
+                self.create_line(sz * 0.50, sz * 0.30, sz * 0.50, sz * 0.55, fill=fg, width=lw, capstyle="round")
+                self.create_oval(sz * 0.466, sz * 0.65, sz * 0.534, sz * 0.718, fill=fg, outline=fg)
 
     class SmoothProgressBar(tk.Canvas):
-        def __init__(self, parent: tk.Misc, width: int = 280, height: int = 8) -> None:
-            super().__init__(parent, width=width, height=height, bg=C["SURFACE"], highlightthickness=0, bd=0)
-            self._bar_w = width
-            self._bar_h = height
+        def __init__(self, parent: tk.Misc, width: int = 320, height: int = 9) -> None:
+            bw, bh = sc(width), sc(height)
+            super().__init__(parent, width=bw, height=bh, bg=C["SURFACE"], highlightthickness=0, bd=0)
+            self._bar_w = bw
+            self._bar_h = bh
             self._pos = 0.0
             self._dir = 1
             self._running = False
@@ -543,10 +615,11 @@ def run_gui(args: argparse.Namespace) -> int:
             if not self._running or not self.winfo_exists():
                 return
             self.delete("all")
-            draw_round_rect(self, 0, 0, self._bar_w - 1, self._bar_h - 1, 4, fill="#E5ECE8", outline="")
-            pill_w = 88
+            r = max(3, self._bar_h // 2)
+            draw_round_rect(self, 0, 0, self._bar_w - 1, self._bar_h - 1, r, fill="#E5ECE8", outline="")
+            pill_w = max(60, self._bar_w // 3)
             max_x = self._bar_w - pill_w
-            self._pos += self._dir * 5.0
+            self._pos += self._dir * max(4.0, 5.5 * dpi_scale)
             if self._pos >= max_x:
                 self._pos = float(max_x)
                 self._dir = -1
@@ -554,26 +627,10 @@ def run_gui(args: argparse.Namespace) -> int:
                 self._pos = 0.0
                 self._dir = 1
             draw_round_rect(
-                self,
-                self._pos,
-                0,
-                self._pos + pill_w,
-                self._bar_h - 1,
-                4,
-                fill=C["PRIMARY"],
-                outline="",
+                self, self._pos, 0, self._pos + pill_w, self._bar_h - 1, r,
+                fill=C["PRIMARY"], outline="",
             )
             self._after_id = self.after(18, self._tick)
-
-    root = tk.Tk()
-    root.title("XMUM Attendance")
-    root.configure(bg=C["BG"])
-    root.resizable(False, False)
-
-    win_w, win_h = 540, 600
-    sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-    root.geometry(f"{win_w}x{win_h}+{(sw - win_w) // 2}+{(sh - win_h) // 2}")
-    root.after(20, lambda: (_style_macos_titlebar(root, 0x14, 0x3E, 0x2B), _style_windows_titlebar(root, 0x14, 0x3E, 0x2B)))
 
     # Window & crisp hero logo
     icon_ico = _resource_path("assets/icon.ico")
@@ -605,15 +662,15 @@ def run_gui(args: argparse.Namespace) -> int:
         except Exception:
             header_logo = None
 
-    # Unified XMUM Forest Green Hero Banner
-    header = tk.Frame(root, bg=C["HERO_BG"], padx=24, pady=18)
+    # Clean XMUM Forest Green Hero Banner (no version pill)
+    header = tk.Frame(root, bg=C["HERO_BG"], padx=sc(24), pady=sc(16))
     header.pack(fill="x")
-    tk.Frame(root, bg=C["HERO_ACCENT"], height=3).pack(fill="x")
+    tk.Frame(root, bg=C["HERO_ACCENT"], height=sc(3)).pack(fill="x")
 
     if header_logo is not None:
         lbl_logo = tk.Label(header, image=header_logo, bg=C["HERO_BG"], bd=0)
         lbl_logo.image = header_logo
-        lbl_logo.pack(side="left", padx=(0, 14))
+        lbl_logo.pack(side="left", padx=(0, sc(14)))
 
     title_box = tk.Frame(header, bg=C["HERO_BG"])
     title_box.pack(side="left", fill="x", expand=True)
@@ -624,34 +681,35 @@ def run_gui(args: argparse.Namespace) -> int:
     tk.Label(
         title_box, text="1-Click Classroom Check-In",
         font=(FONT, 11), fg=C["HERO_SUB"], bg=C["HERO_BG"], anchor="w",
-    ).pack(fill="x", pady=(2, 0))
-
-    ver_pill = tk.Frame(header, bg=C["HERO_PILL_BORDER"], padx=1, pady=1)
-    ver_pill.pack(side="right", anchor="n", pady=3)
-    tk.Label(
-        ver_pill, text=f"v{__version__}",
-        font=(FONT, 9, "bold"), fg=C["HERO_PILL_FG"], bg=C["HERO_PILL_BG"], padx=10, pady=3,
-    ).pack()
+    ).pack(fill="x", pady=(sc(2), 0))
 
     # Auto-update banner slot (shown smoothly when a newer release exists)
     banner_slot = tk.Frame(root, bg=C["BG"])
-    banner_slot.pack(fill="x", padx=24)
+    banner_slot.pack(fill="x", padx=sc(24))
 
     def show_update_banner(update_info: Dict[str, Any]) -> None:
         for child in banner_slot.winfo_children():
             child.destroy()
         wrap = tk.Frame(banner_slot, bg="#BFE3CE", padx=1, pady=1)
-        wrap.pack(fill="x", pady=(12, 0))
-        bar = tk.Frame(wrap, bg=C["SUCCESS_BG"], padx=12, pady=8)
+        wrap.pack(fill="x", pady=(sc(12), 0))
+        bar = tk.Frame(wrap, bg=C["SUCCESS_BG"], padx=sc(12), pady=sc(8))
         bar.pack(fill="x")
 
-        msg_var = tk.StringVar(value=f"Update v{update_info['version']} available")
-        tk.Label(
-            bar, textvariable=msg_var, font=(FONT, 10, "bold"),
-            fg=C["SUCCESS_FG"], bg=C["SUCCESS_BG"], anchor="w",
-        ).pack(side="left", fill="x", expand=True)
+        txt_col = tk.Frame(bar, bg=C["SUCCESS_BG"])
+        txt_col.pack(side="left", fill="x", expand=True)
 
-        upd_btn_holder = [None]
+        msg_var = tk.StringVar(value="New update available — ready to install")
+        tk.Label(
+            txt_col, textvariable=msg_var, font=(FONT, 10, "bold"),
+            fg=C["SUCCESS_FG"], bg=C["SUCCESS_BG"], anchor="w",
+        ).pack(fill="x")
+        tk.Label(
+            txt_col,
+            text=str(update_info.get("preserves_login_note") or "Saved login & settings stay preserved."),
+            font=(FONT, 8), fg=C["MUTED"], bg=C["SUCCESS_BG"], anchor="w",
+        ).pack(fill="x")
+
+        upd_btn_holder: List[Optional[RoundedButton]] = [None]
 
         def on_update() -> None:
             btn = upd_btn_holder[0]
@@ -668,7 +726,7 @@ def run_gui(args: argparse.Namespace) -> int:
                     status = res.get("status", "")
                     if status == "restarting":
                         root.after(0, lambda: msg_var.set(res.get("message", "Restarting...")))
-                        root.after(250, root.destroy)
+                        root.after(250, on_quit)
                     else:
                         root.after(0, lambda: (
                             msg_var.set(res.get("message", "Update complete!")),
@@ -685,42 +743,70 @@ def run_gui(args: argparse.Namespace) -> int:
 
         btn = RoundedButton(
             bar, text="Update Now", command=on_update,
-            variant="primary", width=98, height=28, radius=7, font_size=9,
+            variant="primary", width=102, height=30, radius=7, font_size=9,
             bg_parent=C["SUCCESS_BG"],
         )
-        btn.pack(side="right", padx=(8, 0))
+        btn.pack(side="right", padx=(sc(8), 0))
         upd_btn_holder[0] = btn
 
-    # Main content frame + bottom footer slot
-    main_area = tk.Frame(root, bg=C["BG"], padx=24, pady=18)
+        dismiss_lbl = tk.Label(
+            bar, text="Later", font=(FONT, 9), fg=C["MUTED"], bg=C["SUCCESS_BG"],
+            cursor="hand2", padx=sc(6),
+        )
+        dismiss_lbl.pack(side="right")
+        dismiss_lbl.bind("<Button-1>", lambda _e: wrap.destroy())
+
+    # Main content frame + bottom controls & footer
+    main_area = tk.Frame(root, bg=C["BG"], padx=sc(24), pady=sc(16))
     main_area.pack(fill="both", expand=True)
 
     card_border = tk.Frame(main_area, bg=C["BORDER"], padx=1, pady=1)
     card_border.pack(fill="both", expand=True)
-    card = tk.Frame(card_border, bg=C["SURFACE"], padx=24, pady=22)
+    card = tk.Frame(card_border, bg=C["SURFACE"], padx=sc(22), pady=sc(18))
     card.pack(fill="both", expand=True)
 
     controls_slot = tk.Frame(main_area, bg=C["BG"])
-    controls_slot.pack(fill="x", pady=(12, 0))
+    controls_slot.pack(fill="x", pady=(sc(12), 0))
 
     footer_slot = tk.Frame(main_area, bg=C["BG"])
-    footer_slot.pack(fill="x", pady=(12, 0))
+    footer_slot.pack(fill="x", pady=(sc(10), 0))
 
     prefs: Dict[str, Any] = load_prefs()
     watcher_ref: List[Optional[AttendanceWatcher]] = [None]
+    session_ref: List[Optional[Dict[str, Any]]] = [None]
+    sem_ref: List[Optional[str]] = [None]
+    schedule_cache: Dict[str, Dict[str, Any]] = {}
+    last_today_result: Dict[str, Any] = {}
     active_progress: List[SmoothProgressBar] = []
 
-    def stop_watcher() -> None:
+    def stop_inproc_watcher() -> None:
         w = watcher_ref[0]
         if w is not None:
             w.stop()
             watcher_ref[0] = None
 
-    def on_close() -> None:
-        stop_watcher()
+    def restore_window() -> None:
+        if not root.winfo_exists():
+            return
+        root.deiconify()
+        root.lift()
+        root.attributes("-topmost", True)
+        root.after(200, lambda: root.attributes("-topmost", False) if root.winfo_exists() else None)
+
+    def hide_to_background() -> None:
+        start_watcher_if_enabled()
+        root.withdraw()
+
+    def on_quit() -> None:
+        stop_inproc_watcher()
         root.destroy()
 
-    root.protocol("WM_DELETE_WINDOW", on_close)
+    root.protocol("WM_DELETE_WINDOW", on_quit)
+    if sys.platform == "darwin":
+        try:
+            root.createcommand("::tk::mac::ReopenApplication", restore_window)
+        except Exception:
+            pass
 
     def clear_content() -> None:
         for p in active_progress:
@@ -734,54 +820,93 @@ def run_gui(args: argparse.Namespace) -> int:
             w.destroy()
 
     def make_pill(parent: tk.Misc, text: str, bg: str, fg: str) -> tk.Label:
-        return tk.Label(parent, text=text, font=(FONT, 9, "bold"), bg=bg, fg=fg, padx=8, pady=3)
+        return tk.Label(parent, text=text, font=(FONT, 9, "bold"), bg=bg, fg=fg, padx=sc(8), pady=sc(3))
 
-    def render_classes_list(classes: List[Dict[str, Any]]) -> None:
+    def render_day_tabs(active_key: str) -> None:
+        tab_row = tk.Frame(card, bg=C["SURFACE"])
+        tab_row.pack(fill="x", pady=(0, sc(10)))
+        items = [("yesterday", "Yesterday"), ("today", "Today"), ("tomorrow", "Tomorrow")]
+        for idx, (key, label) in enumerate(items):
+            btn = RoundedButton(
+                tab_row,
+                text=label,
+                command=lambda k=key: show_schedule_date(k, force_refresh=(k == "today" and active_key != "today")),
+                variant="primary" if active_key == key else "secondary",
+                width=148,
+                height=32,
+                radius=8,
+                font_size=10,
+                bg_parent=C["SURFACE"],
+            )
+            btn.pack(side="left", padx=(0 if idx == 0 else sc(11), 0))
+
+    def _class_badge_for_day(c: Dict[str, Any], day_key: str) -> tuple[str, str, str]:
+        if is_signed_in(c):
+            return "Signed In", C["SUCCESS_BG"], C["SUCCESS_FG"]
+        if is_open_for_student(c):
+            return "OPEN", C["WARN_BG"], C["WARN_FG"]
+        if get_status_code(c) == "2":
+            return "N/A", C["NEUTRAL_BG"], C["NEUTRAL_FG"]
+        if day_key == "tomorrow":
+            return "Upcoming", C["NEUTRAL_BG"], C["NEUTRAL_FG"]
+        if day_key == "yesterday":
+            return "Absent / Past", C["NEUTRAL_BG"], C["NEUTRAL_FG"]
+        return "Not Open", C["NEUTRAL_BG"], C["NEUTRAL_FG"]
+
+    def render_classes_list(classes: List[Dict[str, Any]], *, day_key: str = "today", max_rows: int = 4) -> None:
         if not classes:
             tk.Label(
-                card, text="No classes scheduled today.",
+                card, text="No classes scheduled for this day.",
                 font=(FONT, 10), fg=C["MUTED"], bg=C["SURFACE"],
-            ).pack(pady=(12, 6))
+            ).pack(pady=(sc(14), sc(8)))
             return
 
         list_box = tk.Frame(card, bg=C["SURFACE"])
-        list_box.pack(fill="x", pady=(8, 2))
-        for idx, c in enumerate(classes[:4]):
+        list_box.pack(fill="x", pady=(sc(4), sc(2)))
+        shown = classes[:max_rows]
+        for idx, c in enumerate(shown):
             row_wrap = tk.Frame(list_box, bg=C["BORDER"], padx=1, pady=1)
-            row_wrap.pack(fill="x", pady=(0 if idx == 0 else 6, 0))
-            row = tk.Frame(row_wrap, bg=C["SURFACE_ALT"], padx=10, pady=7)
+            row_wrap.pack(fill="x", pady=(0 if idx == 0 else sc(5), 0))
+            row = tk.Frame(row_wrap, bg=C["SURFACE_ALT"], padx=sc(12), pady=sc(7))
             row.pack(fill="x")
 
             left = tk.Frame(row, bg=C["SURFACE_ALT"])
             left.pack(side="left", fill="x", expand=True)
             title = " ".join(p for p in (c.get("courseCode"), c.get("courseName")) if p) or "Class"
-            if len(title) > 36:
-                title = title[:35].rstrip() + "…"
+            if len(title) > 38:
+                title = title[:37].rstrip() + "…"
             room = c.get("roomName") or "Campus"
+            room_num = str(c.get("roomNumber") or "").strip()
+            room_label = f"{room} (#{room_num})" if (room_num and room_num not in room) else room
             time_str = f"{c.get('startClassTime') or '--:--'}–{c.get('endClassTime') or '--:--'}"
 
             tk.Label(
-                left, text=title, font=(FONT, 11, "bold"),
+                left, text=title, font=(FONT, 10, "bold"),
                 fg=C["TEXT"], bg=C["SURFACE_ALT"], anchor="w",
             ).pack(fill="x")
             tk.Label(
-                left, text=f"{time_str}  ·  {room}", font=(FONT, 10),
+                left, text=f"{time_str}  ·  {room_label}", font=(FONT, 9),
                 fg=C["MUTED"], bg=C["SURFACE_ALT"], anchor="w",
             ).pack(fill="x")
 
-            if is_signed_in(c):
-                badge_txt, b_bg, b_fg = "Signed In", C["SUCCESS_BG"], C["SUCCESS_FG"]
-            elif is_open_for_student(c):
-                badge_txt, b_bg, b_fg = "OPEN", C["WARN_BG"], C["WARN_FG"]
-            elif get_status_code(c) == "2":
-                badge_txt, b_bg, b_fg = "N/A", C["NEUTRAL_BG"], C["NEUTRAL_FG"]
+            if day_key == "today" and is_open_for_student(c):
+                RoundedButton(
+                    row, text="Check In", command=lambda: show_status_screen(),
+                    variant="primary", width=86, height=28, radius=7, font_size=9,
+                    bg_parent=C["SURFACE_ALT"],
+                ).pack(side="right", padx=(sc(8), 0))
             else:
-                badge_txt, b_bg, b_fg = "Not Open", C["NEUTRAL_BG"], C["NEUTRAL_FG"]
+                badge_txt, b_bg, b_fg = _class_badge_for_day(c, day_key)
+                make_pill(row, badge_txt, b_bg, b_fg).pack(side="right", padx=(sc(8), 0))
 
-            make_pill(row, badge_txt, b_bg, b_fg).pack(side="right", padx=(8, 0))
+        if len(classes) > max_rows:
+            tk.Label(
+                card, text=f"Showing {max_rows} of {len(classes)} classes",
+                font=(FONT, 8), fg=C["SUBTLE"], bg=C["SURFACE"], anchor="e",
+            ).pack(fill="x", pady=(sc(4), 0))
 
     def start_watcher_if_enabled() -> None:
-        stop_watcher()
+        stop_inproc_watcher()
         if not prefs.get("watch_enabled"):
             return
         u, p = load_credentials()
@@ -790,7 +915,7 @@ def run_gui(args: argparse.Namespace) -> int:
 
         def on_open(newly_opened: List[Dict[str, Any]], all_classes: List[Dict[str, Any]]) -> None:
             if newly_opened and root.winfo_exists():
-                root.after(0, lambda c=newly_opened[0], a=all_classes: show_open_alert(c, a))
+                root.after(0, lambda c=newly_opened[0], a=all_classes: (restore_window(), show_open_alert(c, a)))
 
         w = AttendanceWatcher(u, p, on_open_classes=on_open)
         watcher_ref[0] = w
@@ -803,11 +928,12 @@ def run_gui(args: argparse.Namespace) -> int:
         default_val: bool,
     ) -> tk.Frame:
         chk_frame = tk.Frame(parent, bg=C["BG"], cursor="hand2")
-        chk_canvas = tk.Canvas(chk_frame, width=19, height=19, bg=C["BG"], highlightthickness=0, bd=0, cursor="hand2")
+        csz = sc(19)
+        chk_canvas = tk.Canvas(chk_frame, width=csz, height=csz, bg=C["BG"], highlightthickness=0, bd=0, cursor="hand2")
         chk_canvas.pack(side="left")
         chk_lbl = tk.Label(
             chk_frame, text=label, font=(FONT, 10, "bold"),
-            fg=C["MUTED"], bg=C["BG"], padx=6, cursor="hand2",
+            fg=C["MUTED"], bg=C["BG"], padx=sc(6), cursor="hand2",
         )
         chk_lbl.pack(side="left")
 
@@ -815,10 +941,13 @@ def run_gui(args: argparse.Namespace) -> int:
             chk_canvas.delete("all")
             checked = bool(prefs.get(pref_key, default_val))
             if checked:
-                draw_round_rect(chk_canvas, 1, 1, 18, 18, 4, fill=C["PRIMARY"], outline=C["PRIMARY"], width=1)
-                chk_canvas.create_line(5.0, 10.0, 8.2, 13.2, 14.2, 6.2, fill="#FFFFFF", width=2.2, capstyle="round", joinstyle="round")
+                draw_round_rect(chk_canvas, 1, 1, csz - 1, csz - 1, sc(4), fill=C["PRIMARY"], outline=C["PRIMARY"], width=1)
+                chk_canvas.create_line(
+                    csz * 0.26, csz * 0.52, csz * 0.43, csz * 0.69, csz * 0.75, csz * 0.32,
+                    fill="#FFFFFF", width=max(1.8, 2.1 * dpi_scale), capstyle="round", joinstyle="round",
+                )
             else:
-                draw_round_rect(chk_canvas, 1, 1, 18, 18, 4, fill=C["SURFACE"], outline=C["INPUT_BORDER"], width=1)
+                draw_round_rect(chk_canvas, 1, 1, csz - 1, csz - 1, sc(4), fill=C["SURFACE"], outline=C["INPUT_BORDER"], width=1)
 
         def toggle(_e: Any = None) -> None:
             prefs[pref_key] = not bool(prefs.get(pref_key, default_val))
@@ -849,17 +978,53 @@ def run_gui(args: argparse.Namespace) -> int:
         ctrl_row.pack(fill="x")
 
         make_checkbox(ctrl_row, "Refresh Wi-Fi", "refresh_wifi", True).pack(side="left")
-        make_checkbox(ctrl_row, "Sync APs", "sync_room_ap", True).pack(side="left", padx=(14, 0))
+        make_checkbox(ctrl_row, "Sync APs", "sync_room_ap", True).pack(side="left", padx=(sc(14), 0))
 
         watch_btn_holder: List[Optional[RoundedButton]] = [None]
         watch_hint_holder: List[Optional[tk.Label]] = [None]
+
+        def rebuild_footer_buttons(watch_on: bool) -> None:
+            for w in footer_slot.winfo_children():
+                w.destroy()
+            if watch_on:
+                RoundedButton(
+                    footer_slot, text="Check Again", command=lambda: show_status_screen(),
+                    variant="primary", width=134, height=40, font_size=10, bg_parent=C["BG"],
+                ).pack(side="left")
+                RoundedButton(
+                    footer_slot, text="Switch Account",
+                    command=lambda: (stop_inproc_watcher(), threading.Thread(target=disable_background_watch, daemon=True).start(), clear_credentials(), show_login_screen()),
+                    variant="secondary", width=144, height=40, font_size=10, bg_parent=C["BG"],
+                ).pack(side="left", padx=(sc(8), 0))
+                RoundedButton(
+                    footer_slot, text="Hide & Watch", command=hide_to_background,
+                    variant="secondary", width=126, height=40, font_size=10, bg_parent=C["BG"],
+                ).pack(side="left", padx=(sc(8), 0))
+                RoundedButton(
+                    footer_slot, text="Quit", command=on_quit,
+                    variant="secondary", width=84, height=40, font_size=10, bg_parent=C["BG"],
+                ).pack(side="right")
+            else:
+                RoundedButton(
+                    footer_slot, text="Check Again", command=lambda: show_status_screen(),
+                    variant="primary", width=156, height=40, font_size=11, bg_parent=C["BG"],
+                ).pack(side="left")
+                RoundedButton(
+                    footer_slot, text="Switch Account",
+                    command=lambda: (stop_inproc_watcher(), clear_credentials(), show_login_screen()),
+                    variant="secondary", width=168, height=40, font_size=11, bg_parent=C["BG"],
+                ).pack(side="left", padx=(sc(12), 0))
+                RoundedButton(
+                    footer_slot, text="Close", command=on_quit,
+                    variant="secondary", width=112, height=40, font_size=11, bg_parent=C["BG"],
+                ).pack(side="right")
 
         def update_watch_hint(enabled: bool) -> None:
             lbl = watch_hint_holder[0]
             if lbl is None:
                 return
             if enabled:
-                lbl.pack(fill="x", pady=(5, 0))
+                lbl.pack(fill="x", pady=(sc(5), 0))
             else:
                 lbl.pack_forget()
 
@@ -872,10 +1037,13 @@ def run_gui(args: argparse.Namespace) -> int:
                 btn.set_text("Watch: ON" if new_val else "Watch: OFF")
                 btn.set_variant("primary" if new_val else "secondary")
             update_watch_hint(new_val)
+            rebuild_footer_buttons(new_val)
             if new_val:
                 start_watcher_if_enabled()
+                threading.Thread(target=enable_background_watch, daemon=True).start()
             else:
-                stop_watcher()
+                stop_inproc_watcher()
+                threading.Thread(target=disable_background_watch, daemon=True).start()
 
         watch_on = bool(prefs.get("watch_enabled", False))
         watch_btn = RoundedButton(
@@ -883,7 +1051,7 @@ def run_gui(args: argparse.Namespace) -> int:
             text="Watch: ON" if watch_on else "Watch: OFF",
             command=toggle_watch,
             variant="primary" if watch_on else "secondary",
-            width=116,
+            width=120,
             height=32,
             radius=8,
             font_size=10,
@@ -894,46 +1062,187 @@ def run_gui(args: argparse.Namespace) -> int:
 
         watch_hint = tk.Label(
             controls_slot,
-            text="Watching schedule in background — alerts you when attendance opens",
+            text="Background alerts active — checks from 10m before each class (even when hidden/closed)",
             font=(FONT, 9), fg=C["SUCCESS_FG"], bg=C["BG"], anchor="w",
         )
         watch_hint_holder[0] = watch_hint
         update_watch_hint(watch_on)
+        rebuild_footer_buttons(watch_on)
 
-        btn_check = RoundedButton(
-            footer_slot, text="Check Again", command=lambda: show_status_screen(),
-            variant="primary", width=154, height=42, font_size=11, bg_parent=C["BG"],
-        )
-        btn_check.pack(side="left")
-
-        btn_switch = RoundedButton(
-            footer_slot, text="Switch Account",
-            command=lambda: (stop_watcher(), clear_credentials(), show_login_screen()),
-            variant="secondary", width=166, height=42, font_size=11, bg_parent=C["BG"],
-        )
-        btn_switch.pack(side="left", padx=(12, 0))
-
-        btn_close = RoundedButton(
-            footer_slot, text="Close", command=on_close,
-            variant="secondary", width=112, height=42, font_size=11, bg_parent=C["BG"],
-        )
-        btn_close.pack(side="right")
-
-    def show_open_alert(course: Dict[str, Any], _all_classes: Optional[List[Dict[str, Any]]] = None) -> None:
+    def render_today_outcome(outcome_data: Dict[str, Any]) -> None:
         clear_content()
-        StatusBadge(card, kind="warn").pack(pady=(4, 10))
+        render_day_tabs("today")
+        kind = outcome_data.get("kind")
+        username = outcome_data.get("username", "")
+
+        if kind in ("signed_in", "already_signed_in"):
+            course = outcome_data["course"]
+            headline = outcome_data["headline"]
+            classes = outcome_data.get("classes") or [course]
+
+            banner_wrap = tk.Frame(card, bg="#BFE3CE", padx=1, pady=1)
+            banner_wrap.pack(fill="x", pady=(0, sc(12)))
+            banner = tk.Frame(banner_wrap, bg=C["SUCCESS_BG"], padx=sc(12), pady=sc(10))
+            banner.pack(fill="x")
+
+            StatusBadge(banner, kind="ok", bg_color=C["SUCCESS_BG"], size=36).pack(side="left", padx=(0, sc(10)))
+            btxt = tk.Frame(banner, bg=C["SUCCESS_BG"])
+            btxt.pack(side="left", fill="x", expand=True)
+            title = " ".join(p for p in (course.get("courseCode"), course.get("courseName")) if p) or "Classroom Session"
+            tk.Label(
+                btxt, text=headline, font=(FONT, 12, "bold"),
+                fg=C["SUCCESS_FG"], bg=C["SUCCESS_BG"], anchor="w",
+            ).pack(fill="x")
+            tk.Label(
+                btxt, text=f"{title} · Room {course.get('roomName') or 'Campus'}",
+                font=(FONT, 9), fg=C["MUTED"], bg=C["SUCCESS_BG"], anchor="w",
+                wraplength=sc(350), justify="left",
+            ).pack(fill="x")
+
+            tk.Label(
+                card, text=f"Today's schedule · {username}", font=(FONT, 10, "bold"),
+                fg=C["MUTED"], bg=C["SURFACE"], anchor="w",
+            ).pack(fill="x", pady=(0, sc(2)))
+            render_classes_list(classes, day_key="today", max_rows=3)
+            build_controls_and_footer()
+            return
+
+        date_iso = outcome_data.get("date_iso") or get_kl_now()[0]
         tk.Label(
-            card, text="Attendance Open Now", font=(FONT, 16, "bold"),
+            card, text=outcome_data.get("headline", "No Open Attendance Right Now"),
+            font=(FONT, 13, "bold"), fg=C["TEXT"], bg=C["SURFACE"], anchor="w",
+        ).pack(fill="x")
+        tk.Label(
+            card, text=f"Today's schedule ({date_iso}) · {username}",
+            font=(FONT, 9), fg=C["MUTED"], bg=C["SURFACE"], anchor="w",
+        ).pack(fill="x", pady=(sc(2), sc(6)))
+        render_classes_list(outcome_data.get("classes") or [], day_key="today", max_rows=4)
+        build_controls_and_footer()
+
+    def show_schedule_date(day_key: str, *, force_refresh: bool = False) -> None:
+        if day_key == "today" and not force_refresh and last_today_result:
+            render_today_outcome(last_today_result)
+            return
+
+        username, password = load_credentials()
+        if not username or not password:
+            show_login_screen()
+            return
+
+        today_iso, _, _, _ = get_kl_now()
+        delta = -1 if day_key == "yesterday" else (1 if day_key == "tomorrow" else 0)
+        target_iso = offset_date_iso(today_iso, delta)
+
+        if not force_refresh and target_iso in schedule_cache:
+            cached = schedule_cache[target_iso]
+            clear_content()
+            render_day_tabs(day_key)
+            pretty_date = _dt.date.fromisoformat(target_iso).strftime("%a, %b %d, %Y")
+            label_prefix = day_key.capitalize()
+            tk.Label(
+                card, text=f"{label_prefix}'s Schedule",
+                font=(FONT, 13, "bold"), fg=C["TEXT"], bg=C["SURFACE"], anchor="w",
+            ).pack(fill="x")
+            tk.Label(
+                card, text=f"{pretty_date} · {username}",
+                font=(FONT, 9), fg=C["MUTED"], bg=C["SURFACE"], anchor="w",
+            ).pack(fill="x", pady=(sc(2), sc(6)))
+            render_classes_list(cached["classes"], day_key=day_key, max_rows=4)
+            build_controls_and_footer()
+            return
+
+        clear_content()
+        render_day_tabs(day_key)
+        center = tk.Frame(card, bg=C["SURFACE"])
+        center.pack(expand=True, fill="both")
+        tk.Label(
+            center, text=f"Loading {day_key}'s classes...", font=(FONT, 13, "bold"),
+            fg=C["TEXT"], bg=C["SURFACE"],
+        ).pack(pady=(sc(48), sc(8)))
+        tk.Label(
+            center, text=target_iso, font=(FONT, 10), fg=C["MUTED"], bg=C["SURFACE"],
+        ).pack(pady=(0, sc(18)))
+        prog = SmoothProgressBar(center, width=280, height=8)
+        prog.pack()
+        prog.start()
+        active_progress.append(prog)
+        build_controls_and_footer()
+
+        def worker() -> None:
+            try:
+                res = fetch_classes_for_date(
+                    username,
+                    password,
+                    date_iso=target_iso,
+                    session=session_ref[0],
+                    semester_id=sem_ref[0],
+                )
+                session_ref[0] = res.get("session")
+                sem_ref[0] = res.get("semester_id")
+                schedule_cache[target_iso] = res
+                if day_key == "today" and not last_today_result:
+                    last_today_result.update({
+                        "kind": "none_open",
+                        "headline": f"Today's Classes ({target_iso})",
+                        "date_iso": target_iso,
+                        "classes": res["classes"],
+                        "username": username,
+                    })
+                root.after(0, lambda: show_schedule_date(day_key, force_refresh=False))
+            except Exception as exc:
+                root.after(0, lambda e=str(exc): show_error_card("Schedule Error", e))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def show_error_card(headline: str, msg: str, ask_pin: bool = False) -> None:
+        clear_content()
+        render_day_tabs("today")
+        StatusBadge(card, kind="err").pack(pady=(sc(6 if ask_pin else 16), sc(10)))
+        tk.Label(
+            card, text=headline, font=(FONT, 14, "bold"),
+            fg=C["DANGER_FG"], bg=C["SURFACE"],
+        ).pack()
+        tk.Label(
+            card, text=msg, font=(FONT, 10), fg=C["MUTED"], bg=C["SURFACE"],
+            wraplength=sc(430), justify="center",
+        ).pack(pady=(sc(6), sc(14)))
+
+        if ask_pin:
+            pin_row = tk.Frame(card, bg=C["SURFACE"])
+            pin_row.pack(pady=(sc(2), sc(4)))
+
+            def submit_pin() -> None:
+                val = pin_entry.get_value().strip()
+                if val:
+                    show_status_screen(pin_code=val)
+
+            pin_entry = StyledEntry(pin_row, placeholder="Enter PIN", on_submit=submit_pin)
+            pin_entry.pack(side="left", ipadx=sc(24))
+            RoundedButton(
+                pin_row, text="Submit", command=submit_pin,
+                variant="primary", width=106, height=40, font_size=11, bg_parent=C["SURFACE"],
+            ).pack(side="left", padx=(sc(10), 0))
+            pin_entry.entry.focus_set()
+
+        build_controls_and_footer()
+        start_watcher_if_enabled()
+
+    def show_open_alert(course: Dict[str, Any], all_classes: Optional[List[Dict[str, Any]]] = None) -> None:
+        clear_content()
+        render_day_tabs("today")
+        StatusBadge(card, kind="warn", size=48).pack(pady=(sc(2), sc(8)))
+        tk.Label(
+            card, text="Attendance Open Now", font=(FONT, 15, "bold"),
             fg=C["WARN_FG"], bg=C["SURFACE"],
         ).pack()
         tk.Label(
             card, text="Check in once you are seated inside the classroom.",
             font=(FONT, 10), fg=C["MUTED"], bg=C["SURFACE"],
-        ).pack(pady=(3, 14))
+        ).pack(pady=(sc(2), sc(12)))
 
         info_wrap = tk.Frame(card, bg=C["BORDER"], padx=1, pady=1)
-        info_wrap.pack(fill="x", pady=(0, 16))
-        info = tk.Frame(info_wrap, bg=C["SURFACE_ALT"], padx=16, pady=14)
+        info_wrap.pack(fill="x", pady=(0, sc(14)))
+        info = tk.Frame(info_wrap, bg=C["SURFACE_ALT"], padx=sc(14), pady=sc(12))
         info.pack(fill="x")
 
         top_row = tk.Frame(info, bg=C["SURFACE_ALT"])
@@ -941,25 +1250,27 @@ def run_gui(args: argparse.Namespace) -> int:
         title = " ".join(p for p in (course.get("courseCode"), course.get("courseName")) if p) or "Classroom Session"
         tk.Label(
             top_row, text=title, font=(FONT, 12, "bold"),
-            fg=C["TEXT"], bg=C["SURFACE_ALT"], anchor="w", wraplength=320, justify="left",
+            fg=C["TEXT"], bg=C["SURFACE_ALT"], anchor="w", wraplength=sc(340), justify="left",
         ).pack(side="left", fill="x", expand=True)
-        make_pill(top_row, "OPEN", C["WARN_BG"], C["WARN_FG"]).pack(side="right", padx=(10, 0))
+        make_pill(top_row, "OPEN", C["WARN_BG"], C["WARN_FG"]).pack(side="right", padx=(sc(8), 0))
 
         room = course.get("roomName") or "Campus"
+        room_num = str(course.get("roomNumber") or "").strip()
+        room_label = f"Room {room}" + (f" (#{room_num})" if (room_num and room_num not in room) else "")
         time_range = ""
         if course.get("startClassTime") and course.get("endClassTime"):
             time_range = f"  ·  {course.get('startClassTime')}–{course.get('endClassTime')}"
         tk.Label(
-            info, text=f"Room {room}{time_range}", font=(FONT, 11),
+            info, text=f"{room_label}{time_range}", font=(FONT, 10),
             fg=C["MUTED"], bg=C["SURFACE_ALT"], anchor="w",
-        ).pack(fill="x", pady=(5, 0))
+        ).pack(fill="x", pady=(sc(4), 0))
 
         ap_var = tk.StringVar(value="Checking classroom Wi-Fi AP...")
         lbl_ap = tk.Label(
-            info, textvariable=ap_var, font=(FONT, 10, "bold"),
+            info, textvariable=ap_var, font=(FONT, 9, "bold"),
             fg=C["SUBTLE"], bg=C["SURFACE_ALT"], anchor="w",
         )
-        lbl_ap.pack(fill="x", pady=(5, 0))
+        lbl_ap.pack(fill="x", pady=(sc(4), 0))
 
         def check_ap_bg() -> None:
             sync_on = (not args.no_ap_sync) and bool(prefs.get("sync_room_ap", True))
@@ -975,7 +1286,7 @@ def run_gui(args: argparse.Namespace) -> int:
         cta_label = "Refresh Wi-Fi & Check In" if prefs.get("refresh_wifi", True) else "Check In Now"
         RoundedButton(
             card, text=cta_label, command=lambda: show_status_screen(),
-            variant="primary", width=444, height=44, radius=9, font_size=12,
+            variant="primary", width=464, height=42, radius=9, font_size=11,
             bg_parent=C["SURFACE"],
         ).pack(fill="x")
 
@@ -998,107 +1309,20 @@ def run_gui(args: argparse.Namespace) -> int:
 
         lbl_status = tk.Label(
             center_box, textvariable=status_var, font=(FONT, 15, "bold"),
-            fg=C["TEXT"], bg=C["SURFACE"], wraplength=440, justify="center",
+            fg=C["TEXT"], bg=C["SURFACE"], wraplength=sc(440), justify="center",
         )
-        lbl_status.pack(pady=(56, 8))
+        lbl_status.pack(pady=(sc(68), sc(8)))
 
         lbl_detail = tk.Label(
             center_box, textvariable=detail_var, font=(FONT, 11),
-            fg=C["MUTED"], bg=C["SURFACE"], wraplength=440, justify="center",
+            fg=C["MUTED"], bg=C["SURFACE"], wraplength=sc(440), justify="center",
         )
-        lbl_detail.pack(pady=(0, 22))
+        lbl_detail.pack(pady=(0, sc(22)))
 
         prog = SmoothProgressBar(center_box, width=320, height=9)
         prog.pack()
         prog.start()
         active_progress.append(prog)
-
-        def finish_course(headline: str, badge_label: str, course: Dict[str, Any]) -> None:
-            clear_content()
-            StatusBadge(card, kind="ok").pack(pady=(14, 12))
-            tk.Label(
-                card, text=headline, font=(FONT, 16, "bold"),
-                fg=C["SUCCESS_FG"], bg=C["SURFACE"],
-            ).pack()
-            tk.Label(
-                card, text=f"Signed in as {username}", font=(FONT, 10),
-                fg=C["SUBTLE"], bg=C["SURFACE"],
-            ).pack(pady=(3, 18))
-
-            info_wrap = tk.Frame(card, bg=C["BORDER"], padx=1, pady=1)
-            info_wrap.pack(fill="x", pady=(2, 4))
-            info = tk.Frame(info_wrap, bg=C["SURFACE_ALT"], padx=16, pady=14)
-            info.pack(fill="x")
-
-            top_row = tk.Frame(info, bg=C["SURFACE_ALT"])
-            top_row.pack(fill="x")
-            title = " ".join(p for p in (course.get("courseCode"), course.get("courseName")) if p) or "Classroom Session"
-            tk.Label(
-                top_row, text=title, font=(FONT, 12, "bold"),
-                fg=C["TEXT"], bg=C["SURFACE_ALT"], anchor="w", wraplength=320, justify="left",
-            ).pack(side="left", fill="x", expand=True)
-            make_pill(top_row, badge_label, C["SUCCESS_BG"], C["SUCCESS_FG"]).pack(side="right", padx=(10, 0))
-
-            room = course.get("roomName") or "Campus"
-            time_range = ""
-            if course.get("startClassTime") and course.get("endClassTime"):
-                time_range = f"  ·  {course.get('startClassTime')}–{course.get('endClassTime')}"
-            tk.Label(
-                info, text=f"Room {room}{time_range}", font=(FONT, 11),
-                fg=C["MUTED"], bg=C["SURFACE_ALT"], anchor="w",
-            ).pack(fill="x", pady=(5, 0))
-
-            build_controls_and_footer()
-            launch_ap_report(course)
-            start_watcher_if_enabled()
-
-        def finish_classes(headline: str, subtitle: str, classes: List[Dict[str, Any]]) -> None:
-            clear_content()
-            hdr = tk.Frame(card, bg=C["SURFACE"])
-            hdr.pack(fill="x", pady=(0, 6))
-            tk.Label(
-                hdr, text=headline, font=(FONT, 14, "bold"),
-                fg=C["TEXT"], bg=C["SURFACE"], anchor="w",
-            ).pack(fill="x")
-            tk.Label(
-                hdr, text=subtitle, font=(FONT, 10),
-                fg=C["MUTED"], bg=C["SURFACE"], anchor="w",
-            ).pack(fill="x", pady=(2, 0))
-            render_classes_list(classes)
-            build_controls_and_footer()
-            start_watcher_if_enabled()
-
-        def finish_error(headline: str, msg: str, ask_pin: bool = False) -> None:
-            clear_content()
-            StatusBadge(card, kind="err").pack(pady=(12 if ask_pin else 24, 12))
-            tk.Label(
-                card, text=headline, font=(FONT, 15, "bold"),
-                fg=C["DANGER_FG"], bg=C["SURFACE"],
-            ).pack()
-            tk.Label(
-                card, text=msg, font=(FONT, 11), fg=C["MUTED"], bg=C["SURFACE"],
-                wraplength=440, justify="center",
-            ).pack(pady=(8, 16))
-
-            if ask_pin:
-                pin_row = tk.Frame(card, bg=C["SURFACE"])
-                pin_row.pack(pady=(2, 4))
-
-                def submit_pin() -> None:
-                    val = pin_entry.get_value().strip()
-                    if val:
-                        show_status_screen(pin_code=val)
-
-                pin_entry = StyledEntry(pin_row, placeholder="Enter PIN", on_submit=submit_pin)
-                pin_entry.pack(side="left", ipadx=28)
-                RoundedButton(
-                    pin_row, text="Submit", command=submit_pin,
-                    variant="primary", width=106, height=40, font_size=11, bg_parent=C["SURFACE"],
-                ).pack(side="left", padx=(10, 0))
-                pin_entry.entry.focus_set()
-
-            build_controls_and_footer()
-            start_watcher_if_enabled()
 
         def worker() -> None:
             try:
@@ -1112,53 +1336,101 @@ def run_gui(args: argparse.Namespace) -> int:
 
                 root.after(0, lambda: status_var.set(f"Signing in as {username}..."))
                 outcome = run_attendance_checkin(
-                    username, password, code=pin_code or args.code or "", status_only=args.status
+                    username,
+                    password,
+                    code=pin_code or args.code or "",
+                    status_only=args.status,
+                    session=session_ref[0],
+                    semester_id=sem_ref[0],
                 )
-                st = outcome["status"]
+                session_ref[0] = outcome.get("session")
+                sem_ref[0] = outcome.get("semester_id")
+                date_iso = outcome.get("date_iso") or get_kl_now()[0]
+                classes = outcome.get("classes") or []
+                schedule_cache[date_iso] = {
+                    "date_iso": date_iso,
+                    "classes": classes,
+                    "semester_id": sem_ref[0],
+                    "session": session_ref[0],
+                }
 
+                st = outcome["status"]
                 if st == "signed_in":
                     first = outcome["results"][0]
-                    root.after(0, lambda: finish_course("Attendance Confirmed!", "Verified", first))
+                    last_today_result.clear()
+                    last_today_result.update({
+                        "kind": "signed_in",
+                        "headline": "Attendance Confirmed!",
+                        "course": first,
+                        "classes": classes,
+                        "date_iso": date_iso,
+                        "username": username,
+                    })
+                    root.after(0, lambda: (render_today_outcome(last_today_result), launch_ap_report(first), start_watcher_if_enabled()))
                 elif st == "already_signed_in":
-                    root.after(0, lambda: finish_course("Already Signed In", "Signed In", outcome["course"]))
+                    c = outcome["course"]
+                    last_today_result.clear()
+                    last_today_result.update({
+                        "kind": "already_signed_in",
+                        "headline": "Already Signed In",
+                        "course": c,
+                        "classes": classes,
+                        "date_iso": date_iso,
+                        "username": username,
+                    })
+                    root.after(0, lambda: (render_today_outcome(last_today_result), launch_ap_report(c), start_watcher_if_enabled()))
                 elif st == "none_open":
-                    root.after(0, lambda: finish_classes(
-                        "No Open Attendance Right Now",
-                        f"Today's schedule ({outcome['date_iso']})",
-                        outcome["classes"],
-                    ))
+                    last_today_result.clear()
+                    last_today_result.update({
+                        "kind": "none_open",
+                        "headline": "No Open Attendance Right Now",
+                        "classes": classes,
+                        "date_iso": date_iso,
+                        "username": username,
+                    })
+                    root.after(0, lambda: (render_today_outcome(last_today_result), start_watcher_if_enabled()))
                 elif st == "status_only":
-                    root.after(0, lambda: finish_classes(
-                        f"Today's Classes ({outcome['date_iso']})",
-                        f"Account · {username}",
-                        outcome["classes"],
-                    ))
+                    last_today_result.clear()
+                    last_today_result.update({
+                        "kind": "status_only",
+                        "headline": "Today's Classes",
+                        "classes": classes,
+                        "date_iso": date_iso,
+                        "username": username,
+                    })
+                    root.after(0, lambda: (render_today_outcome(last_today_result), start_watcher_if_enabled()))
                 else:
                     msg = outcome.get("message") or "Ensure you are connected to Student / Student-5G Wi-Fi in class."
                     needs_pin = any(k in msg.lower() for k in ("code", "pin", "验证码", "签到码", "口令"))
-                    root.after(0, lambda m=msg, p=needs_pin: finish_error("Sign-In Failed", m, ask_pin=p))
+                    root.after(0, lambda m=msg, p=needs_pin: show_error_card("Sign-In Failed", m, ask_pin=p))
             except AuthError as exc:
-                root.after(0, lambda e=str(exc): finish_error("CAS Login Rejected", e))
+                session_ref[0] = None
+                root.after(0, lambda e=str(exc): show_error_card("CAS Login Rejected", e))
             except Exception as exc:
-                root.after(0, lambda e=str(exc): finish_error("Connection Error", e))
+                session_ref[0] = None
+                root.after(0, lambda e=str(exc): show_error_card("Connection Error", e))
 
         threading.Thread(target=worker, daemon=True).start()
 
     def show_login_screen() -> None:
         clear_content()
+        session_ref[0] = None
+        sem_ref[0] = None
+        schedule_cache.clear()
+        last_today_result.clear()
 
         tk.Label(
             card, text="Sign in with XMUM CAS", font=(FONT, 15, "bold"),
             fg=C["TEXT"], bg=C["SURFACE"], anchor="w",
         ).pack(fill="x")
         tk.Label(
-            card, text="Saved locally on this device only — never sent anywhere else.",
-            font=(FONT, 10), fg=C["MUTED"], bg=C["SURFACE"], anchor="w", wraplength=440, justify="left",
-        ).pack(fill="x", pady=(4, 18))
+            card, text="Saved locally on this device only — preserved across app updates.",
+            font=(FONT, 10), fg=C["MUTED"], bg=C["SURFACE"], anchor="w", wraplength=sc(460), justify="left",
+        ).pack(fill="x", pady=(sc(4), sc(20)))
 
         tk.Label(card, text="Student ID", font=(FONT, 11, "bold"), fg=C["TEXT"], bg=C["SURFACE"], anchor="w").pack(fill="x")
         ent_user = StyledEntry(card, placeholder="CST2309001")
-        ent_user.pack(fill="x", pady=(5, 14))
+        ent_user.pack(fill="x", pady=(sc(5), sc(16)))
 
         tk.Label(card, text="CAS Password", font=(FONT, 11, "bold"), fg=C["TEXT"], bg=C["SURFACE"], anchor="w").pack(fill="x")
         err_var = tk.StringVar(value="")
@@ -1173,20 +1445,20 @@ def run_gui(args: argparse.Namespace) -> int:
             show_status_screen()
 
         ent_pass = StyledEntry(card, placeholder="Enter CAS password", is_password=True, on_submit=on_save)
-        ent_pass.pack(fill="x", pady=(5, 8))
+        ent_pass.pack(fill="x", pady=(sc(5), sc(8)))
 
-        tk.Label(card, textvariable=err_var, font=(FONT, 10), fg=C["DANGER_FG"], bg=C["SURFACE"], anchor="w").pack(fill="x", pady=(2, 10))
+        tk.Label(card, textvariable=err_var, font=(FONT, 10), fg=C["DANGER_FG"], bg=C["SURFACE"], anchor="w").pack(fill="x", pady=(sc(2), sc(12)))
 
         RoundedButton(
             card, text="Save & Check In", command=on_save,
-            variant="primary", width=444, height=44, radius=9, font_size=12,
+            variant="primary", width=464, height=44, radius=9, font_size=12,
             bg_parent=C["SURFACE"],
-        ).pack(fill="x", pady=(4, 14))
+        ).pack(fill="x", pady=(sc(4), sc(16)))
 
         tk.Label(
             card,
             text="Optional Room-AP Sync shares only anonymous classroom + Wi-Fi BSSID (never your ID/password). Toggle off anytime via Sync APs.",
-            font=(FONT, 9), fg=C["SUBTLE"], bg=C["SURFACE"], anchor="w", wraplength=440, justify="left",
+            font=(FONT, 9), fg=C["SUBTLE"], bg=C["SURFACE"], anchor="w", wraplength=sc(460), justify="left",
         ).pack(fill="x")
 
         ent_user.entry.focus_set()
@@ -1214,13 +1486,14 @@ def run_gui(args: argparse.Namespace) -> int:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="1-click local XMUM classroom attendance check-in")
     parser.add_argument("--cli", action="store_true", help="Run in terminal mode without GUI")
-    parser.add_argument("--status", "-s", action="store_true", help="Show today's class attendance status only")
+    parser.add_argument("--status", "-s", action="store_true", help="Show class attendance status only")
+    parser.add_argument("--date", "-d", default="", help="Target date for --status (yesterday, today, tomorrow, or YYYY-MM-DD)")
     parser.add_argument("--code", "-c", default="", help="Optional lecturer attendance PIN/code")
     parser.add_argument("--reset", action="store_true", help="Reset saved credentials")
     parser.add_argument("--no-wifi-switch", action="store_true", help="Do not automatically switch Wi-Fi")
     parser.add_argument("--no-wifi-refresh", action="store_true", help="Do not force Wi-Fi AP re-association before check-in")
     parser.add_argument("--no-ap-sync", action="store_true", help="Do not sync anonymous Room-AP BSSIDs with community VPS")
-    parser.add_argument("--watch", action="store_true", help="Watch schedule in read-only mode and notify when attendance opens")
+    parser.add_argument("--watch", action="store_true", help="Watch schedule in background/read-only mode and notify when attendance opens")
     args = parser.parse_args(argv)
 
     if args.cli or args.watch:

@@ -1,0 +1,244 @@
+"""Cross-platform background watcher registration (macOS LaunchAgent & Windows HKCU Run)."""
+from __future__ import annotations
+
+import html
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+MAC_LAUNCH_AGENT_LABEL = "com.xmum.attendance.watch"
+WIN_RUN_REG_NAME = "XMUM-Attendance-Watch"
+_WIN_RUN_SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def default_pid_path(platform: Optional[str] = None) -> Path:
+    plat = platform or sys.platform
+    if plat == "win32":
+        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return Path(base) / "XMUM-Attendance" / "watch.pid"
+    return Path.home() / ".xmum-attendance-watch.pid"
+
+
+def default_launch_agent_path() -> Path:
+    return Path.home() / "Library" / "LaunchAgents" / f"{MAC_LAUNCH_AGENT_LABEL}.plist"
+
+
+def default_watch_log_path(platform: Optional[str] = None) -> Path:
+    plat = platform or sys.platform
+    if plat == "win32":
+        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return Path(base) / "XMUM-Attendance" / "watch.log"
+    return Path.home() / "Library" / "Logs" / "xmum-attendance-watch.log"
+
+
+def build_watch_command(
+    executable: Optional[str] = None,
+    frozen: Optional[bool] = None,
+    app_entry_path: Optional[Path] = None,
+) -> List[str]:
+    is_frozen = bool(getattr(sys, "frozen", False)) if frozen is None else frozen
+    exe = str(Path(executable or sys.executable))
+    if is_frozen:
+        return [exe, "--watch"]
+    entry = app_entry_path or (Path(__file__).resolve().parent.parent / "app_entry.py")
+    return [exe, str(entry), "--watch"]
+
+
+def build_macos_plist(cmd: List[str], log_path: Path) -> str:
+    args_xml = "\n".join(f"        <string>{html.escape(str(part))}</string>" for part in cmd)
+    log_escaped = html.escape(str(log_path))
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+        '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+        '<plist version="1.0">\n'
+        "<dict>\n"
+        "    <key>Label</key>\n"
+        f"    <string>{MAC_LAUNCH_AGENT_LABEL}</string>\n"
+        "    <key>ProgramArguments</key>\n"
+        "    <array>\n"
+        f"{args_xml}\n"
+        "    </array>\n"
+        "    <key>RunAtLoad</key>\n"
+        "    <true/>\n"
+        "    <key>KeepAlive</key>\n"
+        "    <true/>\n"
+        "    <key>ProcessType</key>\n"
+        "    <string>Background</string>\n"
+        "    <key>StandardOutPath</key>\n"
+        f"    <string>{log_escaped}</string>\n"
+        "    <key>StandardErrorPath</key>\n"
+        f"    <string>{log_escaped}</string>\n"
+        "</dict>\n"
+        "</plist>\n"
+    )
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def acquire_watch_lock(pid_path: Optional[Path] = None, *, platform: Optional[str] = None) -> bool:
+    target = pid_path or default_pid_path(platform=platform)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.is_file():
+        try:
+            old_pid = int(target.read_text(encoding="utf-8").strip())
+            if old_pid != os.getpid() and _is_pid_alive(old_pid):
+                return False
+        except Exception:
+            pass
+    target.write_text(str(os.getpid()), encoding="utf-8")
+    return True
+
+
+def release_watch_lock(pid_path: Optional[Path] = None, *, platform: Optional[str] = None) -> None:
+    target = pid_path or default_pid_path(platform=platform)
+    try:
+        if target.is_file() and target.read_text(encoding="utf-8").strip() == str(os.getpid()):
+            target.unlink()
+    except Exception:
+        pass
+
+
+def _default_run(cmd: List[str]) -> tuple[int, str, str]:
+    kwargs: Dict[str, Any] = {"capture_output": True, "text": True, "timeout": 10}
+    if sys.platform == "win32" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    proc = subprocess.run(cmd, **kwargs)
+    return int(proc.returncode), proc.stdout or "", proc.stderr or ""
+
+
+def is_background_watch_installed(
+    *,
+    platform: Optional[str] = None,
+    plist_path: Optional[Path] = None,
+) -> bool:
+    plat = platform or sys.platform
+    if plat == "darwin":
+        return (plist_path or default_launch_agent_path()).is_file()
+    if plat == "win32":
+        try:
+            import winreg  # type: ignore
+
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _WIN_RUN_SUBKEY, 0, winreg.KEY_READ) as key:
+                val, _ = winreg.QueryValueEx(key, WIN_RUN_REG_NAME)
+                return bool(val)
+        except Exception:
+            return False
+    return False
+
+
+def enable_background_watch(
+    *,
+    platform: Optional[str] = None,
+    plist_path: Optional[Path] = None,
+    pid_path: Optional[Path] = None,
+    cmd: Optional[List[str]] = None,
+    run_fn: Optional[Callable[[List[str]], Any]] = None,
+) -> Dict[str, Any]:
+    """Install OS background watcher so notifications fire even after closing the window."""
+    plat = platform or sys.platform
+    watch_cmd = cmd or build_watch_command()
+    runner = run_fn or _default_run
+
+    if plat == "darwin":
+        target = plist_path or default_launch_agent_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        log_path = default_watch_log_path(platform="darwin")
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(build_macos_plist(watch_cmd, log_path), encoding="utf-8")
+
+        domain = f"gui/{os.getuid()}" if hasattr(os, "getuid") else "gui/501"
+        runner(["launchctl", "bootout", f"{domain}/{MAC_LAUNCH_AGENT_LABEL}"])
+        rc, _, _ = runner(["launchctl", "bootstrap", domain, str(target)])
+        if rc != 0:
+            runner(["launchctl", "load", "-w", str(target)])
+        return {"enabled": True, "platform": "darwin", "plist": str(target)}
+
+    if plat == "win32":
+        try:
+            import winreg  # type: ignore
+
+            reg_cmd = subprocess.list2cmdline(watch_cmd)
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, _WIN_RUN_SUBKEY) as key:
+                winreg.SetValueEx(key, WIN_RUN_REG_NAME, 0, winreg.REG_SZ, reg_cmd)
+        except Exception:
+            pass
+
+        lock_file = pid_path or default_pid_path(platform="win32")
+        already_alive = False
+        if lock_file.is_file():
+            try:
+                already_alive = _is_pid_alive(int(lock_file.read_text(encoding="utf-8").strip()))
+            except Exception:
+                already_alive = False
+
+        if not already_alive:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+            subprocess.Popen(watch_cmd, creationflags=flags)
+        return {"enabled": True, "platform": "win32"}
+
+    return {"enabled": False, "reason": "unsupported_os"}
+
+
+def disable_background_watch(
+    *,
+    platform: Optional[str] = None,
+    plist_path: Optional[Path] = None,
+    pid_path: Optional[Path] = None,
+    run_fn: Optional[Callable[[List[str]], Any]] = None,
+) -> Dict[str, Any]:
+    """Stop and unregister the OS background watcher."""
+    plat = platform or sys.platform
+    runner = run_fn or _default_run
+
+    if plat == "darwin":
+        target = plist_path or default_launch_agent_path()
+        domain = f"gui/{os.getuid()}" if hasattr(os, "getuid") else "gui/501"
+        runner(["launchctl", "bootout", f"{domain}/{MAC_LAUNCH_AGENT_LABEL}"])
+        if target.is_file():
+            runner(["launchctl", "unload", "-w", str(target)])
+            try:
+                target.unlink()
+            except Exception:
+                pass
+        return {"enabled": False, "platform": "darwin"}
+
+    if plat == "win32":
+        try:
+            import winreg  # type: ignore
+
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _WIN_RUN_SUBKEY, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.DeleteValue(key, WIN_RUN_REG_NAME)
+        except Exception:
+            pass
+
+        lock_file = pid_path or default_pid_path(platform="win32")
+        if lock_file.is_file():
+            try:
+                pid = int(lock_file.read_text(encoding="utf-8").strip())
+                if pid != os.getpid() and _is_pid_alive(pid):
+                    os.kill(pid, signal.SIGTERM)
+            except Exception:
+                pass
+            try:
+                lock_file.unlink()
+            except Exception:
+                pass
+        return {"enabled": False, "platform": "win32"}
+
+    return {"enabled": False}

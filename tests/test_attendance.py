@@ -14,14 +14,25 @@ import urllib.request
 from pathlib import Path
 
 from server.ap_registry_server import RoomAPStore, create_server
+from xmum_attendance.background import (
+    acquire_watch_lock,
+    build_macos_plist,
+    build_watch_command,
+    disable_background_watch,
+    enable_background_watch,
+    release_watch_lock,
+)
 from xmum_attendance.cas_rsa import encrypt_cas_password
 from xmum_attendance.client import (
     AuthError,
+    PortalError,
+    fetch_classes_for_date,
     get_status_code,
     is_class_active_now,
     is_open_for_student,
     is_signed_in,
     login_cas_http,
+    offset_date_iso,
     run_attendance_checkin,
 )
 from xmum_attendance.credentials import (
@@ -31,7 +42,12 @@ from xmum_attendance.credentials import (
     save_credentials,
     save_prefs,
 )
-from xmum_attendance.notifier import AttendanceWatcher, is_near_class_window, send_notification
+from xmum_attendance.notifier import (
+    AttendanceWatcher,
+    compute_next_poll_delay,
+    is_near_class_window,
+    send_notification,
+)
 from xmum_attendance.room_ap import (
     check_room_ap_match,
     parse_macos_wifi_summary,
@@ -480,10 +496,140 @@ class TestAttendance(unittest.TestCase):
 
                 m_red = check_room_ap_match("A2#G11", mac_info, sync_enabled=True, registry_url=base_url, cache_path=cache_path, platform="darwin")
                 self.assertEqual(m_red["status"], "redacted")
+
+                # 6. Weak signal (<55%) ignored so corridor bleed-through never pollutes registry
+                weak = report_verified_room_ap(
+                    "A2#G11",
+                    {"bssid": "aa:bb:cc:dd:ee:77", "signal_pct": 38, "redacted": False},
+                    sync_enabled=True,
+                    registry_url=base_url,
+                    cache_path=cache_path,
+                    platform="darwin",
+                )
+                self.assertFalse(weak["recorded_local"])
+                self.assertEqual(weak["reason"], "weak_signal")
             finally:
                 srv.shutdown()
                 srv.store.close()
                 srv.server_close()
+
+    def test_multiday_schedule_back_to_back_polling_and_background(self):
+        self.assertEqual(offset_date_iso("2026-12-01", -1), "2026-11-30")
+        self.assertEqual(offset_date_iso("2026-12-01", 1), "2026-12-02")
+
+        # fetch_classes_for_date reuses valid session and recovers from expired PortalError
+        logins = []
+        queries = []
+
+        def fake_login(u, p):
+            idx = len(logins) + 1
+            logins.append(idx)
+            expired_once = (idx == 1)
+
+            def handler(url, method, headers, data, tr):
+                if "selectXnXqListTy" in url:
+                    return 200, {}, json.dumps({"data": [{"semester": "2026/09", "sfdqxq": "1"}]}).encode()
+                if "attendanceStudent/query/opt" in url:
+                    body = json.loads(data.decode())
+                    d = body["param"]["arrangeDate"]
+                    queries.append((idx, d))
+                    if expired_once and d == "2026-12-02":
+                        return 401, {}, b""
+                    return 200, {}, json.dumps({
+                        "data": {
+                            "records": [{
+                                "arrangeDate": d,
+                                "courseCode": "MAT203",
+                                "courseName": "Linear Algebra",
+                                "roomName": "A4#G10",
+                                "roomNumber": "410",
+                                "startClassTime": "15:00",
+                                "endClassTime": "17:00",
+                                "settingId": "s_tom",
+                                "attendanceStatus": "",
+                            }]
+                        }
+                    }).encode()
+                raise AssertionError(url)
+
+            return {"transport": FakeTransport(handler), "auth_token": f"tok-{idx}", "extra_headers": {}}
+
+        res1 = fetch_classes_for_date("CST2309001", "p", date_iso="2026-11-30", login_fn=fake_login)
+        self.assertEqual(len(logins), 1)
+        self.assertEqual(res1["classes"][0]["arrangeDate"], "2026-11-30")
+
+        # Reuses session #1, sees 401 -> PortalError, transparently re-authenticates with session #2
+        res2 = fetch_classes_for_date(
+            "CST2309001", "p",
+            date_iso="2026-12-02",
+            session=res1["session"],
+            semester_id=res1["semester_id"],
+            login_fn=fake_login,
+        )
+        self.assertEqual(len(logins), 2)
+        self.assertEqual(res2["classes"][0]["arrangeDate"], "2026-12-02")
+
+        # Adaptive polling: 08:50 before 09:00 class -> 8s; back-to-back rolls to 11:00 after 09:00 signed in
+        schedule = [
+            {"courseCode": "C1", "startClassTime": "09:00", "endClassTime": "11:00", "attendanceStatus": "0"},
+            {"courseCode": "C2", "startClassTime": "11:00", "endClassTime": "13:00", "attendanceStatus": ""},
+        ]
+        d_early, nxt_early = compute_next_poll_delay(schedule, "08:40", active_interval=8.0, idle_interval=300.0)
+        self.assertEqual(d_early, 300.0)
+        self.assertEqual(nxt_early["courseCode"], "C1")
+
+        d_lead, nxt_lead = compute_next_poll_delay(schedule, "08:50", active_interval=8.0, idle_interval=300.0)
+        self.assertEqual(d_lead, 8.0)
+        self.assertEqual(nxt_lead["courseCode"], "C1")
+
+        # Once C1 is signed in, 10:45 sleeps ~5m toward 10:50, and 10:50 activates 8s for C2!
+        schedule[0]["attendanceStatus"] = "1"
+        d_wait_c2, nxt_c2 = compute_next_poll_delay(schedule, "10:47", active_interval=8.0, idle_interval=300.0)
+        self.assertEqual(d_wait_c2, 180.0)
+        self.assertEqual(nxt_c2["courseCode"], "C2")
+
+        d_lead_c2, nxt_c2_active = compute_next_poll_delay(schedule, "10:50", active_interval=8.0, idle_interval=300.0)
+        self.assertEqual(d_lead_c2, 8.0)
+        self.assertEqual(nxt_c2_active["courseCode"], "C2")
+
+        schedule[1]["attendanceStatus"] = "1"
+        d_done, nxt_done = compute_next_poll_delay(schedule, "11:30", active_interval=8.0, idle_interval=300.0)
+        self.assertEqual(d_done, 300.0)
+        self.assertIsNone(nxt_done)
+
+        # Background plist, LaunchAgent enable/disable mock, & PID lockfile
+        cmd = build_watch_command(executable="/Applications/Attendance.app/Contents/MacOS/Attendance", frozen=True)
+        self.assertEqual(cmd, ["/Applications/Attendance.app/Contents/MacOS/Attendance", "--watch"])
+        plist_xml = build_macos_plist(cmd, Path("/tmp/watch.log"))
+        self.assertIn("com.xmum.attendance.watch", plist_xml)
+        self.assertIn("<string>--watch</string>", plist_xml)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plist_file = Path(tmp) / "com.xmum.attendance.watch.plist"
+            pid_file = Path(tmp) / "watch.pid"
+            lctl_cmds = []
+
+            res_en = enable_background_watch(
+                platform="darwin",
+                plist_path=plist_file,
+                cmd=cmd,
+                run_fn=lambda c: (lctl_cmds.append(c) or (0, "", "")),
+            )
+            self.assertTrue(res_en["enabled"])
+            self.assertTrue(plist_file.is_file())
+            self.assertTrue(any(c[:2] == ["launchctl", "bootstrap"] for c in lctl_cmds))
+
+            res_dis = disable_background_watch(
+                platform="darwin",
+                plist_path=plist_file,
+                run_fn=lambda c: (lctl_cmds.append(c) or (0, "", "")),
+            )
+            self.assertFalse(res_dis["enabled"])
+            self.assertFalse(plist_file.exists())
+
+            self.assertTrue(acquire_watch_lock(pid_file))
+            release_watch_lock(pid_file)
+            self.assertFalse(pid_file.exists())
 
 
 if __name__ == "__main__":
