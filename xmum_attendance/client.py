@@ -33,6 +33,18 @@ class AuthError(Exception):
 
     code = "ACAD_INVALID_LOGIN"
 
+    def __init__(self, message: str, cas_code: str = "") -> None:
+        super().__init__(message)
+        self.cas_code = str(cas_code or "").strip().upper()
+
+
+_CAS_AUTH_MESSAGES = {
+    "PASSERROR": "CAS rejected your password for this Student ID. Update your password to continue.",
+    "NOUSER": "XMUM CAS did not recognize this Student ID. Check your Student ID and password.",
+    "USERLOCK": "Your XMUM CAS account is temporarily locked. Unlock or reset your CAS password first, then update it here.",
+    "USERDISABLED": "Your XMUM CAS account is disabled. Contact XMUM IT or academic support before signing in.",
+}
+
 
 class PortalError(Exception):
     """Raised on network or Academic Portal protocol errors."""
@@ -177,7 +189,7 @@ def login_cas_http(
 ) -> Dict[str, Any]:
     """Authenticate against cas.xmu.edu.my and initialize an acad.xmu.edu.my session."""
     if not username or not password:
-        raise AuthError("Missing Student ID or CAS password")
+        raise AuthError("Missing Student ID or CAS password", cas_code="MISSING")
 
     tr = transport or HttpTransport()
     u = str(username).strip().upper()
@@ -212,9 +224,12 @@ def login_cas_http(
     except Exception as exc:
         raise PortalError(f"Invalid CAS response (HTTP {status})") from exc
 
-    err_code = ((ticket_json.get("data") or {}) if isinstance(ticket_json.get("data"), dict) else {}).get("code")
-    if err_code in ("PASSERROR", "NOUSER", "USERLOCK", "USERDISABLED"):
-        raise AuthError("CAS rejected your Student ID or password. Click 'Switch Account' to update login.")
+    data_obj = ticket_json.get("data") if isinstance(ticket_json.get("data"), dict) else {}
+    meta_obj = ticket_json.get("meta") if isinstance(ticket_json.get("meta"), dict) else {}
+    raw_err_code = data_obj.get("code") or ticket_json.get("code") or meta_obj.get("code") or ""
+    err_code = str(raw_err_code).strip().upper()
+    if err_code in _CAS_AUTH_MESSAGES:
+        raise AuthError(_CAS_AUTH_MESSAGES[err_code], cas_code=err_code)
 
     if status >= 400:
         raise PortalError(f"CAS login failed (HTTP {status})")

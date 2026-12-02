@@ -119,6 +119,20 @@ def _format_classes_lines(classes: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+_AUTH_HEADLINES = {
+    "PASSERROR": "CAS Login Rejected",
+    "NOUSER": "Student ID Not Found",
+    "USERLOCK": "CAS Account Locked",
+    "USERDISABLED": "CAS Account Disabled",
+    "MISSING": "Missing CAS Credentials",
+}
+
+
+def _auth_error_headline(exc: AuthError) -> str:
+    cas_code = str(getattr(exc, "cas_code", "") or "").strip().upper()
+    return _AUTH_HEADLINES.get(cas_code, "CAS Login Rejected")
+
+
 def _checkin_with_retry(
     *,
     attempts: int = 3,
@@ -268,6 +282,7 @@ def run_cli(args: argparse.Namespace) -> int:
             )
         except AuthError as exc:
             _safe_print(f"Error: {exc}", err=True)
+            _safe_print("Run with --reset to update saved credentials.", err=True)
             return 3
         if wifi.get("switched") and not wifi.get("on_campus"):
             _safe_print(f"Switched to {wifi.get('ssid')}, waiting for campus network...")
@@ -287,6 +302,7 @@ def run_cli(args: argparse.Namespace) -> int:
         )
     except AuthError as exc:
         _safe_print(f"Error: {exc}", err=True)
+        _safe_print("Run with --reset to update saved credentials.", err=True)
         return 3
     except Exception as exc:
         _safe_print(f"Error: {exc}", err=True)
@@ -589,13 +605,19 @@ def run_gui(args: argparse.Namespace) -> int:
         def _on_press(self, _e: Any) -> None:
             if not self._disabled:
                 self._pressed = True
+                self._hovered = True
                 self._redraw()
 
         def _on_release(self, _e: Any) -> None:
             was_pressed = self._pressed
             self._pressed = False
+            w = max(self.winfo_width(), int(self.cget("width")))
+            h = max(self.winfo_height(), int(self.cget("height")))
+            inside = self._hovered
+            if hasattr(_e, "x") and hasattr(_e, "y"):
+                inside = (0 <= _e.x <= w) and (0 <= _e.y <= h)
             self._redraw()
-            if was_pressed and not self._disabled and self._hovered:
+            if was_pressed and not self._disabled and inside:
                 self._command()
 
     class StyledEntry(tk.Frame):
@@ -682,6 +704,19 @@ def run_gui(args: argparse.Namespace) -> int:
             if self._showing_placeholder:
                 return ""
             return self.entry.get()
+
+        def set_value(self, value: str) -> None:
+            clean = str(value or "")
+            self._showing_placeholder = False
+            self.entry.delete(0, "end")
+            if clean:
+                self.entry.insert(0, clean)
+                self.entry.config(
+                    show="•" if (self._is_password and not self._revealed) else "",
+                    fg=C["TEXT"],
+                )
+            else:
+                self._apply_placeholder()
 
     class StatusBadge(tk.Canvas):
         def __init__(self, parent: tk.Misc, kind: str = "ok", bg_color: Optional[str] = None, size: int = 56) -> None:
@@ -928,6 +963,8 @@ def run_gui(args: argparse.Namespace) -> int:
     last_today_result: Dict[str, Any] = {}
     active_progress: List[SmoothProgressBar] = []
     bg_watch_ensured: List[bool] = [False]
+    active_req_id: List[int] = [0]
+    auth_error_user_ref: List[str] = [""]
     tray_ref: List[Optional[MacStatusTray]] = [None]
 
     def stop_inproc_watcher() -> None:
@@ -1143,7 +1180,7 @@ def run_gui(args: argparse.Namespace) -> int:
 
     def request_switch_account() -> None:
         saved_u, saved_p = load_credentials()
-        if saved_u and saved_p:
+        if saved_u and saved_p and not auth_error_user_ref[0]:
             ok = messagebox.askyesno(
                 "Switch Account",
                 f"Switch away from {saved_u}?\n\n{saved_u} stays saved so you can switch back anytime.",
@@ -1151,10 +1188,11 @@ def run_gui(args: argparse.Namespace) -> int:
             )
             if not ok:
                 return
+        prefill = auth_error_user_ref[0] or ""
         stop_inproc_watcher()
-        show_login_screen(previous_user=saved_u)
+        show_login_screen(previous_user=saved_u, prefill_user=prefill, focus_password=bool(prefill))
 
-    def build_controls_and_footer() -> None:
+    def build_controls_and_footer(*, primary_check: bool = True) -> None:
         ctrl_row = tk.Frame(controls_slot, bg=C["BG"])
         ctrl_row.pack(fill="x")
 
@@ -1163,7 +1201,8 @@ def run_gui(args: argparse.Namespace) -> int:
 
         RoundedButton(
             footer_slot, text="Check Again", command=lambda: show_status_screen(),
-            variant="primary", width=156, height=40, font_size=11, bg_parent=C["BG"],
+            variant="primary" if primary_check else "secondary",
+            width=156, height=40, font_size=11, bg_parent=C["BG"],
         ).pack(side="left")
         RoundedButton(
             footer_slot, text="Switch Account",
@@ -1176,6 +1215,7 @@ def run_gui(args: argparse.Namespace) -> int:
         ).pack(side="right")
 
     def render_today_outcome(outcome_data: Dict[str, Any]) -> None:
+        auth_error_user_ref[0] = ""
         clear_content()
         render_day_tabs("today")
         kind = outcome_data.get("kind")
@@ -1214,9 +1254,6 @@ def run_gui(args: argparse.Namespace) -> int:
                 code_lbl = course.get("courseCode") or course.get("courseName") or "Class"
                 tray_ref[0].set_status(f"Signed in: {code_lbl}", symbol="checkmark.circle.fill")
             build_controls_and_footer()
-        if tray_ref[0] is not None:
-            code_lbl = course.get("courseCode") or course.get("courseName") or "Class"
-            tray_ref[0].set_status(f"OPEN: {code_lbl} ({room})", symbol="exclamationmark.circle.fill")
             return
 
         date_iso = outcome_data.get("date_iso") or get_kl_now()[0]
@@ -1231,17 +1268,29 @@ def run_gui(args: argparse.Namespace) -> int:
         today_classes = outcome_data.get("classes") or []
         render_classes_list(today_classes, day_key="today", max_rows=4)
         if tray_ref[0] is not None:
-            _, now_hhmm, _, _ = get_kl_now()
-            nxt = next((c for c in today_classes if (c.get("startClassTime") or "") >= now_hhmm and not is_signed_in(c)), None)
-            if nxt:
-                tray_txt = f"Next: {nxt.get('courseCode') or 'Class'} at {nxt.get('startClassTime')}"
+            open_cls = next((c for c in today_classes if is_open_for_student(c)), None)
+            if open_cls:
+                code_lbl = open_cls.get("courseCode") or open_cls.get("courseName") or "Class"
+                room_lbl = open_cls.get("roomName") or "Campus"
+                tray_ref[0].set_status(f"OPEN: {code_lbl} ({room_lbl})", symbol="exclamationmark.circle.fill")
             else:
-                tray_txt = "No open attendance"
-            tray_ref[0].set_status(tray_txt, symbol="checkmark.circle")
+                _, now_hhmm, _, _ = get_kl_now()
+                nxt = next((c for c in today_classes if (c.get("startClassTime") or "") >= now_hhmm and not is_signed_in(c)), None)
+                if nxt:
+                    tray_txt = f"Next: {nxt.get('courseCode') or 'Class'} at {nxt.get('startClassTime')}"
+                else:
+                    tray_txt = "No open attendance"
+                tray_ref[0].set_status(tray_txt, symbol="checkmark.circle")
         build_controls_and_footer()
-        if tray_ref[0] is not None:
-            code_lbl = course.get("courseCode") or course.get("courseName") or "Class"
-            tray_ref[0].set_status(f"OPEN: {code_lbl} ({room})", symbol="exclamationmark.circle.fill")
+
+    def show_auth_error(exc: AuthError, username: str) -> None:
+        show_error_card(
+            _auth_error_headline(exc),
+            str(exc),
+            is_auth_error=True,
+            auth_user=username,
+            cas_code=getattr(exc, "cas_code", ""),
+        )
 
     def show_schedule_date(day_key: str, *, force_refresh: bool = False) -> None:
         if day_key == "today" and not force_refresh and last_today_result:
@@ -1258,6 +1307,7 @@ def run_gui(args: argparse.Namespace) -> int:
         target_iso = offset_date_iso(today_iso, delta)
 
         if not force_refresh and target_iso in schedule_cache:
+            auth_error_user_ref[0] = ""
             cached = schedule_cache[target_iso]
             clear_content()
             render_day_tabs(day_key)
@@ -1273,11 +1323,10 @@ def run_gui(args: argparse.Namespace) -> int:
             ).pack(fill="x", pady=(sc(2), sc(6)))
             render_classes_list(cached["classes"], day_key=day_key, max_rows=4)
             build_controls_and_footer()
-        if tray_ref[0] is not None:
-            code_lbl = course.get("courseCode") or course.get("courseName") or "Class"
-            tray_ref[0].set_status(f"OPEN: {code_lbl} ({room})", symbol="exclamationmark.circle.fill")
             return
 
+        active_req_id[0] += 1
+        req_id = active_req_id[0]
         clear_content()
         render_day_tabs(day_key)
         center = tk.Frame(card, bg=C["SURFACE"])
@@ -1294,9 +1343,6 @@ def run_gui(args: argparse.Namespace) -> int:
         prog.start()
         active_progress.append(prog)
         build_controls_and_footer()
-        if tray_ref[0] is not None:
-            code_lbl = course.get("courseCode") or course.get("courseName") or "Class"
-            tray_ref[0].set_status(f"OPEN: {code_lbl} ({room})", symbol="exclamationmark.circle.fill")
 
         def worker() -> None:
             try:
@@ -1307,6 +1353,8 @@ def run_gui(args: argparse.Namespace) -> int:
                     session=session_ref[0],
                     semester_id=sem_ref[0],
                 )
+                if req_id != active_req_id[0]:
+                    return
                 session_ref[0] = res.get("session")
                 sem_ref[0] = res.get("semester_id")
                 schedule_cache[target_iso] = res
@@ -1318,24 +1366,56 @@ def run_gui(args: argparse.Namespace) -> int:
                         "classes": res["classes"],
                         "username": username,
                     })
-                root.after(0, lambda: show_schedule_date(day_key, force_refresh=False))
+                root.after(0, lambda r_id=req_id: (
+                    show_schedule_date(day_key, force_refresh=False)
+                    if r_id == active_req_id[0] and root.winfo_exists() else None
+                ))
+            except AuthError as exc:
+                session_ref[0] = None
+                root.after(0, lambda r_id=req_id, ex=exc, u=username: (
+                    show_auth_error(ex, u)
+                    if r_id == active_req_id[0] and root.winfo_exists() else None
+                ))
             except Exception as exc:
-                root.after(0, lambda e=str(exc): show_error_card("Schedule Error", e))
+                root.after(0, lambda r_id=req_id, e=str(exc): (
+                    show_error_card("Schedule Error", e)
+                    if r_id == active_req_id[0] and root.winfo_exists() else None
+                ))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def show_error_card(headline: str, msg: str, ask_pin: bool = False) -> None:
+    def show_error_card(
+        headline: str,
+        msg: str,
+        ask_pin: bool = False,
+        *,
+        is_auth_error: bool = False,
+        auth_user: str = "",
+        cas_code: str = "",
+    ) -> None:
         clear_content()
         render_day_tabs("today")
-        StatusBadge(card, kind="err").pack(pady=(sc(6 if ask_pin else 16), sc(10)))
+        clean_user = str(auth_user or "").strip().upper()
+        clean_code = str(cas_code or "").strip().upper()
+        auth_error_user_ref[0] = clean_user if is_auth_error else ""
+        if is_auth_error:
+            last_today_result.clear()
+
+        compact = ask_pin or is_auth_error
+        StatusBadge(card, kind="err").pack(pady=(sc(4 if compact else 16), sc(8 if compact else 10)))
         tk.Label(
             card, text=headline, font=(FONT, 14, "bold"),
             fg=C["DANGER_FG"], bg=C["SURFACE"],
         ).pack()
+        if is_auth_error and clean_user:
+            tk.Label(
+                card, text=f"Account · {clean_user}", font=(FONT, 10, "bold"),
+                fg=C["TEXT"], bg=C["SURFACE"],
+            ).pack(pady=(sc(2), 0))
         tk.Label(
             card, text=msg, font=(FONT, 10), fg=C["MUTED"], bg=C["SURFACE"],
             wraplength=sc(430), justify="center",
-        ).pack(pady=(sc(6), sc(14)))
+        ).pack(pady=(sc(6), sc(10 if compact else 14)))
 
         if ask_pin:
             pin_row = tk.Frame(card, bg=C["SURFACE"])
@@ -1354,13 +1434,73 @@ def run_gui(args: argparse.Namespace) -> int:
             ).pack(side="left", padx=(sc(10), 0))
             pin_entry.entry.focus_set()
 
-        build_controls_and_footer()
-        if tray_ref[0] is not None:
-            code_lbl = course.get("courseCode") or course.get("courseName") or "Class"
-            tray_ref[0].set_status(f"OPEN: {code_lbl} ({room})", symbol="exclamationmark.circle.fill")
+        if is_auth_error:
+            can_inline_pw = bool(clean_user) and clean_code not in ("NOUSER", "USERLOCK", "USERDISABLED")
+            if can_inline_pw:
+                pw_err_var = tk.StringVar(value="")
+
+                def submit_new_password() -> None:
+                    new_pw = new_pass_entry.get_value()
+                    if not new_pw:
+                        pw_err_var.set("Enter your CAS password.")
+                        return
+                    save_credentials(clean_user, new_pw)
+                    auth_error_user_ref[0] = ""
+                    session_ref[0] = None
+                    sem_ref[0] = None
+                    schedule_cache.clear()
+                    last_today_result.clear()
+                    bg_watch_ensured[0] = False
+                    ensure_background_watch_once()
+                    show_status_screen()
+
+                tk.Label(
+                    card, text=f"New CAS Password for {clean_user}",
+                    font=(FONT, 10, "bold"), fg=C["TEXT"], bg=C["SURFACE"], anchor="w",
+                ).pack(fill="x", pady=(sc(2), sc(4)))
+                new_pass_entry = StyledEntry(
+                    card,
+                    placeholder="Enter updated CAS password",
+                    is_password=True,
+                    on_submit=submit_new_password,
+                )
+                new_pass_entry.pack(fill="x")
+                tk.Label(
+                    card, textvariable=pw_err_var, font=(FONT, 9),
+                    fg=C["DANGER_FG"], bg=C["SURFACE"], anchor="w",
+                ).pack(fill="x", pady=(sc(2), sc(6)))
+                RoundedButton(
+                    card, text="Update Password & Retry", command=submit_new_password,
+                    variant="primary", width=464, height=40, radius=9, font_size=11,
+                    bg_parent=C["SURFACE"],
+                ).pack(fill="x", pady=(0, sc(8)))
+                RoundedButton(
+                    card,
+                    text="Edit Student ID / Manage Accounts",
+                    command=lambda u=clean_user: show_login_screen(previous_user=u, prefill_user=u, focus_password=False),
+                    variant="secondary", width=464, height=34, radius=8, font_size=10,
+                    bg_parent=C["SURFACE"],
+                ).pack(fill="x")
+                new_pass_entry.entry.focus_set()
+            else:
+                btn_label = "Update Student ID & Password" if clean_code == "NOUSER" else "Update Credentials"
+                RoundedButton(
+                    card,
+                    text=btn_label,
+                    command=lambda u=clean_user, fp=(clean_code != "NOUSER"): show_login_screen(
+                        previous_user=u, prefill_user=u, focus_password=fp,
+                    ),
+                    variant="primary", width=464, height=40, radius=9, font_size=11,
+                    bg_parent=C["SURFACE"],
+                ).pack(fill="x", pady=(sc(4), 0))
+
+        build_controls_and_footer(primary_check=not is_auth_error)
         if tray_ref[0] is not None:
             tray_ref[0].set_status(headline, symbol="exclamationmark.triangle")
-        start_watcher_if_enabled()
+        if is_auth_error:
+            stop_inproc_watcher()
+        else:
+            start_watcher_if_enabled()
 
     def show_open_alert(course: Dict[str, Any], all_classes: Optional[List[Dict[str, Any]]] = None) -> None:
         clear_content()
@@ -1431,6 +1571,9 @@ def run_gui(args: argparse.Namespace) -> int:
             tray_ref[0].set_status(f"OPEN: {code_lbl} ({room})", symbol="exclamationmark.circle.fill")
 
     def show_status_screen(pin_code: str = "") -> None:
+        auth_error_user_ref[0] = ""
+        active_req_id[0] += 1
+        req_id = active_req_id[0]
         clear_content()
         username, password = load_credentials()
         if not username or not password:
@@ -1475,17 +1618,29 @@ def run_gui(args: argparse.Namespace) -> int:
                         sync_on=sync_on,
                         session=session_ref[0],
                         semester_id=sem_ref[0],
-                        on_detail=lambda msg: root.after(0, lambda m=msg: detail_var.set(m)),
-                        on_status=lambda msg: root.after(0, lambda m=msg: status_var.set(m)),
+                        on_detail=lambda msg: root.after(0, lambda r_id=req_id, m=msg: (
+                            detail_var.set(m) if r_id == active_req_id[0] and root.winfo_exists() else None
+                        )),
+                        on_status=lambda msg: root.after(0, lambda r_id=req_id, m=msg: (
+                            status_var.set(m) if r_id == active_req_id[0] and root.winfo_exists() else None
+                        )),
                     )
+                    if req_id != active_req_id[0]:
+                        return
                     if prefetched:
                         session_ref[0] = prefetched.get("session") or session_ref[0]
                         sem_ref[0] = prefetched.get("semester_id") or sem_ref[0]
 
-                root.after(0, lambda: status_var.set(f"Signing in as {username}..."))
+                root.after(0, lambda r_id=req_id, u=username: (
+                    status_var.set(f"Signing in as {u}...")
+                    if r_id == active_req_id[0] and root.winfo_exists() else None
+                ))
                 outcome = _checkin_with_retry(
                     attempts=3 if (not args.no_wifi_switch and not args.status) else 1,
-                    on_retry=lambda n: root.after(0, lambda n=n: status_var.set(f"Waiting for network (retry {n})...")),
+                    on_retry=lambda n: root.after(0, lambda r_id=req_id, n=n: (
+                        status_var.set(f"Waiting for network (retry {n})...")
+                        if r_id == active_req_id[0] and root.winfo_exists() else None
+                    )),
                     username=username,
                     password=password,
                     code=pin_code or args.code or "",
@@ -1494,6 +1649,8 @@ def run_gui(args: argparse.Namespace) -> int:
                     semester_id=sem_ref[0],
                     prefetched=prefetched,
                 )
+                if req_id != active_req_id[0]:
+                    return
                 session_ref[0] = outcome.get("session")
                 sem_ref[0] = outcome.get("semester_id")
                 date_iso = outcome.get("date_iso") or get_kl_now()[0]
@@ -1517,7 +1674,10 @@ def run_gui(args: argparse.Namespace) -> int:
                         "date_iso": date_iso,
                         "username": username,
                     })
-                    root.after(0, lambda: (render_today_outcome(last_today_result), launch_ap_report(first), start_watcher_if_enabled()))
+                    root.after(0, lambda r_id=req_id, f=first: (
+                        (render_today_outcome(last_today_result), launch_ap_report(f), start_watcher_if_enabled())
+                        if r_id == active_req_id[0] and root.winfo_exists() else None
+                    ))
                 elif st == "already_signed_in":
                     c = outcome["course"]
                     last_today_result.clear()
@@ -1529,7 +1689,10 @@ def run_gui(args: argparse.Namespace) -> int:
                         "date_iso": date_iso,
                         "username": username,
                     })
-                    root.after(0, lambda: (render_today_outcome(last_today_result), launch_ap_report(c), start_watcher_if_enabled()))
+                    root.after(0, lambda r_id=req_id, course_obj=c: (
+                        (render_today_outcome(last_today_result), launch_ap_report(course_obj), start_watcher_if_enabled())
+                        if r_id == active_req_id[0] and root.winfo_exists() else None
+                    ))
                 elif st == "none_open":
                     last_today_result.clear()
                     last_today_result.update({
@@ -1539,7 +1702,10 @@ def run_gui(args: argparse.Namespace) -> int:
                         "date_iso": date_iso,
                         "username": username,
                     })
-                    root.after(0, lambda: (render_today_outcome(last_today_result), start_watcher_if_enabled()))
+                    root.after(0, lambda r_id=req_id: (
+                        (render_today_outcome(last_today_result), start_watcher_if_enabled())
+                        if r_id == active_req_id[0] and root.winfo_exists() else None
+                    ))
                 elif st == "status_only":
                     last_today_result.clear()
                     last_today_result.update({
@@ -1549,47 +1715,78 @@ def run_gui(args: argparse.Namespace) -> int:
                         "date_iso": date_iso,
                         "username": username,
                     })
-                    root.after(0, lambda: (render_today_outcome(last_today_result), start_watcher_if_enabled()))
+                    root.after(0, lambda r_id=req_id: (
+                        (render_today_outcome(last_today_result), start_watcher_if_enabled())
+                        if r_id == active_req_id[0] and root.winfo_exists() else None
+                    ))
                 else:
                     msg = outcome.get("message") or "Ensure you are connected to Student / Student-5G Wi-Fi in class."
                     needs_pin = any(k in msg.lower() for k in ("code", "pin", "验证码", "签到码", "口令"))
-                    root.after(0, lambda m=msg, p=needs_pin: show_error_card("Sign-In Failed", m, ask_pin=p))
+                    root.after(0, lambda r_id=req_id, m=msg, p=needs_pin: (
+                        show_error_card("Sign-In Failed", m, ask_pin=p)
+                        if r_id == active_req_id[0] and root.winfo_exists() else None
+                    ))
             except AuthError as exc:
                 session_ref[0] = None
-                root.after(0, lambda e=str(exc): show_error_card("CAS Login Rejected", e))
+                root.after(0, lambda r_id=req_id, ex=exc, u=username: (
+                    show_auth_error(ex, u)
+                    if r_id == active_req_id[0] and root.winfo_exists() else None
+                ))
             except Exception as exc:
                 session_ref[0] = None
                 err_msg = str(exc)
                 if wifi and not wifi.get("skipped") and not wifi.get("on_campus"):
                     reason = wifi.get("error") or "Wi-Fi not connected to Student / Student-5G"
                     err_msg = f"{reason}.\n\n{err_msg}"
-                root.after(0, lambda e=err_msg: show_error_card("Connection Error", e))
+                root.after(0, lambda r_id=req_id, e=err_msg: (
+                    show_error_card("Connection Error", e)
+                    if r_id == active_req_id[0] and root.winfo_exists() else None
+                ))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def show_login_screen(previous_user: str = "") -> None:
+    def show_login_screen(
+        previous_user: str = "",
+        *,
+        prefill_user: str = "",
+        focus_password: bool = False,
+    ) -> None:
+        active_req_id[0] += 1
+        auth_error_user_ref[0] = ""
         clear_content()
         session_ref[0] = None
         sem_ref[0] = None
         schedule_cache.clear()
         last_today_result.clear()
 
+        clean_prefill = str(prefill_user or "").strip().upper()
         saved_accounts = list_saved_accounts()
-        if previous_user and previous_user in saved_accounts:
-            saved_accounts = [previous_user] + [a for a in saved_accounts if a != previous_user]
+        priority_user = clean_prefill or str(previous_user or "").strip().upper()
+        if priority_user and priority_user in saved_accounts:
+            saved_accounts = [priority_user] + [a for a in saved_accounts if a != priority_user]
+
+        heading_txt = "Update XMUM CAS Login" if clean_prefill else "Sign in with XMUM CAS"
+        subtitle_txt = (
+            f"Enter your updated password or Student ID for {clean_prefill}."
+            if clean_prefill
+            else "Saved locally on this device only — preserved across app updates."
+        )
+        subtitle_var = tk.StringVar(value=subtitle_txt)
 
         tk.Label(
-            card, text="Sign in with XMUM CAS", font=(FONT, 15, "bold"),
+            card, text=heading_txt, font=(FONT, 15, "bold"),
             fg=C["TEXT"], bg=C["SURFACE"], anchor="w",
         ).pack(fill="x")
         tk.Label(
-            card, text="Saved locally on this device only — preserved across app updates.",
+            card, textvariable=subtitle_var,
             font=(FONT, 10), fg=C["MUTED"], bg=C["SURFACE"], anchor="w", wraplength=sc(460), justify="left",
         ).pack(fill="x", pady=(sc(4), sc(14)))
 
         tk.Label(card, text="Student ID", font=(FONT, 11, "bold"), fg=C["TEXT"], bg=C["SURFACE"], anchor="w").pack(fill="x")
         ent_user = StyledEntry(card, placeholder="CST2309001")
         ent_user.pack(fill="x", pady=(sc(4), sc(12)))
+        if clean_prefill:
+            ent_user.set_value(clean_prefill)
 
         tk.Label(card, text="CAS Password", font=(FONT, 11, "bold"), fg=C["TEXT"], bg=C["SURFACE"], anchor="w").pack(fill="x")
         err_var = tk.StringVar(value="")
@@ -1628,6 +1825,13 @@ def run_gui(args: argparse.Namespace) -> int:
                 ensure_background_watch_once()
                 show_status_screen()
 
+            def edit_saved(acct: str) -> None:
+                ent_user.set_value(acct)
+                ent_pass.set_value("")
+                err_var.set("")
+                subtitle_var.set(f"Enter the new CAS password for {acct} and click Save & Check In.")
+                ent_pass.entry.focus_set()
+
             def forget_saved(acct: str) -> None:
                 if not messagebox.askyesno(
                     "Forget Saved Account",
@@ -1650,7 +1854,7 @@ def run_gui(args: argparse.Namespace) -> int:
                     text=f"Sign in as {acct}",
                     command=lambda a=acct: use_saved(a),
                     variant="secondary",
-                    width=384,
+                    width=292,
                     height=34,
                     radius=8,
                     font_size=10,
@@ -1658,17 +1862,37 @@ def run_gui(args: argparse.Namespace) -> int:
                 ).pack(side="left")
                 RoundedButton(
                     acct_row,
+                    text="Update",
+                    command=lambda a=acct: edit_saved(a),
+                    variant="secondary",
+                    width=80,
+                    height=34,
+                    radius=8,
+                    font_size=9,
+                    bg_parent=C["SURFACE"],
+                ).pack(side="left", padx=(sc(8), 0))
+                RoundedButton(
+                    acct_row,
                     text="Forget",
                     command=lambda a=acct: forget_saved(a),
                     variant="secondary",
-                    width=72,
+                    width=76,
                     height=34,
                     radius=8,
                     font_size=9,
                     bg_parent=C["SURFACE"],
                 ).pack(side="right")
+            if len(saved_accounts) > 3:
+                tk.Label(
+                    card,
+                    text=f"Showing 3 of {len(saved_accounts)} saved accounts",
+                    font=(FONT, 8), fg=C["SUBTLE"], bg=C["SURFACE"], anchor="e",
+                ).pack(fill="x", pady=(sc(2), 0))
 
-        ent_user.entry.focus_set()
+        if clean_prefill and focus_password:
+            ent_pass.entry.focus_set()
+        else:
+            ent_user.entry.focus_set()
 
     # Non-blocking background update check
     def check_updates_bg() -> None:

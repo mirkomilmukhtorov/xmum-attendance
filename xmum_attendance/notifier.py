@@ -8,6 +8,7 @@ import threading
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .client import (
+    AuthError,
     fetch_classes_for_date,
     get_kl_now,
     get_status_code,
@@ -252,6 +253,12 @@ class AttendanceWatcher:
             try:
                 self.poll_once()
                 wait_sec = self._last_delay
+            except AuthError as exc:
+                self._session = None
+                if self.on_error is not None:
+                    self.on_error(exc)
+                self._stop_event.set()
+                break
             except Exception as exc:
                 self._session = None
                 if self.on_error is not None:

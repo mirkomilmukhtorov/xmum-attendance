@@ -1,13 +1,16 @@
 """Comprehensive unit tests for XMUM Attendance (Windows 10/11, macOS, iOS, Android)."""
 from __future__ import annotations
 
+import argparse
 import datetime as dt
 import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
+import types
 import unittest
 import urllib.error
 import urllib.request
@@ -15,7 +18,7 @@ from pathlib import Path
 
 from server.ap_registry_server import RoomAPStore, create_server
 from unittest import mock
-from xmum_attendance.app import _checkin_with_retry
+from xmum_attendance.app import _checkin_with_retry, run_gui
 from xmum_attendance.background import (
     acquire_watch_lock,
     build_macos_plist,
@@ -904,6 +907,627 @@ class TestAttendance(unittest.TestCase):
             )
             tray.set_status("Test")
             tray.destroy()
+
+    def test_cas_auth_error_variants_and_watcher_stops_on_auth_error(self):
+        cases = [
+            ({"data": {"code": "PASSERROR"}}, "PASSERROR", "password"),
+            ({"code": "nouser"}, "NOUSER", "Student ID"),
+            ({"meta": {"code": "USERLOCK"}}, "USERLOCK", "locked"),
+            ({"data": {"code": "USERDISABLED"}}, "USERDISABLED", "disabled"),
+        ]
+        for payload, expected_code, expected_word in cases:
+            with self.assertRaises(AuthError) as ctx:
+                login_cas_http(
+                    "cst2309001",
+                    "wrong",
+                    transport=FakeTransport(lambda *_a, p=payload: (200, {}, json.dumps(p).encode())),
+                )
+            self.assertEqual(ctx.exception.cas_code, expected_code)
+            self.assertIn(expected_word.lower(), str(ctx.exception).lower())
+
+        with self.assertRaises(AuthError) as missing_ctx:
+            login_cas_http("", "secret")
+        self.assertEqual(missing_ctx.exception.cas_code, "MISSING")
+
+        # AttendanceWatcher stops immediately on AuthError (prevents CAS account lockout)
+        auth_calls = []
+        auth_errors = []
+
+        def failing_auth(*_a, **_kw):
+            auth_calls.append(1)
+            raise AuthError("bad password", cas_code="PASSERROR")
+
+        watcher_auth = AttendanceWatcher(
+            "CST2309001",
+            "wrong",
+            check_fn=failing_auth,
+            on_error=lambda exc: auth_errors.append(exc),
+            active_interval=0.01,
+            idle_interval=0.01,
+        )
+        watcher_auth.start()
+        watcher_auth._thread.join(timeout=2.0)
+        self.assertEqual(len(auth_calls), 1)
+        self.assertEqual(len(auth_errors), 1)
+        self.assertFalse(watcher_auth.is_running())
+
+        # Transient PortalError continues retrying until stopped
+        portal_calls = []
+        stop_after_two = threading.Event()
+
+        def flaky_portal(*_a, **_kw):
+            portal_calls.append(1)
+            if len(portal_calls) >= 2:
+                stop_after_two.set()
+            raise PortalError("Network error: timeout")
+
+        watcher_net = AttendanceWatcher(
+            "CST2309001",
+            "ok",
+            check_fn=flaky_portal,
+            active_interval=0.01,
+            idle_interval=0.01,
+        )
+        watcher_net._stop_event.wait = lambda _sec=None: stop_after_two.is_set()
+        watcher_net.start()
+        self.assertTrue(stop_after_two.wait(timeout=2.0))
+        watcher_net.stop()
+        watcher_net._thread.join(timeout=2.0)
+        self.assertGreaterEqual(len(portal_calls), 2)
+
+    def test_gui_auth_error_update_credentials_and_screen_variations(self):
+        """Exercise real run_gui flows across AuthError variants, inline update, Switch Account, and day tabs."""
+
+        class FakeStringVar:
+            def __init__(self, value=""):
+                self._val = str(value)
+
+            def set(self, value):
+                self._val = str(value)
+
+            def get(self):
+                return self._val
+
+        class FakeWidget:
+            def __init__(self, parent=None, **kw):
+                self.parent = parent
+                self.children = []
+                self.opts = dict(kw)
+                self.bindings = {}
+                self._exists = True
+                if parent is not None and hasattr(parent, "children"):
+                    parent.children.append(self)
+
+            def pack(self, **_kw):
+                return self
+
+            def pack_forget(self):
+                return None
+
+            def bind(self, event, cb):
+                self.bindings[event] = cb
+
+            def config(self, **kw):
+                self.opts.update(kw)
+
+            configure = config
+
+            def cget(self, key):
+                return self.opts.get(key, "")
+
+            def winfo_children(self):
+                return list(self.children)
+
+            def winfo_exists(self):
+                return self._exists
+
+            def winfo_ismapped(self):
+                return False
+
+            def winfo_width(self):
+                return int(self.opts.get("width", 100) or 100)
+
+            def winfo_height(self):
+                return int(self.opts.get("height", 40) or 40)
+
+            def after(self, delay, fn=None):
+                w = self
+                while w.parent is not None:
+                    w = w.parent
+                return w.after(delay, fn)
+
+            def after_cancel(self, aid):
+                w = self
+                while w.parent is not None:
+                    w = w.parent
+                return w.after_cancel(aid)
+
+            def destroy(self):
+                self._exists = False
+                for child in list(self.children):
+                    child.destroy()
+                self.children.clear()
+                if self.parent is not None and hasattr(self.parent, "children") and self in self.parent.children:
+                    self.parent.children.remove(self)
+
+        class FakeCanvas(FakeWidget):
+            def __init__(self, parent=None, **kw):
+                super().__init__(parent, **kw)
+                self._next_id = 1
+
+            def delete(self, *_args):
+                return None
+
+            def create_polygon(self, *_args, **_kw):
+                self._next_id += 1
+                return self._next_id
+
+            def create_text(self, *_args, **_kw):
+                self._next_id += 1
+                return self._next_id
+
+            def create_oval(self, *_args, **_kw):
+                self._next_id += 1
+                return self._next_id
+
+            def create_line(self, *_args, **_kw):
+                self._next_id += 1
+                return self._next_id
+
+            def move(self, *_args):
+                return None
+
+        class FakeEntry(FakeWidget):
+            def __init__(self, parent=None, **kw):
+                super().__init__(parent, **kw)
+                self._value = ""
+                w = self
+                while w.parent is not None:
+                    w = w.parent
+                self._root = w
+
+            def get(self):
+                return self._value
+
+            def insert(self, index, text):
+                if index in ("end", len(self._value)):
+                    self._value += text
+                else:
+                    idx = int(index)
+                    self._value = self._value[:idx] + text + self._value[idx:]
+
+            def delete(self, start, end=None):
+                if start == 0 and end == "end":
+                    self._value = ""
+                else:
+                    self._value = ""
+
+            def focus_set(self):
+                self._root.focused_widget = self
+                cb = self.bindings.get("<FocusIn>")
+                if cb is not None:
+                    cb(None)
+
+        class FakeLabel(FakeWidget):
+            def rendered_text(self):
+                tv = self.opts.get("textvariable")
+                if tv is not None:
+                    return tv.get()
+                return str(self.opts.get("text") or "")
+
+        class FakeTk(FakeWidget):
+            def __init__(self):
+                super().__init__(None)
+                self.after_queue = []
+                self.focused_widget = None
+                self.driver = None
+
+            def title(self, *_a):
+                return None
+
+            def resizable(self, *_a):
+                return None
+
+            def geometry(self, *_a):
+                return None
+
+            def protocol(self, *_a):
+                return None
+
+            def createcommand(self, *_a):
+                return None
+
+            def iconbitmap(self, *_a):
+                return None
+
+            def iconphoto(self, *_a):
+                return None
+
+            def deiconify(self):
+                return None
+
+            def lift(self):
+                return None
+
+            def attributes(self, *_a):
+                return None
+
+            def winfo_fpixels(self, _s):
+                return 96.0
+
+            def winfo_screenwidth(self):
+                return 1440
+
+            def winfo_screenheight(self):
+                return 900
+
+            def after(self, delay, fn=None):
+                if delay == 0 and fn is not None and self._exists:
+                    self.after_queue.append(fn)
+                return f"after-{len(self.after_queue)}"
+
+            def after_cancel(self, _aid):
+                return None
+
+            def drain_after(self):
+                while self.after_queue and self._exists:
+                    fn = self.after_queue.pop(0)
+                    fn()
+
+            def mainloop(self):
+                self.drain_after()
+                if self.driver is not None:
+                    self.driver(self)
+
+        def walk_widgets(node):
+            yield node
+            for child in list(getattr(node, "children", [])):
+                yield from walk_widgets(child)
+
+        def find_buttons(root):
+            return [w for w in walk_widgets(root) if hasattr(w, "_command") and hasattr(w, "_text")]
+
+        def click_button(root, label_text):
+            matches = [b for b in find_buttons(root) if b._text == label_text]
+            self.assertTrue(matches, f"Button {label_text!r} not found in {[b._text for b in find_buttons(root)]}")
+            btn = matches[0]
+            self.assertFalse(btn._disabled, f"Button {label_text!r} is disabled")
+            btn._command()
+            root.drain_after()
+
+        def label_texts(root):
+            return [w.rendered_text() for w in walk_widgets(root) if isinstance(w, FakeLabel) and w.rendered_text()]
+
+        def styled_entries(root):
+            return [w for w in walk_widgets(root) if hasattr(w, "get_value") and hasattr(w, "set_value")]
+
+        def run_gui_scenario(cred_store, checkin_fn, fetch_date_fn, driver_fn, askyesno_answers=None):
+            created_roots = []
+            tray_events = []
+            confirm_prompts = []
+            watcher_events = []
+            answers = list(askyesno_answers or [])
+
+            class FakeTkLocal(FakeTk):
+                def __init__(self):
+                    super().__init__()
+                    self.driver = driver_fn
+                    created_roots.append(self)
+
+            class FakeTray:
+                def __init__(self, *_a, **_kw):
+                    pass
+
+                def set_status(self, text, *, symbol=None):
+                    tray_events.append((text, symbol))
+
+                def destroy(self):
+                    tray_events.append(("__destroyed__", None))
+
+            class FakeWatcher:
+                def __init__(self, u, p, **_kw):
+                    self.u = u
+                    self.p = p
+
+                def start(self):
+                    watcher_events.append(("start", self.u, self.p))
+
+                def stop(self):
+                    watcher_events.append(("stop", self.u, self.p))
+
+            class SyncThread:
+                def __init__(self, target=None, daemon=None, args=(), kwargs=None):
+                    self._target = target
+                    self._args = args
+                    self._kwargs = kwargs or {}
+
+                def start(self):
+                    if self._target is not None:
+                        self._target(*self._args, **self._kwargs)
+
+            fake_tk_mod = types.ModuleType("tkinter")
+            fake_tk_mod.Tk = FakeTkLocal
+            fake_tk_mod.Frame = FakeWidget
+            fake_tk_mod.Label = FakeLabel
+            fake_tk_mod.Canvas = FakeCanvas
+            fake_tk_mod.Entry = FakeEntry
+            fake_tk_mod.StringVar = FakeStringVar
+
+            def fake_photoimage(*_a, **_kw):
+                raise RuntimeError("no display")
+
+            fake_tk_mod.PhotoImage = fake_photoimage
+            fake_msg_mod = types.ModuleType("tkinter.messagebox")
+
+            def fake_askyesno(title, message, **_kw):
+                confirm_prompts.append((title, message))
+                return answers.pop(0) if answers else True
+
+            fake_msg_mod.askyesno = fake_askyesno
+            fake_tk_mod.messagebox = fake_msg_mod
+
+            def fake_load_creds():
+                act = cred_store["active"]
+                return (act, cred_store["accounts"][act]) if act and act in cred_store["accounts"] else ("", "")
+
+            def fake_save_creds(u, p):
+                cu = u.strip().upper()
+                cred_store["accounts"][cu] = p
+                cred_store["active"] = cu
+
+            def fake_list_accounts():
+                act = cred_store["active"]
+                accts = list(cred_store["accounts"].keys())
+                return ([act] + [a for a in accts if a != act]) if act in accts else accts
+
+            def fake_switch(acct):
+                cu = acct.strip().upper()
+                if cu in cred_store["accounts"]:
+                    cred_store["active"] = cu
+                    return cu, cred_store["accounts"][cu]
+                return "", ""
+
+            def fake_remove(acct):
+                cu = acct.strip().upper()
+                cred_store["accounts"].pop(cu, None)
+                if cred_store["active"] == cu:
+                    cred_store["active"] = next(iter(cred_store["accounts"]), "")
+
+            def fake_clear():
+                cred_store["active"] = ""
+                cred_store["accounts"].clear()
+
+            args = argparse.Namespace(
+                cli=False,
+                status=False,
+                date="",
+                code="",
+                reset=False,
+                no_wifi_switch=False,
+                no_wifi_refresh=False,
+                no_ap_sync=False,
+                watch=False,
+            )
+
+            with mock.patch.dict(sys.modules, {"tkinter": fake_tk_mod, "tkinter.messagebox": fake_msg_mod}), \
+                 mock.patch("xmum_attendance.app.threading.Thread", SyncThread), \
+                 mock.patch("xmum_attendance.app.MacStatusTray", FakeTray), \
+                 mock.patch("xmum_attendance.app.AttendanceWatcher", FakeWatcher), \
+                 mock.patch("xmum_attendance.app.check_for_update", return_value=None), \
+                 mock.patch("xmum_attendance.app.enable_background_watch"), \
+                 mock.patch("xmum_attendance.app.disable_background_watch"), \
+                 mock.patch("xmum_attendance.app.load_prefs", return_value={"refresh_wifi": True, "watch_enabled": True, "sync_room_ap": True}), \
+                 mock.patch("xmum_attendance.app.save_prefs"), \
+                 mock.patch("xmum_attendance.app.ensure_campus_wifi", return_value={"already_on_campus": True, "on_campus": True}), \
+                 mock.patch("xmum_attendance.app.should_skip_wifi_refresh", return_value=(True, "On campus")), \
+                 mock.patch("xmum_attendance.app.report_verified_room_ap"), \
+                 mock.patch("xmum_attendance.app.load_credentials", side_effect=fake_load_creds), \
+                 mock.patch("xmum_attendance.app.save_credentials", side_effect=fake_save_creds), \
+                 mock.patch("xmum_attendance.app.list_saved_accounts", side_effect=fake_list_accounts), \
+                 mock.patch("xmum_attendance.app.switch_saved_account", side_effect=fake_switch), \
+                 mock.patch("xmum_attendance.app.remove_saved_account", side_effect=fake_remove), \
+                 mock.patch("xmum_attendance.app.clear_credentials", side_effect=fake_clear), \
+                 mock.patch("xmum_attendance.app.run_attendance_checkin", side_effect=checkin_fn), \
+                 mock.patch("xmum_attendance.app.fetch_classes_for_date", side_effect=fetch_date_fn):
+                rc = run_gui(args)
+            self.assertEqual(rc, 0)
+            return created_roots[0], tray_events, confirm_prompts, watcher_events
+
+        # Scenario 1: PASSERROR -> inline Update Password & Retry -> success -> Yesterday/Tomorrow tabs -> Switch Account + Update
+        store_1 = {"active": "CST2309001", "accounts": {"CST2309001": "wrong_pw", "DSC2502221": "other_pw"}}
+        sample_cls = [{
+            "courseCode": "AIT103",
+            "courseName": "AI Foundations",
+            "roomName": "A1#G08",
+            "roomNumber": "88",
+            "startClassTime": "10:00",
+            "endClassTime": "12:00",
+            "settingId": "s1",
+            "attendanceStatus": "1",
+        }]
+
+        def checkin_1(username="", password="", **_kw):
+            if password == "wrong_pw":
+                raise AuthError("CAS rejected your password for this Student ID. Update your password to continue.", cas_code="PASSERROR")
+            if username == "CST2309001" and password == "good_pw":
+                return {
+                    "status": "none_open",
+                    "date_iso": "2026-12-02",
+                    "semester_id": "2026/09",
+                    "classes": sample_cls,
+                    "session": {"tok": 1},
+                }
+            if username == "DSC2502221" and password == "new_other_pw":
+                return {
+                    "status": "already_signed_in",
+                    "date_iso": "2026-12-02",
+                    "semester_id": "2026/09",
+                    "course": sample_cls[0],
+                    "classes": sample_cls,
+                    "session": {"tok": 2},
+                }
+            raise AuthError("bad", cas_code="PASSERROR")
+
+        def fetch_date_1(username, password, date_iso=None, **_kw):
+            return {"status": "status_only", "date_iso": date_iso, "semester_id": "2026/09", "classes": sample_cls, "session": {"tok": 1}}
+
+        def driver_1(root):
+            # Lands on CAS Login Rejected with inline password field & Update Password & Retry primary CTA
+            labels = label_texts(root)
+            self.assertIn("CAS Login Rejected", labels)
+            self.assertIn("Account · CST2309001", labels)
+            btns = {b._text: b._variant for b in find_buttons(root)}
+            self.assertEqual(btns["Update Password & Retry"], "primary")
+            self.assertEqual(btns["Check Again"], "secondary")
+            self.assertIn("Edit Student ID / Manage Accounts", btns)
+
+            # Empty inline password shows validation error without wiping credentials
+            click_button(root, "Update Password & Retry")
+            self.assertIn("Enter your CAS password.", label_texts(root))
+
+            # Fill updated password inline & submit -> recovers to No Open Attendance Right Now (no NameError!)
+            entries = styled_entries(root)
+            self.assertEqual(len(entries), 1)
+            entries[0].set_value("good_pw")
+            click_button(root, "Update Password & Retry")
+            self.assertEqual(store_1["accounts"]["CST2309001"], "good_pw")
+            self.assertIn("No Open Attendance Right Now", label_texts(root))
+
+            # Switch to Yesterday via raw pointer press/release without <Enter> (stationary cursor after redraw)
+            y_btn = [b for b in find_buttons(root) if b._text == "Yesterday"][0]
+            # Drag outside cancels click
+            y_btn.bindings["<ButtonPress-1>"](types.SimpleNamespace(x=10, y=10))
+            y_btn.bindings["<ButtonRelease-1>"](types.SimpleNamespace(x=999, y=999))
+            self.assertIn("No Open Attendance Right Now", label_texts(root))
+            # Release inside fires even without prior <Enter>
+            y_btn.bindings["<ButtonPress-1>"](types.SimpleNamespace(x=10, y=10))
+            y_btn.bindings["<ButtonRelease-1>"](types.SimpleNamespace(x=10, y=10))
+            root.drain_after()
+            self.assertIn("Yesterday's Schedule", label_texts(root))
+            click_button(root, "Yesterday")
+            self.assertIn("Yesterday's Schedule", label_texts(root))
+
+            # Switch to Tomorrow tab (uncached -> cached) and back to Today without NameError
+            click_button(root, "Tomorrow")
+            self.assertIn("Tomorrow's Schedule", label_texts(root))
+            click_button(root, "Tomorrow")
+            self.assertIn("Tomorrow's Schedule", label_texts(root))
+            click_button(root, "Today")
+            self.assertIn("No Open Attendance Right Now", label_texts(root))
+
+            # Normal Switch Account prompts confirmation and shows Update button per saved account
+            click_button(root, "Switch Account")
+            self.assertIn("Saved accounts", label_texts(root))
+            update_btns = [b for b in find_buttons(root) if b._text == "Update"]
+            self.assertEqual(len(update_btns), 2)
+            # Click Update for second account (DSC2502221), verify Student ID is pre-filled and password focused
+            update_btns[1]._command()
+            login_entries = styled_entries(root)
+            self.assertEqual(login_entries[0].get_value(), "DSC2502221")
+            self.assertIs(root.focused_widget, login_entries[1].entry)
+            login_entries[1].set_value("new_other_pw")
+            click_button(root, "Save & Check In")
+            self.assertEqual(store_1["accounts"]["DSC2502221"], "new_other_pw")
+            self.assertIn("Already Signed In", label_texts(root))
+
+            click_button(root, "Close")
+
+        _, trays_1, confirms_1, watchers_1 = run_gui_scenario(store_1, checkin_1, fetch_date_1, driver_1, askyesno_answers=[True])
+        self.assertEqual(len(confirms_1), 1)  # Asked only during normal Switch Account, not AuthError
+        self.assertIn(("CAS Login Rejected", "exclamationmark.triangle"), trays_1)
+        self.assertIn(("start", "CST2309001", "good_pw"), watchers_1)
+        self.assertNotIn(("start", "CST2309001", "wrong_pw"), watchers_1)
+
+        # Scenario 2: NOUSER -> Switch Account skips confirmation & prefills ID; PIN prompt & Tomorrow AuthError
+        store_2 = {"active": "CST9999999", "accounts": {"CST9999999": "pw1"}}
+        stage = {"mode": "nouser"}
+
+        def checkin_2(username="", password="", code="", **_kw):
+            if stage["mode"] == "nouser":
+                raise AuthError("XMUM CAS did not recognize this Student ID.", cas_code="NOUSER")
+            if stage["mode"] == "pin" and not code:
+                return {"status": "failed", "message": "Lecturer PIN code required", "classes": [], "date_iso": "2026-12-02"}
+            return {
+                "status": "signed_in",
+                "date_iso": "2026-12-02",
+                "semester_id": "2026/09",
+                "results": [sample_cls[0]],
+                "classes": sample_cls,
+                "session": {"tok": 2},
+            }
+
+        def fetch_date_2(*_a, **_kw):
+            raise AuthError("Your XMUM CAS account is temporarily locked.", cas_code="USERLOCK")
+
+        def driver_2(root):
+            # NOUSER shows Student ID Not Found & Update Student ID & Password CTA
+            self.assertIn("Student ID Not Found", label_texts(root))
+            btns = [b._text for b in find_buttons(root)]
+            self.assertIn("Update Student ID & Password", btns)
+            self.assertNotIn("Update Password & Retry", btns)
+
+            # Clicking Switch Account from an auth error skips "Switch away?" dialog and pre-fills ID
+            click_button(root, "Switch Account")
+            self.assertIn("Update XMUM CAS Login", label_texts(root))
+            entries = styled_entries(root)
+            self.assertEqual(entries[0].get_value(), "CST9999999")
+
+            # Fix Student ID and submit into PIN prompt flow
+            stage["mode"] = "pin"
+            entries[0].set_value("CST2309001")
+            entries[1].set_value("pw_ok")
+            click_button(root, "Save & Check In")
+            self.assertIn("Sign-In Failed", label_texts(root))
+            pin_entries = styled_entries(root)
+            pin_entries[0].set_value("4321")
+            click_button(root, "Submit")
+            self.assertIn("Attendance Confirmed!", label_texts(root))
+
+            # Clicking Tomorrow when session encounters USERLOCK shows CAS Account Locked + Update Credentials
+            click_button(root, "Tomorrow")
+            self.assertIn("CAS Account Locked", label_texts(root))
+            self.assertIn("Update Credentials", [b._text for b in find_buttons(root)])
+
+            click_button(root, "Close")
+
+        _, _, confirms_2, _ = run_gui_scenario(store_2, checkin_2, fetch_date_2, driver_2)
+        self.assertEqual(confirms_2, [])
+
+        # Scenario 3: Connection Error keeps Check Again primary; Edit Student ID / Manage Accounts + USERDISABLED + >3 accounts
+        store_3 = {
+            "active": "CST2309001",
+            "accounts": {"CST2309001": "p1", "CST2309002": "p2", "CST2309003": "p3", "CST2309004": "p4"},
+        }
+        mode_3 = {"state": "net_err"}
+
+        def checkin_3(**_kw):
+            if mode_3["state"] == "net_err":
+                raise PortalError("Network error: offline")
+            if mode_3["state"] == "disabled":
+                raise AuthError("Your XMUM CAS account is disabled.", cas_code="USERDISABLED")
+            return {"status": "none_open", "date_iso": "2026-12-02", "semester_id": "2026/09", "classes": sample_cls, "session": {"tok": 3}}
+
+        def driver_3(root):
+            self.assertIn("Connection Error", label_texts(root))
+            btns = {b._text: b._variant for b in find_buttons(root)}
+            self.assertEqual(btns["Check Again"], "primary")
+
+            mode_3["state"] = "disabled"
+            click_button(root, "Check Again")
+            self.assertIn("CAS Account Disabled", label_texts(root))
+            click_button(root, "Update Credentials")
+            self.assertIn("Showing 3 of 4 saved accounts", label_texts(root))
+            entries = styled_entries(root)
+            self.assertEqual(entries[0].get_value(), "CST2309001")
+            self.assertIs(root.focused_widget, entries[1].entry)
+
+            mode_3["state"] = "ok"
+            entries[1].set_value("p1_new")
+            click_button(root, "Save & Check In")
+            self.assertIn("No Open Attendance Right Now", label_texts(root))
+            click_button(root, "Close")
+
+        run_gui_scenario(store_3, checkin_3, fetch_date_1, driver_3)
 
 
 if __name__ == "__main__":
