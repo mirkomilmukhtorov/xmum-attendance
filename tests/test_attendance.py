@@ -39,10 +39,13 @@ from xmum_attendance.client import (
 )
 from xmum_attendance.credentials import (
     clear_credentials,
+    list_saved_accounts,
     load_credentials,
     load_prefs,
+    remove_saved_account,
     save_credentials,
     save_prefs,
+    switch_saved_account,
 )
 from xmum_attendance.notifier import (
     AttendanceWatcher,
@@ -225,32 +228,50 @@ class TestAttendance(unittest.TestCase):
             self.assertEqual(pw, "My#Pass!1")
             if os.name == "posix":
                 self.assertEqual(os.stat(p).st_mode & 0o777, 0o600)
+            # Multi-account POSIX .env save, list, switch, remove
+            save_credentials("cst2309001", "My#Pass!1", platform="linux", posix_path=p)
+            save_credentials("dsc2502221", "Other#Pass2", platform="linux", posix_path=p)
+            self.assertEqual(load_credentials(env={}, platform="linux", posix_path=p), ("DSC2502221", "Other#Pass2"))
+            self.assertEqual(list_saved_accounts(platform="linux", posix_path=p), ["DSC2502221", "CST2309001"])
+            self.assertEqual(switch_saved_account("cst2309001", platform="linux", posix_path=p), ("CST2309001", "My#Pass!1"))
+            self.assertEqual(load_credentials(env={}, platform="linux", posix_path=p), ("CST2309001", "My#Pass!1"))
+            remove_saved_account("cst2309001", platform="linux", posix_path=p)
+            self.assertEqual(load_credentials(env={}, platform="linux", posix_path=p), ("DSC2502221", "Other#Pass2"))
             clear_credentials(platform="darwin", posix_path=p)
             self.assertEqual(load_credentials(env={}, platform="darwin", posix_path=p), ("", ""))
 
     def test_macos_keychain_storage_and_env_migration(self):
-        store = {}
+        store = {}  # (service, account) -> secret
 
         def fake_security(args, stdin_text=None):
             if args[:1] == ["-i"] and stdin_text:
-                # parse: add-generic-password -U -a "U" -s "S" -X <hex>
                 parts = stdin_text.strip().split()
                 acct = json.loads(parts[parts.index("-a") + 1])
                 svc = json.loads(parts[parts.index("-s") + 1])
                 raw_secret = bytes.fromhex(parts[parts.index("-X") + 1]).decode("utf-8")
-                store[svc] = (acct, raw_secret)
+                store[(svc, acct)] = raw_secret
                 return 0, "", ""
             if args[:2] == ["delete-generic-password", "-s"]:
                 svc = args[2]
-                return (0, "", "") if store.pop(svc, None) is not None else (44, "", "not found")
+                if "-a" in args:
+                    acct = args[args.index("-a") + 1]
+                    return (0, "", "") if store.pop((svc, acct), None) is not None else (44, "", "not found")
+                keys = [k for k in store if k[0] == svc]
+                if not keys:
+                    return 44, "", "not found"
+                for k in keys:
+                    del store[k]
+                return 0, "", ""
             if args[:2] == ["find-generic-password", "-s"]:
                 svc = args[2]
-                if svc not in store:
+                acct = args[args.index("-a") + 1] if "-a" in args else None
+                matches = [(a, s) for (sv, a), s in store.items() if sv == svc and (acct is None or a == acct)]
+                if not matches:
                     return 44, "", "not found"
-                acct, secret = store[svc]
+                found_acct, secret = matches[0]
                 if "-w" in args:
                     return 0, secret + "\n", ""
-                return 0, f'keychain: "/Users/test/Library/Keychains/login.keychain-db"\n    "acct"<blob>="{acct}"\n', ""
+                return 0, f'keychain: "/Users/test/Library/Keychains/login.keychain-db"\n    "acct"<blob>="{found_acct}"\n', ""
             return 1, "", "unsupported"
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -268,9 +289,9 @@ class TestAttendance(unittest.TestCase):
             )
             self.assertEqual((u, pw), ("CST2309001", "pásswörd_测试!"))
             self.assertFalse(legacy.exists())
-            self.assertIn("xmum-attendance", store)
+            self.assertIn(("xmum-attendance", "CST2309001"), store)
 
-            # Subsequent save/load/clear uses Keychain without touching .env
+            # Adding a second account keeps the first saved too
             save_credentials(
                 "dsc2502221",
                 "a\"b\\c $!@#",
@@ -279,6 +300,23 @@ class TestAttendance(unittest.TestCase):
                 use_keychain=True,
                 security_run_fn=fake_security,
             )
+            self.assertEqual(
+                load_credentials(env={}, platform="darwin", posix_path=legacy, use_keychain=True, security_run_fn=fake_security),
+                ("DSC2502221", "a\"b\\c $!@#"),
+            )
+            self.assertEqual(
+                set(list_saved_accounts(platform="darwin", posix_path=legacy, use_keychain=True, security_run_fn=fake_security)),
+                {"CST2309001", "DSC2502221"},
+            )
+            self.assertEqual(
+                switch_saved_account("cst2309001", platform="darwin", posix_path=legacy, use_keychain=True, security_run_fn=fake_security),
+                ("CST2309001", "pásswörd_测试!"),
+            )
+            self.assertEqual(
+                load_credentials(env={}, platform="darwin", posix_path=legacy, use_keychain=True, security_run_fn=fake_security),
+                ("CST2309001", "pásswörd_测试!"),
+            )
+            remove_saved_account("cst2309001", platform="darwin", posix_path=legacy, use_keychain=True, security_run_fn=fake_security)
             self.assertEqual(
                 load_credentials(env={}, platform="darwin", posix_path=legacy, use_keychain=True, security_run_fn=fake_security),
                 ("DSC2502221", "a\"b\\c $!@#"),

@@ -31,10 +31,13 @@ from .client import (
 )
 from .credentials import (
     clear_credentials,
+    list_saved_accounts,
     load_credentials,
     load_prefs,
+    remove_saved_account,
     save_credentials,
     save_prefs,
+    switch_saved_account,
 )
 from .notifier import AttendanceWatcher, send_notification
 from .room_ap import check_room_ap_match, get_current_wifi_info, report_verified_room_ap
@@ -1143,7 +1146,7 @@ def run_gui(args: argparse.Namespace) -> int:
         if saved_u and saved_p:
             ok = messagebox.askyesno(
                 "Switch Account",
-                f"Switch away from {saved_u}?\n\nYou can still return to {saved_u} on the next screen until you save a new login.",
+                f"Switch away from {saved_u}?\n\n{saved_u} stays saved so you can switch back anytime.",
                 parent=root,
             )
             if not ok:
@@ -1571,8 +1574,9 @@ def run_gui(args: argparse.Namespace) -> int:
         schedule_cache.clear()
         last_today_result.clear()
 
-        saved_u, saved_p = load_credentials()
-        resume_u = (previous_user or saved_u).strip().upper() if (saved_u and saved_p) else ""
+        saved_accounts = list_saved_accounts()
+        if previous_user and previous_user in saved_accounts:
+            saved_accounts = [previous_user] + [a for a in saved_accounts if a != previous_user]
 
         tk.Label(
             card, text="Sign in with XMUM CAS", font=(FONT, 15, "bold"),
@@ -1581,11 +1585,11 @@ def run_gui(args: argparse.Namespace) -> int:
         tk.Label(
             card, text="Saved locally on this device only — preserved across app updates.",
             font=(FONT, 10), fg=C["MUTED"], bg=C["SURFACE"], anchor="w", wraplength=sc(460), justify="left",
-        ).pack(fill="x", pady=(sc(4), sc(18)))
+        ).pack(fill="x", pady=(sc(4), sc(14)))
 
         tk.Label(card, text="Student ID", font=(FONT, 11, "bold"), fg=C["TEXT"], bg=C["SURFACE"], anchor="w").pack(fill="x")
         ent_user = StyledEntry(card, placeholder="CST2309001")
-        ent_user.pack(fill="x", pady=(sc(5), sc(14)))
+        ent_user.pack(fill="x", pady=(sc(4), sc(12)))
 
         tk.Label(card, text="CAS Password", font=(FONT, 11, "bold"), fg=C["TEXT"], bg=C["SURFACE"], anchor="w").pack(fill="x")
         err_var = tk.StringVar(value="")
@@ -1602,52 +1606,67 @@ def run_gui(args: argparse.Namespace) -> int:
             show_status_screen()
 
         ent_pass = StyledEntry(card, placeholder="Enter CAS password", is_password=True, on_submit=on_save)
-        ent_pass.pack(fill="x", pady=(sc(5), sc(8)))
+        ent_pass.pack(fill="x", pady=(sc(4), sc(6)))
 
-        tk.Label(card, textvariable=err_var, font=(FONT, 10), fg=C["DANGER_FG"], bg=C["SURFACE"], anchor="w").pack(fill="x", pady=(sc(2), sc(10)))
+        tk.Label(card, textvariable=err_var, font=(FONT, 10), fg=C["DANGER_FG"], bg=C["SURFACE"], anchor="w").pack(fill="x", pady=(sc(2), sc(8)))
 
         RoundedButton(
             card, text="Save & Check In", command=on_save,
-            variant="primary", width=464, height=44, radius=9, font_size=12,
+            variant="primary", width=464, height=42, radius=9, font_size=12,
             bg_parent=C["SURFACE"],
-        ).pack(fill="x", pady=(sc(4), sc(10)))
+        ).pack(fill="x", pady=(sc(2), sc(12)))
 
-        if resume_u:
-            RoundedButton(
-                card, text=f"Sign in as {resume_u}", command=lambda: show_status_screen(),
-                variant="secondary", width=464, height=38, radius=9, font_size=11,
-                bg_parent=C["SURFACE"],
-            ).pack(fill="x", pady=(0, sc(10)))
+        if saved_accounts:
+            tk.Label(
+                card, text="Saved accounts", font=(FONT, 10, "bold"),
+                fg=C["MUTED"], bg=C["SURFACE"], anchor="w",
+            ).pack(fill="x", pady=(sc(2), sc(6)))
 
-            def on_forget() -> None:
-                if messagebox.askyesno(
+            def use_saved(acct: str) -> None:
+                switch_saved_account(acct)
+                bg_watch_ensured[0] = False
+                ensure_background_watch_once()
+                show_status_screen()
+
+            def forget_saved(acct: str) -> None:
+                if not messagebox.askyesno(
                     "Forget Saved Account",
-                    f"Remove saved credentials for {resume_u} from this device?",
+                    f"Remove saved credentials for {acct} from this device?",
                     parent=root,
                 ):
+                    return
+                remove_saved_account(acct)
+                if not list_saved_accounts():
                     stop_inproc_watcher()
                     bg_watch_ensured[0] = False
                     threading.Thread(target=disable_background_watch, daemon=True).start()
-                    clear_credentials()
-                    show_login_screen()
+                show_login_screen()
 
-            forget_lbl = tk.Label(
-                card,
-                text=f"Forget saved login ({resume_u})",
-                font=(FONT, 9, "bold"),
-                fg=C["DANGER_FG"],
-                bg=C["SURFACE"],
-                cursor="hand2",
-                anchor="w",
-            )
-            forget_lbl.pack(fill="x", pady=(0, sc(10)))
-            forget_lbl.bind("<Button-1>", lambda _e: on_forget())
-
-        tk.Label(
-            card,
-            text="Optional Room-AP Sync shares only anonymous classroom + Wi-Fi BSSID (never your ID/password). Toggle off anytime via Sync APs.",
-            font=(FONT, 9), fg=C["SUBTLE"], bg=C["SURFACE"], anchor="w", wraplength=sc(460), justify="left",
-        ).pack(fill="x")
+            for acct in saved_accounts[:3]:
+                acct_row = tk.Frame(card, bg=C["SURFACE"])
+                acct_row.pack(fill="x", pady=(0, sc(6)))
+                RoundedButton(
+                    acct_row,
+                    text=f"Sign in as {acct}",
+                    command=lambda a=acct: use_saved(a),
+                    variant="secondary",
+                    width=384,
+                    height=34,
+                    radius=8,
+                    font_size=10,
+                    bg_parent=C["SURFACE"],
+                ).pack(side="left")
+                RoundedButton(
+                    acct_row,
+                    text="Forget",
+                    command=lambda a=acct: forget_saved(a),
+                    variant="secondary",
+                    width=72,
+                    height=34,
+                    radius=8,
+                    font_size=9,
+                    bg_parent=C["SURFACE"],
+                ).pack(side="right")
 
         ent_user.entry.focus_set()
 

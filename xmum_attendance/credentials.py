@@ -59,6 +59,72 @@ def default_posix_cred_path() -> Path:
     return Path.home() / ".xmum-attendance.env"
 
 
+def default_accounts_path(platform: Optional[str] = None) -> Path:
+    plat = platform or sys.platform
+    if plat == "win32":
+        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return Path(base) / "XMUM-Attendance" / "accounts.json"
+    return Path.home() / ".xmum-attendance-accounts.json"
+
+
+def _resolve_accounts_path(
+    *,
+    accounts_path: Optional[Path] = None,
+    posix_path: Optional[Path] = None,
+    platform: Optional[str] = None,
+) -> Path:
+    if accounts_path is not None:
+        return accounts_path
+    if posix_path is not None:
+        return posix_path.parent / ".xmum-attendance-accounts.json"
+    return default_accounts_path(platform=platform)
+
+
+def _load_account_index(path: Path) -> Dict[str, Any]:
+    if not path.is_file():
+        return {"active": "", "accounts": []}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            active = str(raw.get("active") or "").strip().upper()
+            seen: list[str] = []
+            for item in raw.get("accounts") or []:
+                u = str(item or "").strip().upper()
+                if u and u not in seen:
+                    seen.append(u)
+            if active and active not in seen:
+                seen.insert(0, active)
+            return {"active": active, "accounts": seen}
+    except Exception:
+        pass
+    return {"active": "", "accounts": []}
+
+
+def _save_account_index(path: Path, active: str, accounts: list[str], *, platform: Optional[str] = None) -> None:
+    clean_active = str(active or "").strip().upper()
+    seen: list[str] = []
+    for item in accounts:
+        u = str(item or "").strip().upper()
+        if u and u not in seen:
+            seen.append(u)
+    if clean_active and clean_active not in seen:
+        seen.insert(0, clean_active)
+    if not seen and not clean_active:
+        try:
+            if path.exists():
+                path.unlink()
+        except Exception:
+            pass
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"active": clean_active, "accounts": seen}, indent=2), encoding="utf-8")
+    if (platform or sys.platform) != "win32":
+        try:
+            os.chmod(path, 0o600)
+        except Exception:
+            pass
+
+
 def _parse_env_file(path: Path) -> Dict[str, str]:
     out: Dict[str, str] = {}
     if not path.is_file():
@@ -108,11 +174,15 @@ def _decode_keychain_secret(raw: str) -> str:
 
 def _keychain_delete(
     service: str = KEYCHAIN_SERVICE,
+    account: Optional[str] = None,
     run_fn: Optional[Callable[..., tuple[int, str, str]]] = None,
 ) -> None:
     runner = run_fn or _default_security_run
+    base_cmd = ["delete-generic-password", "-s", service]
+    if account:
+        base_cmd.extend(["-a", str(account).strip().upper()])
     for _ in range(5):
-        rc, _, _ = runner(["delete-generic-password", "-s", service], None)
+        rc, _, _ = runner(base_cmd, None)
         if rc != 0:
             break
 
@@ -124,38 +194,149 @@ def _keychain_save(
     run_fn: Optional[Callable[..., tuple[int, str, str]]] = None,
 ) -> bool:
     runner = run_fn or _default_security_run
-    _keychain_delete(service=service, run_fn=runner)
+    clean_u = str(username or "").strip().upper()
+    _keychain_delete(service=service, account=clean_u, run_fn=runner)
     encoded = _encode_keychain_secret(password)
     hex_secret = encoded.encode("utf-8").hex()
-    stdin_cmd = f"add-generic-password -U -a {json.dumps(username)} -s {json.dumps(service)} -X {hex_secret}\n"
+    stdin_cmd = f"add-generic-password -U -a {json.dumps(clean_u)} -s {json.dumps(service)} -X {hex_secret}\n"
     rc, _, _ = runner(["-i"], stdin_cmd)
     if rc != 0:
         return False
     # `security -i` returns 0 even if an inner command fails; verify round-trip before returning True.
-    ku, kp = _keychain_load(service=service, run_fn=runner)
-    return ku == username.strip().upper() and kp == password
+    ku, kp = _keychain_load(service=service, account=clean_u, run_fn=runner)
+    return ku == clean_u and kp == password
 
 
 def _keychain_load(
     service: str = KEYCHAIN_SERVICE,
+    account: Optional[str] = None,
     run_fn: Optional[Callable[..., tuple[int, str, str]]] = None,
 ) -> Tuple[str, str]:
     runner = run_fn or _default_security_run
-    rc_meta, meta_out, _ = runner(["find-generic-password", "-s", service], None)
-    if rc_meta != 0:
-        return "", ""
-    m = _ACCT_RE.search(meta_out or "")
-    if not m:
-        return "", ""
-    username = m.group(1).strip().upper()
-    rc_pw, pw_out, _ = runner(["find-generic-password", "-s", service, "-a", username, "-w"], None)
+    clean_acct = str(account or "").strip().upper()
+    if not clean_acct:
+        rc_meta, meta_out, _ = runner(["find-generic-password", "-s", service], None)
+        if rc_meta != 0:
+            return "", ""
+        m = _ACCT_RE.search(meta_out or "")
+        if not m:
+            return "", ""
+        clean_acct = m.group(1).strip().upper()
+    rc_pw, pw_out, _ = runner(["find-generic-password", "-s", service, "-a", clean_acct, "-w"], None)
     if rc_pw != 0:
         return "", ""
     try:
         password = _decode_keychain_secret(pw_out)
     except Exception:
         return "", ""
-    return (username, password) if (username and password) else ("", "")
+    return (clean_acct, password) if (clean_acct and password) else ("", "")
+
+
+def _read_windows_store(w_target: Path) -> tuple[str, Dict[str, str]]:
+    """Return (active_user, {user: plaintext_password}) from Windows DPAPI JSON."""
+    if not w_target.is_file():
+        return "", {}
+    try:
+        data = json.loads(w_target.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return "", {}
+        accounts: Dict[str, str] = {}
+        raw_map = data.get("accounts")
+        if isinstance(raw_map, dict):
+            for k, v in raw_map.items():
+                u = str(k or "").strip().upper()
+                if u and v:
+                    try:
+                        pw = _dpapi_unprotect(str(v))
+                        if pw:
+                            accounts[u] = pw
+                    except Exception:
+                        pass
+        legacy_u = str(data.get("username") or "").strip().upper()
+        legacy_dp = str(data.get("password_dpapi") or "")
+        if legacy_u and legacy_dp and legacy_u not in accounts:
+            try:
+                pw = _dpapi_unprotect(legacy_dp)
+                if pw:
+                    accounts[legacy_u] = pw
+            except Exception:
+                pass
+        active = str(data.get("active") or legacy_u or "").strip().upper()
+        if active not in accounts:
+            active = next(iter(accounts), "")
+        return active, accounts
+    except Exception:
+        return "", {}
+
+
+def _write_windows_store(w_target: Path, active: str, accounts: Dict[str, str]) -> Path:
+    clean_accounts = {str(k).strip().upper(): str(v) for k, v in accounts.items() if str(k).strip() and v}
+    if not clean_accounts:
+        if w_target.exists():
+            w_target.unlink()
+        return w_target
+    active_u = str(active or "").strip().upper()
+    if active_u not in clean_accounts:
+        active_u = next(iter(clean_accounts))
+    w_target.parent.mkdir(parents=True, exist_ok=True)
+    enc_map = {u: _dpapi_protect(pw) for u, pw in clean_accounts.items()}
+    payload = {
+        "active": active_u,
+        "accounts": enc_map,
+        "username": active_u,
+        "password_dpapi": enc_map[active_u],
+    }
+    w_target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return w_target
+
+
+def _read_posix_store(p_target: Path) -> tuple[str, Dict[str, str]]:
+    parsed = _parse_env_file(p_target)
+    accounts: Dict[str, str] = {}
+    raw_multi = parsed.get("XMUM_ACCOUNTS_JSON")
+    if raw_multi:
+        try:
+            loaded = json.loads(raw_multi)
+            if isinstance(loaded, dict):
+                for k, v in loaded.items():
+                    u = str(k or "").strip().upper()
+                    pw = str(v or "")
+                    if u and pw:
+                        accounts[u] = pw
+        except Exception:
+            pass
+    active_u = str(parsed.get("XMUM_USERNAME") or "").strip().upper()
+    active_p = str(parsed.get("XMUM_CAS_PASSWORD") or parsed.get("XMUM_PASSWORD") or "").strip()
+    if active_u and active_p:
+        accounts[active_u] = active_p
+    if active_u not in accounts:
+        active_u = next(iter(accounts), "")
+    return active_u, accounts
+
+
+def _write_posix_store(p_target: Path, active: str, accounts: Dict[str, str]) -> Path:
+    clean_accounts = {str(k).strip().upper(): str(v) for k, v in accounts.items() if str(k).strip() and v}
+    if not clean_accounts:
+        if p_target.exists():
+            p_target.unlink()
+        return p_target
+    active_u = str(active or "").strip().upper()
+    if active_u not in clean_accounts:
+        active_u = next(iter(clean_accounts))
+    p_target.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "# Local XMUM Attendance credentials (stored locally, chmod 600)",
+        f"XMUM_USERNAME={active_u}",
+        f"XMUM_CAS_PASSWORD={json.dumps(clean_accounts[active_u])}",
+    ]
+    if len(clean_accounts) > 1:
+        lines.append(f"XMUM_ACCOUNTS_JSON={json.dumps(json.dumps(clean_accounts))}")
+    p_target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    try:
+        os.chmod(p_target, 0o600)
+    except Exception:
+        pass
+    return p_target
 
 
 def save_credentials(
@@ -165,6 +346,7 @@ def save_credentials(
     platform: Optional[str] = None,
     win_path: Optional[Path] = None,
     posix_path: Optional[Path] = None,
+    accounts_path: Optional[Path] = None,
     use_keychain: Optional[bool] = None,
     security_run_fn: Optional[Callable[..., tuple[int, str, str]]] = None,
 ) -> Path:
@@ -176,15 +358,20 @@ def save_credentials(
 
     if plat == "win32":
         target = win_path or default_windows_cred_path()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"username": clean_u, "password_dpapi": _dpapi_protect(clean_p)}
-        target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        return target
+        _, accounts = _read_windows_store(target)
+        accounts[clean_u] = clean_p
+        return _write_windows_store(target, clean_u, accounts)
 
     should_use_kc = (posix_path is None) if use_keychain is None else bool(use_keychain)
     if plat == "darwin" and should_use_kc:
         try:
             if _keychain_save(clean_u, clean_p, run_fn=security_run_fn):
+                idx_path = _resolve_accounts_path(accounts_path=accounts_path, posix_path=posix_path, platform=plat)
+                idx = _load_account_index(idx_path)
+                accts = idx["accounts"]
+                if clean_u not in accts:
+                    accts.append(clean_u)
+                _save_account_index(idx_path, clean_u, accts, platform=plat)
                 legacy = posix_path or default_posix_cred_path()
                 try:
                     if legacy.is_file():
@@ -196,18 +383,9 @@ def save_credentials(
             pass
 
     target = posix_path or default_posix_cred_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    content = (
-        "# Local XMUM Attendance credentials (stored locally, chmod 600)\n"
-        f"XMUM_USERNAME={clean_u}\n"
-        f"XMUM_CAS_PASSWORD={json.dumps(clean_p)}\n"
-    )
-    target.write_text(content, encoding="utf-8")
-    try:
-        os.chmod(target, 0o600)
-    except Exception:
-        pass
-    return target
+    _, accounts = _read_posix_store(target)
+    accounts[clean_u] = clean_p
+    return _write_posix_store(target, clean_u, accounts)
 
 
 def load_credentials(
@@ -216,6 +394,7 @@ def load_credentials(
     platform: Optional[str] = None,
     win_path: Optional[Path] = None,
     posix_path: Optional[Path] = None,
+    accounts_path: Optional[Path] = None,
     use_keychain: Optional[bool] = None,
     security_run_fn: Optional[Callable[..., tuple[int, str, str]]] = None,
 ) -> Tuple[str, str]:
@@ -228,33 +407,45 @@ def load_credentials(
     plat = platform or sys.platform
     if plat == "win32":
         w_target = win_path or default_windows_cred_path()
-        if w_target.is_file():
-            try:
-                data = json.loads(w_target.read_text(encoding="utf-8"))
-                u = str(data.get("username") or "").strip().upper()
-                p = _dpapi_unprotect(str(data.get("password_dpapi") or ""))
-                if u and p:
-                    return u, p
-            except Exception:
-                pass
+        active_u, accounts = _read_windows_store(w_target)
+        if active_u and active_u in accounts:
+            return active_u, accounts[active_u]
 
     should_use_kc = (posix_path is None) if use_keychain is None else bool(use_keychain)
     if plat == "darwin" and should_use_kc:
-        try:
-            ku, kp = _keychain_load(run_fn=security_run_fn)
-            if ku and kp:
-                return ku, kp
-        except Exception:
-            pass
+        idx_path = _resolve_accounts_path(accounts_path=accounts_path, posix_path=posix_path, platform=plat)
+        idx = _load_account_index(idx_path)
+        candidates = ([idx["active"]] if idx["active"] else []) + [a for a in idx["accounts"] if a != idx["active"]]
+        for acct in candidates:
+            try:
+                ku, kp = _keychain_load(account=acct, run_fn=security_run_fn)
+                if ku and kp:
+                    return ku, kp
+            except Exception:
+                pass
+        if not candidates:
+            try:
+                ku, kp = _keychain_load(run_fn=security_run_fn)
+                if ku and kp:
+                    _save_account_index(idx_path, ku, [ku], platform=plat)
+                    return ku, kp
+            except Exception:
+                pass
 
     p_target = posix_path or default_posix_cred_path()
-    parsed = _parse_env_file(p_target)
-    u = str(parsed.get("XMUM_USERNAME") or "").strip().upper()
-    p = str(parsed.get("XMUM_CAS_PASSWORD") or parsed.get("XMUM_PASSWORD") or "").strip()
-    if u and p:
+    active_u, accounts = _read_posix_store(p_target)
+    if active_u and active_u in accounts:
         if plat == "darwin" and should_use_kc:
             try:
-                if _keychain_save(u, p, run_fn=security_run_fn):
+                migrated_ok = True
+                for u_item, p_item in accounts.items():
+                    if not _keychain_save(u_item, p_item, run_fn=security_run_fn):
+                        migrated_ok = False
+                if migrated_ok:
+                    idx_path = _resolve_accounts_path(accounts_path=accounts_path, posix_path=posix_path, platform=plat)
+                    idx = _load_account_index(idx_path)
+                    merged = idx["accounts"] + [u_item for u_item in accounts if u_item not in idx["accounts"]]
+                    _save_account_index(idx_path, active_u, merged, platform=plat)
                     try:
                         if p_target.is_file():
                             p_target.unlink()
@@ -262,9 +453,147 @@ def load_credentials(
                         pass
             except Exception:
                 pass
-        return u, p
+        return active_u, accounts[active_u]
 
     return "", ""
+
+
+def list_saved_accounts(
+    *,
+    platform: Optional[str] = None,
+    win_path: Optional[Path] = None,
+    posix_path: Optional[Path] = None,
+    accounts_path: Optional[Path] = None,
+    use_keychain: Optional[bool] = None,
+    security_run_fn: Optional[Callable[..., tuple[int, str, str]]] = None,
+) -> list[str]:
+    """Return list of saved Student IDs (active account first when known)."""
+    plat = platform or sys.platform
+    if plat == "win32":
+        active_u, accounts = _read_windows_store(win_path or default_windows_cred_path())
+        ordered = ([active_u] if active_u in accounts else []) + [u for u in accounts if u != active_u]
+        return ordered
+
+    should_use_kc = (posix_path is None) if use_keychain is None else bool(use_keychain)
+    if plat == "darwin" and should_use_kc:
+        idx_path = _resolve_accounts_path(accounts_path=accounts_path, posix_path=posix_path, platform=plat)
+        idx = _load_account_index(idx_path)
+        valid: list[str] = []
+        candidates = ([idx["active"]] if idx["active"] else []) + [a for a in idx["accounts"] if a != idx["active"]]
+        for acct in candidates:
+            try:
+                ku, kp = _keychain_load(account=acct, run_fn=security_run_fn)
+                if ku and kp and ku not in valid:
+                    valid.append(ku)
+            except Exception:
+                pass
+        if not valid:
+            try:
+                ku, kp = _keychain_load(run_fn=security_run_fn)
+                if ku and kp:
+                    valid.append(ku)
+                    _save_account_index(idx_path, ku, valid, platform=plat)
+            except Exception:
+                pass
+        if valid:
+            return valid
+
+    p_target = posix_path or default_posix_cred_path()
+    active_u, accounts = _read_posix_store(p_target)
+    return ([active_u] if active_u in accounts else []) + [u for u in accounts if u != active_u]
+
+
+def switch_saved_account(
+    username: str,
+    *,
+    platform: Optional[str] = None,
+    win_path: Optional[Path] = None,
+    posix_path: Optional[Path] = None,
+    accounts_path: Optional[Path] = None,
+    use_keychain: Optional[bool] = None,
+    security_run_fn: Optional[Callable[..., tuple[int, str, str]]] = None,
+) -> Tuple[str, str]:
+    """Make an already-saved Student ID the active account without deleting others."""
+    clean_u = str(username or "").strip().upper()
+    if not clean_u:
+        return "", ""
+    plat = platform or sys.platform
+
+    if plat == "win32":
+        w_target = win_path or default_windows_cred_path()
+        _, accounts = _read_windows_store(w_target)
+        if clean_u in accounts:
+            _write_windows_store(w_target, clean_u, accounts)
+            return clean_u, accounts[clean_u]
+        return "", ""
+
+    should_use_kc = (posix_path is None) if use_keychain is None else bool(use_keychain)
+    if plat == "darwin" and should_use_kc:
+        try:
+            ku, kp = _keychain_load(account=clean_u, run_fn=security_run_fn)
+            if ku and kp:
+                idx_path = _resolve_accounts_path(accounts_path=accounts_path, posix_path=posix_path, platform=plat)
+                idx = _load_account_index(idx_path)
+                accts = idx["accounts"]
+                if ku not in accts:
+                    accts.append(ku)
+                _save_account_index(idx_path, ku, accts, platform=plat)
+                return ku, kp
+        except Exception:
+            pass
+
+    p_target = posix_path or default_posix_cred_path()
+    _, accounts = _read_posix_store(p_target)
+    if clean_u in accounts:
+        _write_posix_store(p_target, clean_u, accounts)
+        return clean_u, accounts[clean_u]
+    return "", ""
+
+
+def remove_saved_account(
+    username: str,
+    *,
+    platform: Optional[str] = None,
+    win_path: Optional[Path] = None,
+    posix_path: Optional[Path] = None,
+    accounts_path: Optional[Path] = None,
+    use_keychain: Optional[bool] = None,
+    security_run_fn: Optional[Callable[..., tuple[int, str, str]]] = None,
+) -> None:
+    """Delete one saved account while preserving any remaining saved accounts."""
+    clean_u = str(username or "").strip().upper()
+    if not clean_u:
+        return
+    plat = platform or sys.platform
+
+    if plat == "win32":
+        w_target = win_path or default_windows_cred_path()
+        active_u, accounts = _read_windows_store(w_target)
+        if clean_u in accounts:
+            del accounts[clean_u]
+            next_active = active_u if active_u != clean_u else next(iter(accounts), "")
+            _write_windows_store(w_target, next_active, accounts)
+        return
+
+    should_use_kc = (posix_path is None) if use_keychain is None else bool(use_keychain)
+    if plat == "darwin" and should_use_kc:
+        try:
+            _keychain_delete(account=clean_u, run_fn=security_run_fn)
+        except Exception:
+            pass
+        idx_path = _resolve_accounts_path(accounts_path=accounts_path, posix_path=posix_path, platform=plat)
+        idx = _load_account_index(idx_path)
+        remaining = [a for a in idx["accounts"] if a != clean_u]
+        next_active = idx["active"] if idx["active"] in remaining else (remaining[0] if remaining else "")
+        _save_account_index(idx_path, next_active, remaining, platform=plat)
+
+    p_target = posix_path or default_posix_cred_path()
+    if p_target.is_file():
+        active_u, accounts = _read_posix_store(p_target)
+        if clean_u in accounts:
+            del accounts[clean_u]
+            next_active = active_u if active_u != clean_u else next(iter(accounts), "")
+            _write_posix_store(p_target, next_active, accounts)
 
 
 def clear_credentials(
@@ -272,6 +601,7 @@ def clear_credentials(
     platform: Optional[str] = None,
     win_path: Optional[Path] = None,
     posix_path: Optional[Path] = None,
+    accounts_path: Optional[Path] = None,
     use_keychain: Optional[bool] = None,
     security_run_fn: Optional[Callable[..., tuple[int, str, str]]] = None,
 ) -> None:
@@ -282,7 +612,8 @@ def clear_credentials(
             _keychain_delete(run_fn=security_run_fn)
         except Exception:
             pass
-    targets = [posix_path or default_posix_cred_path()]
+    idx_path = _resolve_accounts_path(accounts_path=accounts_path, posix_path=posix_path, platform=plat)
+    targets = [posix_path or default_posix_cred_path(), idx_path]
     if plat == "win32":
         targets.append(win_path or default_windows_cred_path())
     for t in targets:
