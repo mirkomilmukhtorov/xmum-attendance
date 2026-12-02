@@ -482,12 +482,12 @@ class TestAttendance(unittest.TestCase):
             pp = Path(tmp) / "prefs.json"
             self.assertEqual(
                 load_prefs(prefs_path=pp, platform="darwin"),
-                {"refresh_wifi": True, "watch_enabled": False, "sync_room_ap": True},
+                {"refresh_wifi": True, "watch_enabled": True, "sync_room_ap": True},
             )
-            save_prefs({"refresh_wifi": False, "watch_enabled": True, "sync_room_ap": False}, prefs_path=pp, platform="darwin")
+            save_prefs({"refresh_wifi": False, "watch_enabled": False, "sync_room_ap": False}, prefs_path=pp, platform="darwin")
             self.assertEqual(
                 load_prefs(prefs_path=pp, platform="darwin"),
-                {"refresh_wifi": False, "watch_enabled": True, "sync_room_ap": False},
+                {"refresh_wifi": False, "watch_enabled": False, "sync_room_ap": False},
             )
 
         # Notifier commands
@@ -862,11 +862,9 @@ class TestAttendance(unittest.TestCase):
                 None,
                 on_open=lambda: None,
                 on_checkin=lambda: None,
-                on_toggle_watch=lambda: None,
                 on_quit=lambda: None,
             )
             tray.set_status("Test")
-            tray.set_watch_state(True)
             tray.destroy()
 
 

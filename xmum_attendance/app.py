@@ -429,6 +429,7 @@ def _style_windows_titlebar(root: Any, r: int, g: int, b: int) -> None:
 def run_gui(args: argparse.Namespace) -> int:
     _enable_windows_dpi_awareness()
     import tkinter as tk
+    from tkinter import messagebox
 
     FONT = _ui_font()
     C = PALETTE
@@ -914,13 +915,16 @@ def run_gui(args: argparse.Namespace) -> int:
     footer_slot.pack(fill="x", pady=(sc(10), 0))
 
     prefs: Dict[str, Any] = load_prefs()
+    if not prefs.get("watch_enabled", True):
+        prefs["watch_enabled"] = True
+        save_prefs(prefs)
     watcher_ref: List[Optional[AttendanceWatcher]] = [None]
     session_ref: List[Optional[Dict[str, Any]]] = [None]
     sem_ref: List[Optional[str]] = [None]
     schedule_cache: Dict[str, Dict[str, Any]] = {}
     last_today_result: Dict[str, Any] = {}
     active_progress: List[SmoothProgressBar] = []
-    watch_toggle_ui_ref: List[Optional[Callable[[], None]]] = [None]
+    bg_watch_ensured: List[bool] = [False]
     tray_ref: List[Optional[MacStatusTray]] = [None]
 
     def stop_inproc_watcher() -> None:
@@ -937,9 +941,14 @@ def run_gui(args: argparse.Namespace) -> int:
         root.attributes("-topmost", True)
         root.after(200, lambda: root.attributes("-topmost", False) if root.winfo_exists() else None)
 
-    def hide_to_background() -> None:
-        start_watcher_if_enabled()
-        root.withdraw()
+    def ensure_background_watch_once() -> None:
+        if bg_watch_ensured[0]:
+            return
+        u_chk, p_chk = load_credentials()
+        if not u_chk or not p_chk:
+            return
+        bg_watch_ensured[0] = True
+        threading.Thread(target=enable_background_watch, daemon=True).start()
 
     def on_quit() -> None:
         stop_inproc_watcher()
@@ -948,31 +957,12 @@ def run_gui(args: argparse.Namespace) -> int:
             tray_ref[0] = None
         root.destroy()
 
-    def _toggle_watch_from_tray() -> None:
-        cb = watch_toggle_ui_ref[0]
-        if cb is not None:
-            cb()
-            return
-        new_val = not bool(prefs.get("watch_enabled", False))
-        prefs["watch_enabled"] = new_val
-        save_prefs(prefs)
-        if tray_ref[0] is not None:
-            tray_ref[0].set_watch_state(new_val)
-        if new_val:
-            start_watcher_if_enabled()
-            threading.Thread(target=enable_background_watch, daemon=True).start()
-        else:
-            stop_inproc_watcher()
-            threading.Thread(target=disable_background_watch, daemon=True).start()
-
     tray_ref[0] = MacStatusTray(
         root,
         on_open=restore_window,
         on_checkin=lambda: (restore_window(), show_status_screen()),
-        on_toggle_watch=_toggle_watch_from_tray,
         on_quit=on_quit,
     )
-    tray_ref[0].set_watch_state(bool(prefs.get("watch_enabled", False)))
 
     root.protocol("WM_DELETE_WINDOW", on_quit)
     if sys.platform == "darwin":
@@ -1080,11 +1070,10 @@ def run_gui(args: argparse.Namespace) -> int:
 
     def start_watcher_if_enabled() -> None:
         stop_inproc_watcher()
-        if not prefs.get("watch_enabled"):
-            return
         u, p = load_credentials()
         if not u or not p:
             return
+        ensure_background_watch_once()
 
         def on_open(newly_opened: List[Dict[str, Any]], all_classes: List[Dict[str, Any]]) -> None:
             if newly_opened and root.winfo_exists():
@@ -1149,6 +1138,19 @@ def run_gui(args: argparse.Namespace) -> int:
 
         threading.Thread(target=bg, daemon=True).start()
 
+    def request_switch_account() -> None:
+        saved_u, saved_p = load_credentials()
+        if saved_u and saved_p:
+            ok = messagebox.askyesno(
+                "Switch Account",
+                f"Switch away from {saved_u}?\n\nYou can still return to {saved_u} on the next screen until you save a new login.",
+                parent=root,
+            )
+            if not ok:
+                return
+        stop_inproc_watcher()
+        show_login_screen(previous_user=saved_u)
+
     def build_controls_and_footer() -> None:
         ctrl_row = tk.Frame(controls_slot, bg=C["BG"])
         ctrl_row.pack(fill="x")
@@ -1156,99 +1158,19 @@ def run_gui(args: argparse.Namespace) -> int:
         make_checkbox(ctrl_row, "Refresh Wi-Fi", "refresh_wifi", True).pack(side="left")
         make_checkbox(ctrl_row, "Sync APs", "sync_room_ap", True).pack(side="left", padx=(sc(14), 0))
 
-        watch_btn_holder: List[Optional[RoundedButton]] = [None]
-        watch_hint_holder: List[Optional[tk.Label]] = [None]
-
-        def rebuild_footer_buttons(watch_on: bool) -> None:
-            for w in footer_slot.winfo_children():
-                w.destroy()
-            if watch_on:
-                RoundedButton(
-                    footer_slot, text="Check Again", command=lambda: show_status_screen(),
-                    variant="primary", width=134, height=40, font_size=10, bg_parent=C["BG"],
-                ).pack(side="left")
-                RoundedButton(
-                    footer_slot, text="Switch Account",
-                    command=lambda: (stop_inproc_watcher(), threading.Thread(target=disable_background_watch, daemon=True).start(), clear_credentials(), show_login_screen()),
-                    variant="secondary", width=144, height=40, font_size=10, bg_parent=C["BG"],
-                ).pack(side="left", padx=(sc(8), 0))
-                RoundedButton(
-                    footer_slot, text="Hide & Watch", command=hide_to_background,
-                    variant="secondary", width=126, height=40, font_size=10, bg_parent=C["BG"],
-                ).pack(side="left", padx=(sc(8), 0))
-                RoundedButton(
-                    footer_slot, text="Quit", command=on_quit,
-                    variant="secondary", width=84, height=40, font_size=10, bg_parent=C["BG"],
-                ).pack(side="right")
-            else:
-                RoundedButton(
-                    footer_slot, text="Check Again", command=lambda: show_status_screen(),
-                    variant="primary", width=156, height=40, font_size=11, bg_parent=C["BG"],
-                ).pack(side="left")
-                RoundedButton(
-                    footer_slot, text="Switch Account",
-                    command=lambda: (stop_inproc_watcher(), clear_credentials(), show_login_screen()),
-                    variant="secondary", width=168, height=40, font_size=11, bg_parent=C["BG"],
-                ).pack(side="left", padx=(sc(12), 0))
-                RoundedButton(
-                    footer_slot, text="Close", command=on_quit,
-                    variant="secondary", width=112, height=40, font_size=11, bg_parent=C["BG"],
-                ).pack(side="right")
-
-        def update_watch_hint(enabled: bool) -> None:
-            lbl = watch_hint_holder[0]
-            if lbl is None:
-                return
-            if enabled:
-                lbl.pack(fill="x", pady=(sc(5), 0))
-            else:
-                lbl.pack_forget()
-
-        def toggle_watch() -> None:
-            new_val = not bool(prefs.get("watch_enabled", False))
-            prefs["watch_enabled"] = new_val
-            save_prefs(prefs)
-            btn = watch_btn_holder[0]
-            if btn is not None:
-                btn.set_text("Watch: ON" if new_val else "Watch: OFF")
-                btn.set_variant("primary" if new_val else "secondary")
-            update_watch_hint(new_val)
-            rebuild_footer_buttons(new_val)
-            if tray_ref[0] is not None:
-                tray_ref[0].set_watch_state(new_val)
-            if new_val:
-                start_watcher_if_enabled()
-                threading.Thread(target=enable_background_watch, daemon=True).start()
-            else:
-                stop_inproc_watcher()
-                threading.Thread(target=disable_background_watch, daemon=True).start()
-
-        watch_toggle_ui_ref[0] = toggle_watch
-        watch_on = bool(prefs.get("watch_enabled", False))
-        if tray_ref[0] is not None:
-            tray_ref[0].set_watch_state(watch_on)
-        watch_btn = RoundedButton(
-            ctrl_row,
-            text="Watch: ON" if watch_on else "Watch: OFF",
-            command=toggle_watch,
-            variant="primary" if watch_on else "secondary",
-            width=120,
-            height=32,
-            radius=8,
-            font_size=10,
-            bg_parent=C["BG"],
-        )
-        watch_btn.pack(side="right")
-        watch_btn_holder[0] = watch_btn
-
-        watch_hint = tk.Label(
-            controls_slot,
-            text="Background alerts active — checks from 10m before each class (even when hidden/closed)",
-            font=(FONT, 9), fg=C["SUCCESS_FG"], bg=C["BG"], anchor="w",
-        )
-        watch_hint_holder[0] = watch_hint
-        update_watch_hint(watch_on)
-        rebuild_footer_buttons(watch_on)
+        RoundedButton(
+            footer_slot, text="Check Again", command=lambda: show_status_screen(),
+            variant="primary", width=156, height=40, font_size=11, bg_parent=C["BG"],
+        ).pack(side="left")
+        RoundedButton(
+            footer_slot, text="Switch Account",
+            command=request_switch_account,
+            variant="secondary", width=168, height=40, font_size=11, bg_parent=C["BG"],
+        ).pack(side="left", padx=(sc(12), 0))
+        RoundedButton(
+            footer_slot, text="Close", command=on_quit,
+            variant="secondary", width=112, height=40, font_size=11, bg_parent=C["BG"],
+        ).pack(side="right")
 
     def render_today_outcome(outcome_data: Dict[str, Any]) -> None:
         clear_content()
@@ -1642,12 +1564,15 @@ def run_gui(args: argparse.Namespace) -> int:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def show_login_screen() -> None:
+    def show_login_screen(previous_user: str = "") -> None:
         clear_content()
         session_ref[0] = None
         sem_ref[0] = None
         schedule_cache.clear()
         last_today_result.clear()
+
+        saved_u, saved_p = load_credentials()
+        resume_u = (previous_user or saved_u).strip().upper() if (saved_u and saved_p) else ""
 
         tk.Label(
             card, text="Sign in with XMUM CAS", font=(FONT, 15, "bold"),
@@ -1656,11 +1581,11 @@ def run_gui(args: argparse.Namespace) -> int:
         tk.Label(
             card, text="Saved locally on this device only — preserved across app updates.",
             font=(FONT, 10), fg=C["MUTED"], bg=C["SURFACE"], anchor="w", wraplength=sc(460), justify="left",
-        ).pack(fill="x", pady=(sc(4), sc(20)))
+        ).pack(fill="x", pady=(sc(4), sc(18)))
 
         tk.Label(card, text="Student ID", font=(FONT, 11, "bold"), fg=C["TEXT"], bg=C["SURFACE"], anchor="w").pack(fill="x")
         ent_user = StyledEntry(card, placeholder="CST2309001")
-        ent_user.pack(fill="x", pady=(sc(5), sc(16)))
+        ent_user.pack(fill="x", pady=(sc(5), sc(14)))
 
         tk.Label(card, text="CAS Password", font=(FONT, 11, "bold"), fg=C["TEXT"], bg=C["SURFACE"], anchor="w").pack(fill="x")
         err_var = tk.StringVar(value="")
@@ -1672,18 +1597,51 @@ def run_gui(args: argparse.Namespace) -> int:
                 err_var.set("Both Student ID and password are required.")
                 return
             save_credentials(u, p)
+            bg_watch_ensured[0] = False
+            ensure_background_watch_once()
             show_status_screen()
 
         ent_pass = StyledEntry(card, placeholder="Enter CAS password", is_password=True, on_submit=on_save)
         ent_pass.pack(fill="x", pady=(sc(5), sc(8)))
 
-        tk.Label(card, textvariable=err_var, font=(FONT, 10), fg=C["DANGER_FG"], bg=C["SURFACE"], anchor="w").pack(fill="x", pady=(sc(2), sc(12)))
+        tk.Label(card, textvariable=err_var, font=(FONT, 10), fg=C["DANGER_FG"], bg=C["SURFACE"], anchor="w").pack(fill="x", pady=(sc(2), sc(10)))
 
         RoundedButton(
             card, text="Save & Check In", command=on_save,
             variant="primary", width=464, height=44, radius=9, font_size=12,
             bg_parent=C["SURFACE"],
-        ).pack(fill="x", pady=(sc(4), sc(16)))
+        ).pack(fill="x", pady=(sc(4), sc(10)))
+
+        if resume_u:
+            RoundedButton(
+                card, text=f"Sign in as {resume_u}", command=lambda: show_status_screen(),
+                variant="secondary", width=464, height=38, radius=9, font_size=11,
+                bg_parent=C["SURFACE"],
+            ).pack(fill="x", pady=(0, sc(10)))
+
+            def on_forget() -> None:
+                if messagebox.askyesno(
+                    "Forget Saved Account",
+                    f"Remove saved credentials for {resume_u} from this device?",
+                    parent=root,
+                ):
+                    stop_inproc_watcher()
+                    bg_watch_ensured[0] = False
+                    threading.Thread(target=disable_background_watch, daemon=True).start()
+                    clear_credentials()
+                    show_login_screen()
+
+            forget_lbl = tk.Label(
+                card,
+                text=f"Forget saved login ({resume_u})",
+                font=(FONT, 9, "bold"),
+                fg=C["DANGER_FG"],
+                bg=C["SURFACE"],
+                cursor="hand2",
+                anchor="w",
+            )
+            forget_lbl.pack(fill="x", pady=(0, sc(10)))
+            forget_lbl.bind("<Button-1>", lambda _e: on_forget())
 
         tk.Label(
             card,
@@ -1705,6 +1663,7 @@ def run_gui(args: argparse.Namespace) -> int:
         clear_credentials()
     u, p = load_credentials()
     if u and p:
+        ensure_background_watch_once()
         show_status_screen()
     else:
         show_login_screen()

@@ -15,7 +15,6 @@ class MacStatusTray:
         *,
         on_open: Callable[[], None],
         on_checkin: Callable[[], None],
-        on_toggle_watch: Callable[[], None],
         on_quit: Callable[[], None],
     ) -> None:
         self._root = root
@@ -24,7 +23,6 @@ class MacStatusTray:
         self._status_bar: Any = None
         self._status_item: Any = None
         self._menu_status: Any = None
-        self._menu_watch: Any = None
         self._current_symbol: str = ""
 
         if sys.platform != "darwin":
@@ -55,7 +53,7 @@ class MacStatusTray:
             self._msg_dbl = ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_double)(("objc_msgSend", objc))
             self._msg_bool = ctypes.PYFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool)(("objc_msgSend", objc))
 
-            self._setup(on_open=on_open, on_checkin=on_checkin, on_toggle_watch=on_toggle_watch, on_quit=on_quit)
+            self._setup(on_open=on_open, on_checkin=on_checkin, on_quit=on_quit)
             self._active = True
         except Exception:
             self._active = False
@@ -100,7 +98,6 @@ class MacStatusTray:
         *,
         on_open: Callable[[], None],
         on_checkin: Callable[[], None],
-        on_toggle_watch: Callable[[], None],
         on_quit: Callable[[], None],
     ) -> None:
         ns_sb = self._objc.objc_getClass(b"NSStatusBar")
@@ -119,7 +116,6 @@ class MacStatusTray:
         actions = {
             b"onOpen:": on_open,
             b"onCheckIn:": on_checkin,
-            b"onToggleWatch:": on_toggle_watch,
             b"onQuit:": on_quit,
         }
         if not cls:
@@ -159,7 +155,6 @@ class MacStatusTray:
         self._msg_obj(menu, self._sel(b"addItem:"), self._msg_void(ns_item, self._sel(b"separatorItem")))
         add_item("Open Attendance", b"onOpen:")
         add_item("Check In Now", b"onCheckIn:")
-        self._menu_watch = add_item("Watch: OFF", b"onToggleWatch:")
         self._msg_obj(menu, self._sel(b"addItem:"), self._msg_void(ns_item, self._sel(b"separatorItem")))
         add_item("Quit", b"onQuit:")
 
@@ -176,15 +171,6 @@ class MacStatusTray:
                 self._msg_obj(btn, self._sel(b"setToolTip:"), self._nsstr(f"XMUM Attendance — {text}"))
             if symbol:
                 self._apply_symbol(symbol)
-        except Exception:
-            pass
-
-    def set_watch_state(self, enabled: bool) -> None:
-        if not self._active or not self._menu_watch:
-            return
-        try:
-            label = "Watch: ON (Pause)" if enabled else "Watch: OFF (Enable)"
-            self._msg_obj(self._menu_watch, self._sel(b"setTitle:"), self._nsstr(label))
         except Exception:
             pass
 
