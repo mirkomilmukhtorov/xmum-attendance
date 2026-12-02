@@ -743,28 +743,37 @@ class TestAttendance(unittest.TestCase):
             {"courseCode": "C1", "startClassTime": "09:00", "endClassTime": "11:00", "attendanceStatus": "0"},
             {"courseCode": "C2", "startClassTime": "11:00", "endClassTime": "13:00", "attendanceStatus": ""},
         ]
-        d_early, nxt_early = compute_next_poll_delay(schedule, "08:40", active_interval=8.0, idle_interval=300.0)
-        self.assertEqual(d_early, 300.0)
+        d_early, nxt_early = compute_next_poll_delay(schedule, "08:40", active_interval=8.0)
+        self.assertEqual(d_early, 600.0)
         self.assertEqual(nxt_early["courseCode"], "C1")
 
-        d_lead, nxt_lead = compute_next_poll_delay(schedule, "08:50", active_interval=8.0, idle_interval=300.0)
+        d_lead, nxt_lead = compute_next_poll_delay(schedule, "08:50", active_interval=8.0)
         self.assertEqual(d_lead, 8.0)
         self.assertEqual(nxt_lead["courseCode"], "C1")
 
-        # Once C1 is signed in, 10:45 sleeps ~5m toward 10:50, and 10:50 activates 8s for C2!
+        # Once C1 is signed in, 10:47 sleeps 3m toward 10:50, and 10:50 activates 8s for C2!
         schedule[0]["attendanceStatus"] = "1"
-        d_wait_c2, nxt_c2 = compute_next_poll_delay(schedule, "10:47", active_interval=8.0, idle_interval=300.0)
+        d_wait_c2, nxt_c2 = compute_next_poll_delay(schedule, "10:47", active_interval=8.0)
         self.assertEqual(d_wait_c2, 180.0)
         self.assertEqual(nxt_c2["courseCode"], "C2")
 
-        d_lead_c2, nxt_c2_active = compute_next_poll_delay(schedule, "10:50", active_interval=8.0, idle_interval=300.0)
+        d_lead_c2, nxt_c2_active = compute_next_poll_delay(schedule, "10:50", active_interval=8.0)
         self.assertEqual(d_lead_c2, 8.0)
         self.assertEqual(nxt_c2_active["courseCode"], "C2")
 
         schedule[1]["attendanceStatus"] = "1"
-        d_done, nxt_done = compute_next_poll_delay(schedule, "11:30", active_interval=8.0, idle_interval=300.0)
-        self.assertEqual(d_done, 300.0)
+        d_done, nxt_done = compute_next_poll_delay(schedule, "11:30", active_interval=8.0)
+        self.assertEqual(d_done, 10800.0)
         self.assertIsNone(nxt_done)
+
+        c3 = {"courseCode": "C3", "startClassTime": "14:00", "endClassTime": "16:00", "attendanceStatus": ""}
+        d_far, nxt_far = compute_next_poll_delay([c3], "08:00")
+        self.assertEqual(d_far, 3600.0)
+        self.assertEqual(nxt_far["courseCode"], "C3")
+
+        d_night, nxt_night = compute_next_poll_delay([], "22:00")
+        self.assertEqual(d_night, 7500.0)
+        self.assertIsNone(nxt_night)
 
         # Background plist, LaunchAgent enable/disable mock, & PID lockfile
         cmd = build_watch_command(executable="/Applications/Attendance.app/Contents/MacOS/Attendance", frozen=True)
@@ -773,6 +782,8 @@ class TestAttendance(unittest.TestCase):
         plist_xml = build_macos_plist(cmd, Path("/tmp/watch.log"))
         self.assertIn("com.xmum.attendance.watch", plist_xml)
         self.assertIn("<string>--watch</string>", plist_xml)
+        self.assertIn("<key>SuccessfulExit</key>", plist_xml)
+        self.assertIn("<key>ThrottleInterval</key>", plist_xml)
 
         with tempfile.TemporaryDirectory() as tmp:
             plist_file = Path(tmp) / "com.xmum.attendance.watch.plist"
@@ -972,7 +983,6 @@ class TestAttendance(unittest.TestCase):
             check_fn=failing_auth,
             on_error=lambda exc: auth_errors.append(exc),
             active_interval=0.01,
-            idle_interval=0.01,
         )
         watcher_auth.start()
         watcher_auth._thread.join(timeout=2.0)
@@ -995,13 +1005,13 @@ class TestAttendance(unittest.TestCase):
             "ok",
             check_fn=flaky_portal,
             active_interval=0.01,
-            idle_interval=0.01,
+            error_backoff=(0.01,),
+            wake_check_interval=0.01,
         )
-        watcher_net._stop_event.wait = lambda _sec=None: stop_after_two.is_set()
         watcher_net.start()
         self.assertTrue(stop_after_two.wait(timeout=2.0))
         watcher_net.stop()
-        watcher_net._thread.join(timeout=2.0)
+        watcher_net.join(timeout=2.0)
         self.assertGreaterEqual(len(portal_calls), 2)
 
     def test_gui_auth_error_update_credentials_and_screen_variations(self):
@@ -1557,6 +1567,69 @@ class TestAttendance(unittest.TestCase):
             click_button(root, "Close")
 
         run_gui_scenario(store_3, checkin_3, fetch_date_1, driver_3)
+
+    def test_watcher_wall_clock_sleep_and_error_backoff(self):
+        # Wall-clock lid-close recovery: a jump in wall time exits _sleep_until on next slice
+        clock = {"t": 1000.0}
+        waits = []
+        w = AttendanceWatcher(
+            "CST2309001",
+            "ok",
+            check_fn=lambda *_a, **_kw: {"status": "status_only", "classes": []},
+            time_fn=lambda: clock["t"],
+            wake_check_interval=60.0,
+        )
+
+        def fake_wait(timeout=None):
+            waits.append(timeout)
+            if len(waits) == 1:
+                clock["t"] += 4 * 3600
+            else:
+                clock["t"] += timeout
+            return False
+
+        w._stop_event.wait = fake_wait
+        w._sleep_until(1000.0 + 3 * 3600)
+        self.assertEqual(waits, [60.0])
+
+        # Normal slicing splits deadline into wake_check_interval chunks + remainder
+        clock["t"] = 0.0
+        waits.clear()
+
+        def fake_wait_normal(timeout=None):
+            waits.append(timeout)
+            clock["t"] += timeout
+            return False
+
+        w._stop_event.wait = fake_wait_normal
+        w._sleep_until(150.0)
+        self.assertEqual(waits, [60.0, 60.0, 30.0])
+
+        # Error backoff outside active class window: 20 -> 60 -> 300 -> 900 -> 1800 -> 1800
+        w_out = AttendanceWatcher(
+            "CST2309001",
+            "ok",
+            now_fn=lambda: ("2026-12-02", "10:00", 2026, 12),
+        )
+        w_out._last_classes = []
+        delays_out = []
+        for n in range(1, 7):
+            w_out._consecutive_errors = n
+            delays_out.append(w_out._next_error_delay())
+        self.assertEqual(delays_out, [20.0, 60.0, 300.0, 900.0, 1800.0, 1800.0])
+
+        # Error backoff inside active class window caps at active_error_cap (60s)
+        w_in = AttendanceWatcher(
+            "CST2309001",
+            "ok",
+            now_fn=lambda: ("2026-12-02", "14:05", 2026, 12),
+        )
+        w_in._last_classes = [{"courseCode": "C", "startClassTime": "14:00", "endClassTime": "16:00", "attendanceStatus": ""}]
+        delays_in = []
+        for n in range(1, 4):
+            w_in._consecutive_errors = n
+            delays_in.append(w_in._next_error_delay())
+        self.assertEqual(delays_in, [20.0, 60.0, 60.0])
 
 
 if __name__ == "__main__":

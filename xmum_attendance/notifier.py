@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .client import (
@@ -111,16 +112,18 @@ def compute_next_poll_delay(
     *,
     lead_minutes: int = 10,
     active_interval: float = 8.0,
-    idle_interval: float = 300.0,
+    resync_interval: float = 3600.0,
+    day_done_interval: float = 10800.0,
+    rollover_offset_minutes: int = 5,
 ) -> Tuple[float, Optional[Dict[str, Any]]]:
-    """Compute adaptive poll interval so back-to-back classes are checked fast from start-10m."""
+    """Compute adaptive poll interval: 8s inside [start-10m, end], otherwise sleep until next start-10m (hourly resync) or overnight."""
     for c in classes or []:
         if is_open_for_student(c):
             return float(active_interval), c
 
     now_m = _hhmm_to_minutes(now_hhmm)
     if now_m is None:
-        return float(idle_interval), None
+        return float(resync_interval), None
 
     unsigned = [
         c for c in (classes or [])
@@ -145,13 +148,14 @@ def compute_next_poll_delay(
         next_candidates.sort(key=lambda item: item[0])
         wake_m, next_cls = next_candidates[0]
         secs_until = max(float(active_interval), float((wake_m - now_m) * 60))
-        return min(float(idle_interval), secs_until), next_cls
+        return min(float(resync_interval), secs_until), next_cls
 
-    return float(idle_interval), None
+    secs_to_rollover = ((24 * 60 - now_m) + int(rollover_offset_minutes)) * 60
+    return min(float(day_done_interval), max(float(active_interval), float(secs_to_rollover))), None
 
 
 class AttendanceWatcher:
-    """Polls today's schedule in read-only mode (fast 8s near/during class, rolls to next class)."""
+    """Polls today's schedule in read-only mode (8s near/during class, sleeps until 10 min before next class otherwise)."""
 
     def __init__(
         self,
@@ -162,11 +166,16 @@ class AttendanceWatcher:
         on_status_update: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_error: Optional[Callable[[Exception], None]] = None,
         active_interval: float = 8.0,
-        idle_interval: float = 300.0,
+        resync_interval: float = 3600.0,
+        day_done_interval: float = 10800.0,
+        error_backoff: Tuple[float, ...] = (20.0, 60.0, 300.0, 900.0, 1800.0),
+        active_error_cap: float = 60.0,
+        wake_check_interval: float = 60.0,
         lead_minutes: int = 10,
         check_fn: Optional[Callable[..., Dict[str, Any]]] = None,
         notify_fn: Callable[[str, str], bool] = send_notification,
         now_fn: Callable[[], Tuple[str, str, int, int]] = get_kl_now,
+        time_fn: Callable[[], float] = time.time,
     ) -> None:
         self.username = username
         self.password = password
@@ -174,17 +183,24 @@ class AttendanceWatcher:
         self.on_status_update = on_status_update
         self.on_error = on_error
         self.active_interval = float(active_interval)
-        self.idle_interval = float(idle_interval)
+        self.resync_interval = float(resync_interval)
+        self.day_done_interval = float(day_done_interval)
+        self.error_backoff = tuple(float(x) for x in error_backoff) or (20.0,)
+        self.active_error_cap = float(active_error_cap)
+        self.wake_check_interval = max(0.01, float(wake_check_interval))
         self.lead_minutes = int(lead_minutes)
         self.check_fn = check_fn
         self.notify_fn = notify_fn
         self.now_fn = now_fn
+        self.time_fn = time_fn
 
         self.notified_keys: Set[str] = set()
         self._last_date: str = ""
         self._session: Optional[Dict[str, Any]] = None
         self._semester_id: Optional[str] = None
-        self._last_delay: float = self.idle_interval
+        self._last_classes: List[Dict[str, Any]] = []
+        self._consecutive_errors: int = 0
+        self._last_delay: float = self.resync_interval
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -212,6 +228,7 @@ class AttendanceWatcher:
             self._semester_id = outcome.get("semester_id")
 
         classes: List[Dict[str, Any]] = list(outcome.get("classes") or [])
+        self._last_classes = classes
         date_iso = str(outcome.get("date_iso") or date_now)
 
         open_list = [c for c in classes if is_open_for_student(c)]
@@ -241,17 +258,52 @@ class AttendanceWatcher:
             now_hhmm,
             lead_minutes=self.lead_minutes,
             active_interval=self.active_interval,
-            idle_interval=self.idle_interval,
+            resync_interval=self.resync_interval,
+            day_done_interval=self.day_done_interval,
         )
         self._last_delay = delay
         near = bool(open_list) or is_near_class_window(classes, now_hhmm, lead_minutes=self.lead_minutes)
         return outcome, newly_opened, near
 
+    def _next_error_delay(self) -> float:
+        idx = max(0, min(self._consecutive_errors, len(self.error_backoff)) - 1)
+        delay = self.error_backoff[idx]
+        if self._last_classes:
+            try:
+                _, now_hhmm, _, _ = self.now_fn()
+                d, _ = compute_next_poll_delay(
+                    self._last_classes,
+                    now_hhmm,
+                    lead_minutes=self.lead_minutes,
+                    active_interval=self.active_interval,
+                    resync_interval=self.resync_interval,
+                    day_done_interval=self.day_done_interval,
+                )
+                if d <= self.active_interval:
+                    delay = min(delay, self.active_error_cap)
+            except Exception:
+                pass
+        return float(delay)
+
+    def _sleep_until(self, deadline: float) -> None:
+        """Wait in short slices against wall-clock time so Mac sleep (paused monotonic timers) can't delay wakeups."""
+        while not self._stop_event.is_set():
+            remaining = deadline - self.time_fn()
+            if remaining <= 0:
+                return
+            if self._stop_event.wait(min(remaining, self.wake_check_interval)):
+                return
+
+    def join(self, timeout: Optional[float] = None) -> None:
+        t = self._thread
+        if t is not None:
+            t.join(timeout)
+
     def _loop(self) -> None:
         while not self._stop_event.is_set():
-            wait_sec = self.idle_interval
             try:
                 self.poll_once()
+                self._consecutive_errors = 0
                 wait_sec = self._last_delay
             except AuthError as exc:
                 self._session = None
@@ -261,10 +313,11 @@ class AttendanceWatcher:
                 break
             except Exception as exc:
                 self._session = None
+                self._consecutive_errors += 1
                 if self.on_error is not None:
                     self.on_error(exc)
-                wait_sec = max(self.active_interval, 20.0)
-            self._stop_event.wait(wait_sec)
+                wait_sec = self._next_error_delay()
+            self._sleep_until(self.time_fn() + wait_sec)
 
     def start(self) -> None:
         if self.is_running():

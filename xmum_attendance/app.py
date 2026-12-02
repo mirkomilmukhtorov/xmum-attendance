@@ -249,7 +249,7 @@ def run_cli(args: argparse.Namespace) -> int:
         watcher.start()
         try:
             while watcher.is_running():
-                time.sleep(1.0)
+                watcher.join(timeout=60.0)
         except KeyboardInterrupt:
             _safe_print("\nStopped watching.")
         finally:
