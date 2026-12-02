@@ -2,8 +2,13 @@
 from __future__ import annotations
 
 import ctypes
+import itertools
+import queue
 import sys
+import threading
 from typing import Any, Callable, List, Optional
+
+_TARGET_COUNTER = itertools.count(1)
 
 
 class MacStatusTray:
@@ -24,6 +29,9 @@ class MacStatusTray:
         self._status_item: Any = None
         self._menu_status: Any = None
         self._current_symbol: str = ""
+        self._dispatch_queue: queue.SimpleQueue[Optional[Callable[[], None]]] = queue.SimpleQueue()
+        self._stop_dispatch = threading.Event()
+        self._dispatch_thread: Optional[threading.Thread] = None
 
         if sys.platform != "darwin":
             return
@@ -45,18 +53,36 @@ class MacStatusTray:
             objc.objc_registerClassPair.argtypes = [ctypes.c_void_p]
 
             self._objc = objc
-            self._msg_void = ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-            self._msg_cstr = ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p)(("objc_msgSend", objc))
-            self._msg_obj = ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-            self._msg_obj2 = ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-            self._msg_obj3 = ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-            self._msg_dbl = ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_double)(("objc_msgSend", objc))
-            self._msg_bool = ctypes.PYFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool)(("objc_msgSend", objc))
+            self._msg_void = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+            self._msg_cstr = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p)(("objc_msgSend", objc))
+            self._msg_obj = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+            self._msg_obj2 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+            self._msg_obj3 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+            self._msg_dbl = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_double)(("objc_msgSend", objc))
+            self._msg_bool = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool)(("objc_msgSend", objc))
 
             self._setup(on_open=on_open, on_checkin=on_checkin, on_quit=on_quit)
+            self._start_dispatcher()
             self._active = True
         except Exception:
             self._active = False
+
+    def _start_dispatcher(self) -> None:
+        if self._dispatch_thread is not None and self._dispatch_thread.is_alive():
+            return
+        self._stop_dispatch.clear()
+        self._dispatch_thread = threading.Thread(target=self._dispatch_loop, daemon=True)
+        self._dispatch_thread.start()
+
+    def _dispatch_loop(self) -> None:
+        while not self._stop_dispatch.is_set():
+            fn = self._dispatch_queue.get()
+            if fn is None or self._stop_dispatch.is_set():
+                break
+            try:
+                self._root.after(0, fn)
+            except Exception:
+                pass
 
     def _sel(self, name: bytes) -> Any:
         return self._objc.sel_registerName(name)
@@ -66,11 +92,11 @@ class MacStatusTray:
         return self._msg_cstr(cls, self._sel(b"stringWithUTF8String:"), str(text).encode("utf-8"))
 
     def _dispatch(self, fn: Callable[[], None]) -> None:
-        try:
-            if self._root.winfo_exists():
-                self._root.after(0, fn)
-        except Exception:
-            pass
+        # Never call _root.after() directly inside a Cocoa CFUNCTYPE callback triggered during
+        # Tcl_DoOneEvent: re-entering _tkinter clears self->tcl_tstate and causes PyEval_RestoreThread(NULL) SIGABRT.
+        if not self._active or self._stop_dispatch.is_set():
+            return
+        self._dispatch_queue.put(fn)
 
     def _apply_symbol(self, symbol_name: str) -> None:
         if not self._status_item or symbol_name == self._current_symbol:
@@ -110,7 +136,7 @@ class MacStatusTray:
         if btn:
             self._msg_obj(btn, self._sel(b"setToolTip:"), self._nsstr("XMUM Attendance"))
 
-        cls_name = f"XMUMAttendanceStatusTarget_{id(self):x}".encode("ascii")
+        cls_name = f"XMUMAttendanceStatusTarget_{next(_TARGET_COUNTER)}".encode("ascii")
         cls = self._objc.objc_getClass(cls_name)
         cb_type = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
         actions = {
@@ -175,13 +201,18 @@ class MacStatusTray:
             pass
 
     def destroy(self) -> None:
+        self._stop_dispatch.set()
+        self._dispatch_queue.put(None)
         if not self._active:
             return
         self._active = False
         try:
+            if self._status_item:
+                self._msg_obj(self._status_item, self._sel(b"setMenu:"), None)
             if self._status_bar and self._status_item:
                 self._msg_obj(self._status_bar, self._sel(b"removeStatusItem:"), self._status_item)
         except Exception:
             pass
         self._status_item = None
-        self._refs.clear()
+        if self._dispatch_thread is not None and self._dispatch_thread.is_alive():
+            self._dispatch_thread.join(timeout=0.5)

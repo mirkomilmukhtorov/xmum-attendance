@@ -908,6 +908,35 @@ class TestAttendance(unittest.TestCase):
             tray.set_status("Test")
             tray.destroy()
 
+        # Tray _dispatch never invokes root.after synchronously on the callback stack
+        called_from_threads = []
+        scheduled = threading.Event()
+        caller_tid = threading.get_ident()
+
+        class FakeTrayRoot:
+            def after(self, delay, fn):
+                called_from_threads.append((threading.get_ident(), delay, fn))
+                scheduled.set()
+
+        with mock.patch("xmum_attendance.tray_macos.sys.platform", "linux"):
+            tray_disp = MacStatusTray(
+                FakeTrayRoot(),
+                on_open=lambda: None,
+                on_checkin=lambda: None,
+                on_quit=lambda: None,
+            )
+            tray_disp._active = True
+            tray_disp._start_dispatcher()
+            marker = lambda: None
+            tray_disp._dispatch(marker)
+            # Must not call root.after synchronously on caller thread
+            self.assertEqual(called_from_threads, [])
+            self.assertTrue(scheduled.wait(timeout=2.0))
+            self.assertEqual(len(called_from_threads), 1)
+            self.assertNotEqual(called_from_threads[0][0], caller_tid)
+            self.assertIs(called_from_threads[0][2], marker)
+            tray_disp.destroy()
+
     def test_cas_auth_error_variants_and_watcher_stops_on_auth_error(self):
         cases = [
             ({"data": {"code": "PASSERROR"}}, "PASSERROR", "password"),
