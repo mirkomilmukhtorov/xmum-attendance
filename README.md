@@ -19,7 +19,7 @@ This app runs **directly on your own laptop or phone** in the classroom:
 - **Auto-switches & refreshes Campus Wi-Fi (`Student` / `Student-5G`)** (Windows 10/11 & macOS, Per-Monitor HiDPI on Win 10/11) before signing in, dropping sticky corridor APs so your laptop locks onto the classroom AP once seated.
 - **Yesterday / Today / Tomorrow Schedule View:** Browse past attendance, today's live slots, and tomorrow's upcoming classes & rooms directly inside the app (or via `--date tomorrow`).
 - **True Background Alerts (`Watch: ON` + `Hide & Watch`):** Checks every 8 seconds starting **10 minutes before each class** (and seamlessly rolls over across back-to-back classes) via a background macOS LaunchAgent / Windows startup task — firing a desktop notification even when the window is hidden or closed, without blindly auto-submitting from a corridor.
-- **Saves your CAS login once** securely outside the app bundle (**Windows DPAPI** in `%APPDATA%\XMUM-Attendance\`, **iOS Keychain** on iPhone, `chmod 600` in `~/.xmum-attendance.env` on macOS/Android) — **100% preserved across every app update**.
+- **Saves your CAS login once** securely outside the app bundle (**Windows DPAPI** in `%APPDATA%\XMUM-Attendance\`, **macOS Keychain** via `security`, **iOS Keychain** on iPhone, `chmod 600` in `~/.xmum-attendance.env` on Android/Linux) — **100% preserved across every app update**.
 - **Signs in & verifies** that `acad.xmu.edu.my` actually recorded your attendance (with a PIN prompt if your lecturer sets one).
 
 > **Important:** This tool only works when you are **physically in the classroom** connected to XMUM Campus Wi-Fi (`Student` / `Student-5G`). It does not spoof IPs or locations.
@@ -90,8 +90,8 @@ python3 app_entry.py --cli --reset            # Clear saved credentials
 
 - **Credentials never leave your device** except to authenticate directly with `https://cas.xmu.edu.my/lyuapServer/v1/tickets` over HTTPS (using XMUM CAS's public RSA encryption).
   - **Windows:** Password encrypted per-user with Windows DPAPI (`CryptProtectData`).
-  - **iOS:** Stored in Apple **iOS Keychain**.
-  - **macOS / Android:** Stored locally in `~/.xmum-attendance.env` with `chmod 600`.
+  - **macOS / iOS:** Stored locally in Apple **Keychain** (`xmum-attendance` on macOS; iOS Keychain on iPhone).
+  - **Android / Linux:** Stored locally in `~/.xmum-attendance.env` with `chmod 600`.
 - **Optional Community Room-AP Registry (`https://xmum-ap.149-118-48-80.sslip.io`):**
   - After a verified classroom sign-in, if **Sync APs** is enabled (default ON in GUI; disable anytime via the **Sync APs** checkbox or `--no-ap-sync`), the app shares **only** the anonymous classroom name, Wi-Fi AP BSSID, SSID/band, and signal % (`{roomName, bssid, ssid, band, signalPct}`) — **never** your Student ID, password, or identity.
   - When **Watch: ON** detects open attendance, it checks whether your laptop is on the classroom's mapped AP or needs a Wi-Fi AP refresh once seated. *(Note: macOS Sonoma/Sequoia hides BSSIDs unless Location Services access is granted, so Windows 10/11 contributes most room APs.)*

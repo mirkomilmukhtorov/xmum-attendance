@@ -477,11 +477,12 @@ def run_attendance_checkin(
     session: Optional[Dict[str, Any]] = None,
     semester_id: Optional[str] = None,
     date_iso: Optional[str] = None,
+    prefetched: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Authenticate, check attendance for date_iso (default today), sign in if open, and verify confirmation."""
     today_iso, time_hhmm, _, _ = get_kl_now(now)
     target_date = date_iso or today_iso
-    fetched = fetch_classes_for_date(
+    fetched = prefetched or fetch_classes_for_date(
         username,
         password,
         date_iso=target_date,
@@ -490,6 +491,7 @@ def run_attendance_checkin(
         login_fn=login_fn,
         now=now,
     )
+    target_date = fetched.get("date_iso") or target_date
     sess = fetched["session"]
     sem = fetched["semester_id"]
     classes = fetched["classes"]

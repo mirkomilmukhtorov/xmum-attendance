@@ -6,9 +6,15 @@ import ctypes
 import ctypes.wintypes
 import json
 import os
+import re
+import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
+
+KEYCHAIN_SERVICE = "xmum-attendance"
+_KEYCHAIN_B64_PREFIX = "xmum-b64:"
+_ACCT_RE = re.compile(r'"acct"<blob>="([^"]+)"')
 
 
 class _DataBlob(ctypes.Structure):
@@ -76,6 +82,82 @@ def _parse_env_file(path: Path) -> Dict[str, str]:
     return out
 
 
+def _default_security_run(args: list[str], stdin_text: Optional[str] = None) -> tuple[int, str, str]:
+    proc = subprocess.run(
+        ["security", *args],
+        input=stdin_text,
+        capture_output=True,
+        text=True,
+        timeout=8,
+    )
+    return int(proc.returncode), proc.stdout or "", proc.stderr or ""
+
+
+def _encode_keychain_secret(password: str) -> str:
+    b64 = base64.b64encode(password.encode("utf-8")).decode("ascii")
+    return f"{_KEYCHAIN_B64_PREFIX}{b64}"
+
+
+def _decode_keychain_secret(raw: str) -> str:
+    val = str(raw or "").rstrip("\r\n")
+    if val.startswith(_KEYCHAIN_B64_PREFIX):
+        payload = val[len(_KEYCHAIN_B64_PREFIX) :]
+        return base64.b64decode(payload.encode("ascii")).decode("utf-8")
+    return val
+
+
+def _keychain_delete(
+    service: str = KEYCHAIN_SERVICE,
+    run_fn: Optional[Callable[..., tuple[int, str, str]]] = None,
+) -> None:
+    runner = run_fn or _default_security_run
+    for _ in range(5):
+        rc, _, _ = runner(["delete-generic-password", "-s", service], None)
+        if rc != 0:
+            break
+
+
+def _keychain_save(
+    username: str,
+    password: str,
+    service: str = KEYCHAIN_SERVICE,
+    run_fn: Optional[Callable[..., tuple[int, str, str]]] = None,
+) -> bool:
+    runner = run_fn or _default_security_run
+    _keychain_delete(service=service, run_fn=runner)
+    encoded = _encode_keychain_secret(password)
+    hex_secret = encoded.encode("utf-8").hex()
+    stdin_cmd = f"add-generic-password -U -a {json.dumps(username)} -s {json.dumps(service)} -X {hex_secret}\n"
+    rc, _, _ = runner(["-i"], stdin_cmd)
+    if rc != 0:
+        return False
+    # `security -i` returns 0 even if an inner command fails; verify round-trip before returning True.
+    ku, kp = _keychain_load(service=service, run_fn=runner)
+    return ku == username.strip().upper() and kp == password
+
+
+def _keychain_load(
+    service: str = KEYCHAIN_SERVICE,
+    run_fn: Optional[Callable[..., tuple[int, str, str]]] = None,
+) -> Tuple[str, str]:
+    runner = run_fn or _default_security_run
+    rc_meta, meta_out, _ = runner(["find-generic-password", "-s", service], None)
+    if rc_meta != 0:
+        return "", ""
+    m = _ACCT_RE.search(meta_out or "")
+    if not m:
+        return "", ""
+    username = m.group(1).strip().upper()
+    rc_pw, pw_out, _ = runner(["find-generic-password", "-s", service, "-a", username, "-w"], None)
+    if rc_pw != 0:
+        return "", ""
+    try:
+        password = _decode_keychain_secret(pw_out)
+    except Exception:
+        return "", ""
+    return (username, password) if (username and password) else ("", "")
+
+
 def save_credentials(
     username: str,
     password: str,
@@ -83,6 +165,8 @@ def save_credentials(
     platform: Optional[str] = None,
     win_path: Optional[Path] = None,
     posix_path: Optional[Path] = None,
+    use_keychain: Optional[bool] = None,
+    security_run_fn: Optional[Callable[..., tuple[int, str, str]]] = None,
 ) -> Path:
     plat = platform or sys.platform
     clean_u = str(username or "").strip().upper()
@@ -96,6 +180,20 @@ def save_credentials(
         payload = {"username": clean_u, "password_dpapi": _dpapi_protect(clean_p)}
         target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         return target
+
+    should_use_kc = (posix_path is None) if use_keychain is None else bool(use_keychain)
+    if plat == "darwin" and should_use_kc:
+        try:
+            if _keychain_save(clean_u, clean_p, run_fn=security_run_fn):
+                legacy = posix_path or default_posix_cred_path()
+                try:
+                    if legacy.is_file():
+                        legacy.unlink()
+                except Exception:
+                    pass
+                return Path(f"keychain://{KEYCHAIN_SERVICE}")
+        except Exception:
+            pass
 
     target = posix_path or default_posix_cred_path()
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -118,6 +216,8 @@ def load_credentials(
     platform: Optional[str] = None,
     win_path: Optional[Path] = None,
     posix_path: Optional[Path] = None,
+    use_keychain: Optional[bool] = None,
+    security_run_fn: Optional[Callable[..., tuple[int, str, str]]] = None,
 ) -> Tuple[str, str]:
     env_map = env if env is not None else os.environ
     env_u = str(env_map.get("XMUM_USERNAME") or "").strip().upper()
@@ -138,11 +238,30 @@ def load_credentials(
             except Exception:
                 pass
 
+    should_use_kc = (posix_path is None) if use_keychain is None else bool(use_keychain)
+    if plat == "darwin" and should_use_kc:
+        try:
+            ku, kp = _keychain_load(run_fn=security_run_fn)
+            if ku and kp:
+                return ku, kp
+        except Exception:
+            pass
+
     p_target = posix_path or default_posix_cred_path()
     parsed = _parse_env_file(p_target)
     u = str(parsed.get("XMUM_USERNAME") or "").strip().upper()
     p = str(parsed.get("XMUM_CAS_PASSWORD") or parsed.get("XMUM_PASSWORD") or "").strip()
     if u and p:
+        if plat == "darwin" and should_use_kc:
+            try:
+                if _keychain_save(u, p, run_fn=security_run_fn):
+                    try:
+                        if p_target.is_file():
+                            p_target.unlink()
+                    except Exception:
+                        pass
+            except Exception:
+                pass
         return u, p
 
     return "", ""
@@ -153,8 +272,16 @@ def clear_credentials(
     platform: Optional[str] = None,
     win_path: Optional[Path] = None,
     posix_path: Optional[Path] = None,
+    use_keychain: Optional[bool] = None,
+    security_run_fn: Optional[Callable[..., tuple[int, str, str]]] = None,
 ) -> None:
     plat = platform or sys.platform
+    should_use_kc = (posix_path is None) if use_keychain is None else bool(use_keychain)
+    if plat == "darwin" and should_use_kc:
+        try:
+            _keychain_delete(run_fn=security_run_fn)
+        except Exception:
+            pass
     targets = [posix_path or default_posix_cred_path()]
     if plat == "win32":
         targets.append(win_path or default_windows_cred_path())

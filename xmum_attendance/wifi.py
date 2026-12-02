@@ -245,3 +245,49 @@ def ensure_campus_wifi(
         return out_res
     except Exception as exc:
         return {"switched": False, "ssid": target_ssid, "on_campus": False, "error": str(exc)}
+
+
+def should_skip_wifi_refresh(
+    classes: List[Dict[str, Any]],
+    *,
+    sync_enabled: bool = True,
+    check_ap_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    lookup_fn: Callable[[str], str] = _default_lookup,
+    run_fn: Callable[[List[str]], tuple[int, str, str]] = _default_run,
+    platform: Optional[str] = None,
+) -> tuple[bool, str]:
+    """Return ``(skip, reason)`` when already on campus Wi-Fi & classroom AP (or nothing open)."""
+    host_ip = lookup_fn(CAMPUS_HOST)
+    if not is_campus_ip(host_ip):
+        return False, ""
+
+    plat = platform or sys.platform
+    if plat == "darwin":
+        try:
+            _, ports_out, _ = run_fn(["networksetup", "-listallhardwareports"])
+            dev = parse_macos_wifi_device(ports_out)
+            iface_ip = _macos_iface_ip(dev, run_fn)
+            if iface_ip is not None and not is_campus_ip(iface_ip):
+                return False, ""
+        except Exception:
+            pass
+
+    from .client import is_open_for_student
+
+    open_classes = [c for c in (classes or []) if is_open_for_student(c)]
+    if not open_classes:
+        return True, "No open class needing Wi-Fi refresh"
+
+    if check_ap_fn is not None:
+        for cls in open_classes:
+            room = str(cls.get("roomName") or "").strip()
+            if not room:
+                continue
+            try:
+                res = check_ap_fn(room, sync_enabled=sync_enabled)
+                if res.get("status") == "matched":
+                    return True, f"Already on classroom AP ({room})"
+            except Exception:
+                pass
+
+    return False, ""

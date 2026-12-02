@@ -36,10 +36,11 @@ from .credentials import (
     save_credentials,
     save_prefs,
 )
-from .notifier import AttendanceWatcher
+from .notifier import AttendanceWatcher, send_notification
 from .room_ap import check_room_ap_match, get_current_wifi_info, report_verified_room_ap
+from .tray_macos import MacStatusTray
 from .updater import apply_update, check_for_update
-from .wifi import ensure_campus_wifi
+from .wifi import ensure_campus_wifi, should_skip_wifi_refresh
 
 # Explicit light palette so macOS Dark Mode / Aqua defaults never bleed through.
 PALETTE = {
@@ -137,6 +138,64 @@ def _checkin_with_retry(
     raise AssertionError("unreachable")
 
 
+def _prepare_campus_connection(
+    username: str,
+    password: str,
+    *,
+    do_refresh: bool,
+    sync_on: bool,
+    session: Optional[Dict[str, Any]] = None,
+    semester_id: Optional[str] = None,
+    on_detail: Optional[Callable[[str], None]] = None,
+    on_status: Optional[Callable[[str], None]] = None,
+) -> tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    """Ensure campus Wi-Fi, skipping the Wi-Fi drop if already on the right classroom AP."""
+    wifi = ensure_campus_wifi(force_refresh=False)
+    prefetched: Optional[Dict[str, Any]] = None
+
+    if wifi.get("already_on_campus") and do_refresh:
+        if on_detail:
+            on_detail("Connected to campus network — checking classroom AP...")
+        try:
+            prefetched = _checkin_with_retry(
+                attempts=2,
+                username=username,
+                password=password,
+                status_only=True,
+                session=session,
+                semester_id=semester_id,
+            )
+            skip, reason = should_skip_wifi_refresh(
+                prefetched.get("classes") or [],
+                sync_enabled=sync_on,
+                check_ap_fn=check_room_ap_match,
+            )
+            if skip:
+                if on_detail and reason:
+                    on_detail(reason)
+                return wifi, prefetched
+        except AuthError:
+            raise
+        except Exception:
+            prefetched = None
+
+    if do_refresh or not wifi.get("already_on_campus"):
+        if do_refresh and on_status:
+            on_status("Refreshing campus Wi-Fi AP...")
+        wifi = ensure_campus_wifi(force_refresh=do_refresh)
+        if on_detail:
+            if wifi.get("switched") and wifi.get("on_campus"):
+                verb = "Refreshed Wi-Fi AP on" if wifi.get("refreshed") else "Switched Wi-Fi to"
+                on_detail(f"{verb} {wifi.get('ssid')}")
+            elif not wifi.get("skipped") and not wifi.get("on_campus"):
+                on_detail("Campus Wi-Fi still connecting — checking portal...")
+        return wifi, None
+
+    if on_detail and wifi.get("already_on_campus"):
+        on_detail("Connected to campus network")
+    return wifi, None
+
+
 def run_cli(args: argparse.Namespace) -> int:
     if args.reset:
         clear_credentials()
@@ -188,18 +247,26 @@ def run_cli(args: argparse.Namespace) -> int:
         return 2
 
     status_mode = bool(args.status or target_date)
+    prefetched: Optional[Dict[str, Any]] = None
 
     if not args.no_wifi_switch and not status_mode:
         prefs = load_prefs()
         do_refresh = (not args.no_wifi_refresh) and bool(prefs.get("refresh_wifi", True))
-        _safe_print("Refreshing campus Wi-Fi AP..." if do_refresh else "Checking campus Wi-Fi...")
-        wifi = ensure_campus_wifi(force_refresh=do_refresh)
-        if wifi.get("already_on_campus"):
-            _safe_print(f"Connected to campus network ({wifi.get('address')}).")
-        elif wifi.get("switched") and wifi.get("on_campus"):
-            verb = "Refreshed Wi-Fi AP on" if wifi.get("refreshed") else "Switched Wi-Fi to"
-            _safe_print(f"{verb} {wifi.get('ssid')} ({wifi.get('address')}).")
-        elif wifi.get("switched"):
+        sync_on = (not args.no_ap_sync) and bool(prefs.get("sync_room_ap", True))
+        _safe_print("Checking campus Wi-Fi...")
+        try:
+            wifi, prefetched = _prepare_campus_connection(
+                username,
+                password,
+                do_refresh=do_refresh,
+                sync_on=sync_on,
+                on_status=lambda m: _safe_print(m),
+                on_detail=lambda m: _safe_print(m),
+            )
+        except AuthError as exc:
+            _safe_print(f"Error: {exc}", err=True)
+            return 3
+        if wifi.get("switched") and not wifi.get("on_campus"):
             _safe_print(f"Switched to {wifi.get('ssid')}, waiting for campus network...")
         elif wifi.get("error"):
             _safe_print(f"Wi-Fi note: {wifi.get('error')}")
@@ -213,6 +280,7 @@ def run_cli(args: argparse.Namespace) -> int:
             code=args.code or "",
             status_only=status_mode,
             date_iso=target_date,
+            prefetched=prefetched,
         )
     except AuthError as exc:
         _safe_print(f"Error: {exc}", err=True)
@@ -640,12 +708,18 @@ def run_gui(args: argparse.Namespace) -> int:
             super().__init__(parent, width=bw, height=bh, bg=C["SURFACE"], highlightthickness=0, bd=0)
             self._bar_w = bw
             self._bar_h = bh
+            self._pill_w = max(60, bw // 3)
             self._pos = 0.0
             self._dir = 1
             self._running = False
             self._after_id: Optional[str] = None
+            r = max(3, bh // 2)
+            draw_round_rect(self, 0, 0, bw - 1, bh - 1, r, fill="#E5ECE8", outline="")
+            self._pill_id = draw_round_rect(self, 0, 0, self._pill_w, bh - 1, r, fill=C["PRIMARY"], outline="")
 
         def start(self) -> None:
+            if self._running:
+                return
             self._running = True
             self._tick()
 
@@ -661,23 +735,22 @@ def run_gui(args: argparse.Namespace) -> int:
         def _tick(self) -> None:
             if not self._running or not self.winfo_exists():
                 return
-            self.delete("all")
-            r = max(3, self._bar_h // 2)
-            draw_round_rect(self, 0, 0, self._bar_w - 1, self._bar_h - 1, r, fill="#E5ECE8", outline="")
-            pill_w = max(60, self._bar_w // 3)
-            max_x = self._bar_w - pill_w
-            self._pos += self._dir * max(4.0, 5.5 * dpi_scale)
-            if self._pos >= max_x:
-                self._pos = float(max_x)
+            if not self.winfo_ismapped():
+                self._after_id = self.after(150, self._tick)
+                return
+            max_x = max(1, self._bar_w - self._pill_w)
+            nxt = self._pos + self._dir * max(6.0, 8.5 * dpi_scale)
+            if nxt >= max_x:
+                nxt = float(max_x)
                 self._dir = -1
-            elif self._pos <= 0:
-                self._pos = 0.0
+            elif nxt <= 0:
+                nxt = 0.0
                 self._dir = 1
-            draw_round_rect(
-                self, self._pos, 0, self._pos + pill_w, self._bar_h - 1, r,
-                fill=C["PRIMARY"], outline="",
-            )
-            self._after_id = self.after(18, self._tick)
+            dx = nxt - self._pos
+            self._pos = nxt
+            if dx:
+                self.move(self._pill_id, dx, 0)
+            self._after_id = self.after(33, self._tick)
 
     # Window & crisp hero logo
     icon_ico = _resource_path("assets/icon.ico")
@@ -847,6 +920,8 @@ def run_gui(args: argparse.Namespace) -> int:
     schedule_cache: Dict[str, Dict[str, Any]] = {}
     last_today_result: Dict[str, Any] = {}
     active_progress: List[SmoothProgressBar] = []
+    watch_toggle_ui_ref: List[Optional[Callable[[], None]]] = [None]
+    tray_ref: List[Optional[MacStatusTray]] = [None]
 
     def stop_inproc_watcher() -> None:
         w = watcher_ref[0]
@@ -868,7 +943,36 @@ def run_gui(args: argparse.Namespace) -> int:
 
     def on_quit() -> None:
         stop_inproc_watcher()
+        if tray_ref[0] is not None:
+            tray_ref[0].destroy()
+            tray_ref[0] = None
         root.destroy()
+
+    def _toggle_watch_from_tray() -> None:
+        cb = watch_toggle_ui_ref[0]
+        if cb is not None:
+            cb()
+            return
+        new_val = not bool(prefs.get("watch_enabled", False))
+        prefs["watch_enabled"] = new_val
+        save_prefs(prefs)
+        if tray_ref[0] is not None:
+            tray_ref[0].set_watch_state(new_val)
+        if new_val:
+            start_watcher_if_enabled()
+            threading.Thread(target=enable_background_watch, daemon=True).start()
+        else:
+            stop_inproc_watcher()
+            threading.Thread(target=disable_background_watch, daemon=True).start()
+
+    tray_ref[0] = MacStatusTray(
+        root,
+        on_open=restore_window,
+        on_checkin=lambda: (restore_window(), show_status_screen()),
+        on_toggle_watch=_toggle_watch_from_tray,
+        on_quit=on_quit,
+    )
+    tray_ref[0].set_watch_state(bool(prefs.get("watch_enabled", False)))
 
     root.protocol("WM_DELETE_WINDOW", on_quit)
     if sys.platform == "darwin":
@@ -986,7 +1090,10 @@ def run_gui(args: argparse.Namespace) -> int:
             if newly_opened and root.winfo_exists():
                 root.after(0, lambda c=newly_opened[0], a=all_classes: (restore_window(), show_open_alert(c, a)))
 
-        w = AttendanceWatcher(u, p, on_open_classes=on_open)
+        # Avoid duplicate macOS notification banners when the LaunchAgent daemon is also running.
+        from .background import is_background_watch_installed
+        notify_handler = (lambda _t, _m: True) if is_background_watch_installed() else send_notification
+        w = AttendanceWatcher(u, p, on_open_classes=on_open, notify_fn=notify_handler)
         watcher_ref[0] = w
         w.start()
 
@@ -1107,6 +1214,8 @@ def run_gui(args: argparse.Namespace) -> int:
                 btn.set_variant("primary" if new_val else "secondary")
             update_watch_hint(new_val)
             rebuild_footer_buttons(new_val)
+            if tray_ref[0] is not None:
+                tray_ref[0].set_watch_state(new_val)
             if new_val:
                 start_watcher_if_enabled()
                 threading.Thread(target=enable_background_watch, daemon=True).start()
@@ -1114,7 +1223,10 @@ def run_gui(args: argparse.Namespace) -> int:
                 stop_inproc_watcher()
                 threading.Thread(target=disable_background_watch, daemon=True).start()
 
+        watch_toggle_ui_ref[0] = toggle_watch
         watch_on = bool(prefs.get("watch_enabled", False))
+        if tray_ref[0] is not None:
+            tray_ref[0].set_watch_state(watch_on)
         watch_btn = RoundedButton(
             ctrl_row,
             text="Watch: ON" if watch_on else "Watch: OFF",
@@ -1173,7 +1285,13 @@ def run_gui(args: argparse.Namespace) -> int:
                 fg=C["MUTED"], bg=C["SURFACE"], anchor="w",
             ).pack(fill="x", pady=(0, sc(2)))
             render_classes_list(classes, day_key="today", max_rows=3)
+            if tray_ref[0] is not None:
+                code_lbl = course.get("courseCode") or course.get("courseName") or "Class"
+                tray_ref[0].set_status(f"Signed in: {code_lbl}", symbol="checkmark.circle.fill")
             build_controls_and_footer()
+        if tray_ref[0] is not None:
+            code_lbl = course.get("courseCode") or course.get("courseName") or "Class"
+            tray_ref[0].set_status(f"OPEN: {code_lbl} ({room})", symbol="exclamationmark.circle.fill")
             return
 
         date_iso = outcome_data.get("date_iso") or get_kl_now()[0]
@@ -1185,8 +1303,20 @@ def run_gui(args: argparse.Namespace) -> int:
             card, text=f"Today's schedule ({date_iso}) · {username}",
             font=(FONT, 9), fg=C["MUTED"], bg=C["SURFACE"], anchor="w",
         ).pack(fill="x", pady=(sc(2), sc(6)))
-        render_classes_list(outcome_data.get("classes") or [], day_key="today", max_rows=4)
+        today_classes = outcome_data.get("classes") or []
+        render_classes_list(today_classes, day_key="today", max_rows=4)
+        if tray_ref[0] is not None:
+            _, now_hhmm, _, _ = get_kl_now()
+            nxt = next((c for c in today_classes if (c.get("startClassTime") or "") >= now_hhmm and not is_signed_in(c)), None)
+            if nxt:
+                tray_txt = f"Next: {nxt.get('courseCode') or 'Class'} at {nxt.get('startClassTime')}"
+            else:
+                tray_txt = "No open attendance"
+            tray_ref[0].set_status(tray_txt, symbol="checkmark.circle")
         build_controls_and_footer()
+        if tray_ref[0] is not None:
+            code_lbl = course.get("courseCode") or course.get("courseName") or "Class"
+            tray_ref[0].set_status(f"OPEN: {code_lbl} ({room})", symbol="exclamationmark.circle.fill")
 
     def show_schedule_date(day_key: str, *, force_refresh: bool = False) -> None:
         if day_key == "today" and not force_refresh and last_today_result:
@@ -1218,6 +1348,9 @@ def run_gui(args: argparse.Namespace) -> int:
             ).pack(fill="x", pady=(sc(2), sc(6)))
             render_classes_list(cached["classes"], day_key=day_key, max_rows=4)
             build_controls_and_footer()
+        if tray_ref[0] is not None:
+            code_lbl = course.get("courseCode") or course.get("courseName") or "Class"
+            tray_ref[0].set_status(f"OPEN: {code_lbl} ({room})", symbol="exclamationmark.circle.fill")
             return
 
         clear_content()
@@ -1236,6 +1369,9 @@ def run_gui(args: argparse.Namespace) -> int:
         prog.start()
         active_progress.append(prog)
         build_controls_and_footer()
+        if tray_ref[0] is not None:
+            code_lbl = course.get("courseCode") or course.get("courseName") or "Class"
+            tray_ref[0].set_status(f"OPEN: {code_lbl} ({room})", symbol="exclamationmark.circle.fill")
 
         def worker() -> None:
             try:
@@ -1294,6 +1430,11 @@ def run_gui(args: argparse.Namespace) -> int:
             pin_entry.entry.focus_set()
 
         build_controls_and_footer()
+        if tray_ref[0] is not None:
+            code_lbl = course.get("courseCode") or course.get("courseName") or "Class"
+            tray_ref[0].set_status(f"OPEN: {code_lbl} ({room})", symbol="exclamationmark.circle.fill")
+        if tray_ref[0] is not None:
+            tray_ref[0].set_status(headline, symbol="exclamationmark.triangle")
         start_watcher_if_enabled()
 
     def show_open_alert(course: Dict[str, Any], all_classes: Optional[List[Dict[str, Any]]] = None) -> None:
@@ -1360,6 +1501,9 @@ def run_gui(args: argparse.Namespace) -> int:
         ).pack(fill="x")
 
         build_controls_and_footer()
+        if tray_ref[0] is not None:
+            code_lbl = course.get("courseCode") or course.get("courseName") or "Class"
+            tray_ref[0].set_status(f"OPEN: {code_lbl} ({room})", symbol="exclamationmark.circle.fill")
 
     def show_status_screen(pin_code: str = "") -> None:
         clear_content()
@@ -1395,16 +1539,23 @@ def run_gui(args: argparse.Namespace) -> int:
 
         def worker() -> None:
             wifi: Dict[str, Any] = {}
+            prefetched: Optional[Dict[str, Any]] = None
+            sync_on = (not args.no_ap_sync) and bool(prefs.get("sync_room_ap", True))
             try:
                 if not args.no_wifi_switch and not args.status:
-                    wifi = ensure_campus_wifi(force_refresh=do_refresh)
-                    if wifi.get("switched") and wifi.get("on_campus"):
-                        verb = "Refreshed Wi-Fi AP on" if wifi.get("refreshed") else "Switched Wi-Fi to"
-                        root.after(0, lambda s=wifi.get("ssid"), v=verb: detail_var.set(f"{v} {s}"))
-                    elif wifi.get("already_on_campus"):
-                        root.after(0, lambda: detail_var.set("Connected to campus network"))
-                    elif not wifi.get("skipped") and not wifi.get("on_campus"):
-                        root.after(0, lambda: detail_var.set("Campus Wi-Fi still connecting — checking portal..."))
+                    wifi, prefetched = _prepare_campus_connection(
+                        username,
+                        password,
+                        do_refresh=do_refresh,
+                        sync_on=sync_on,
+                        session=session_ref[0],
+                        semester_id=sem_ref[0],
+                        on_detail=lambda msg: root.after(0, lambda m=msg: detail_var.set(m)),
+                        on_status=lambda msg: root.after(0, lambda m=msg: status_var.set(m)),
+                    )
+                    if prefetched:
+                        session_ref[0] = prefetched.get("session") or session_ref[0]
+                        sem_ref[0] = prefetched.get("semester_id") or sem_ref[0]
 
                 root.after(0, lambda: status_var.set(f"Signing in as {username}..."))
                 outcome = _checkin_with_retry(
@@ -1416,6 +1567,7 @@ def run_gui(args: argparse.Namespace) -> int:
                     status_only=args.status,
                     session=session_ref[0],
                     semester_id=sem_ref[0],
+                    prefetched=prefetched,
                 )
                 session_ref[0] = outcome.get("session")
                 sem_ref[0] = outcome.get("semester_id")

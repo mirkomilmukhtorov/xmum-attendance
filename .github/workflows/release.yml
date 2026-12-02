@@ -73,6 +73,23 @@ jobs:
             --add-data "assets/icon-64.png:assets" \
             --collect-data certifi \
             app_entry.py
+          APP_VER=$(python3 -c "import xmum_attendance; print(xmum_attendance.__version__)")
+          PLIST="dist/Attendance.app/Contents/Info.plist"
+          for k_v in \
+            "CFBundleIdentifier:com.xmum.attendance" \
+            "CFBundleName:Attendance" \
+            "CFBundleDisplayName:XMUM Attendance" \
+            "CFBundleShortVersionString:$APP_VER" \
+            "CFBundleVersion:$APP_VER" \
+            "LSMinimumSystemVersion:12.0"; do
+            K="${k_v%%:*}"
+            V="${k_v#*:}"
+            /usr/libexec/PlistBuddy -c "Set :$K $V" "$PLIST" 2>/dev/null || \
+              /usr/libexec/PlistBuddy -c "Add :$K string $V" "$PLIST"
+          done
+          LOC_DESC="Used locally to check which classroom Wi-Fi AP (BSSID) your Mac is connected to before check-in."
+          /usr/libexec/PlistBuddy -c "Set :NSLocationWhenInUseUsageDescription $LOC_DESC" "$PLIST" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Add :NSLocationWhenInUseUsageDescription string $LOC_DESC" "$PLIST"
           codesign --force --deep --sign - "dist/Attendance.app"
           mkdir -p dmg_stage
           cp -R "dist/Attendance.app" dmg_stage/

@@ -109,13 +109,20 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _open_req(opener, url: str, method: str = "GET", headers=None, data: bytes | None = None):
-    req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
-    try:
-        with opener.open(req, timeout=15) as resp:
-            return getattr(resp, "status", 200), resp.read()
-    except urllib.error.HTTPError as err:
-        return err.code, err.read() if err.fp else b""
+def _open_req(opener, url: str, method: str = "GET", headers=None, data: bytes | None = None, retries: int = 3):
+    last_err: Exception | None = None
+    for attempt in range(max(1, retries)):
+        req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+        try:
+            with opener.open(req, timeout=15) as resp:
+                return getattr(resp, "status", 200), resp.read()
+        except urllib.error.HTTPError as err:
+            return err.code, err.read() if err.fp else b""
+        except urllib.error.URLError as err:
+            last_err = err
+            if attempt + 1 < retries:
+                time.sleep(1.5)
+    raise RuntimeError(f"Network error: {getattr(last_err, 'reason', last_err)}")
 
 
 def _status_code(row: dict) -> str:
@@ -124,6 +131,25 @@ def _status_code(row: dict) -> str:
     if a == "1" or s == "1":
         return "1"
     return a if a != "" else s
+
+
+def _to_minutes(hhmm: str) -> int:
+    parts = str(hhmm or "").strip().split(":")
+    if len(parts) < 2:
+        return -1
+    try:
+        return int(parts[0]) * 60 + int(parts[1][:2])
+    except ValueError:
+        return -1
+
+
+def _is_class_active_now(cls: dict, now_hhmm: str) -> bool:
+    now_m = _to_minutes(now_hhmm)
+    start_m = _to_minutes(cls.get("startClassTime") or cls.get("startTime") or "")
+    end_m = _to_minutes(cls.get("endClassTime") or cls.get("endTime") or "")
+    if now_m < 0 or start_m < 0 or end_m < 0:
+        return False
+    return (start_m - 5) <= now_m <= (end_m + 5)
 
 
 def main() -> int:
@@ -172,131 +198,161 @@ def main() -> int:
         }
     ).encode("utf-8")
 
-    st, raw = _open_req(
-        opener,
-        f"{CAS_BASE}/v1/tickets",
-        method="POST",
-        headers={
-            "Content-Type": "application/x-www-form-urlencoded",
-            "X-Requested-With": "XMLHttpRequest",
-            "loginToken": "loginToken",
+    try:
+        st, raw = _open_req(
+            opener,
+            f"{CAS_BASE}/v1/tickets",
+            method="POST",
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "X-Requested-With": "XMLHttpRequest",
+                "loginToken": "loginToken",
+                "User-Agent": DESKTOP_UA,
+            },
+            data=form,
+        )
+        t_json = json.loads(raw.decode("utf-8"))
+        err_code = (t_json.get("data") or {}).get("code") if isinstance(t_json.get("data"), dict) else None
+        if err_code in ("PASSERROR", "NOUSER", "USERLOCK", "USERDISABLED"):
+            msg = "CAS rejected login. Run with --reset to update password."
+            print(msg, file=sys.stderr)
+            termux_notify("XMUM Attendance Error", msg)
+            return 1
+
+        ticket = t_json.get("ticket") or (t_json.get("data") or {}).get("ticket")
+        if not ticket:
+            raise RuntimeError(f"CAS ticket missing (HTTP {st})")
+
+        _open_req(opener, f"{SHIRO_CAS_URL}?ticket={urllib.parse.quote(ticket)}", headers={"User-Agent": DESKTOP_UA})
+        _, info_raw = _open_req(
+            opener,
+            f"{TRY_LOGIN_URL}?_t={int(time.time())}",
+            method="POST",
+            headers={
+                "User-Agent": DESKTOP_UA,
+                "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+                "X-Requested-With": "XMLHttpRequest",
+                "gatewayappid": "ly-cea-mlxyjwxt",
+                "gatewayserviceid": "ly-cea-mlxyjwxt",
+            },
+            data=b"",
+        )
+        info = json.loads(info_raw.decode("utf-8")).get("data") or {}
+        token = ""
+        for c in jar:
+            if c.name == "Authorization" and c.value and c.value != "deleteMe":
+                token = c.value
+                break
+        token = token or info.get("authorization") or info.get("tokenId") or info.get("accessToken") or ""
+        if not token:
+            raise RuntimeError("Academic Portal session initialization failed")
+
+        api_headers = {
             "User-Agent": DESKTOP_UA,
-        },
-        data=form,
-    )
-    t_json = json.loads(raw.decode("utf-8"))
-    err_code = (t_json.get("data") or {}).get("code") if isinstance(t_json.get("data"), dict) else None
-    if err_code in ("PASSERROR", "NOUSER", "USERLOCK", "USERDISABLED"):
-        msg = "CAS rejected login. Run with --reset to update password."
-        print(msg, file=sys.stderr)
+            "Accept": "application/json, text/plain, */*",
+            "Origin": ACAD_BASE,
+            "Referer": f"{ACAD_BASE}/mobile/",
+            "gatewayappid": "ly-cea-mlxyjw-mobile",
+            "originflag": "1",
+            "X-Requested-With": "XMLHttpRequest",
+            "Authorization": str(token),
+            "Content-Type": "application/json;charset=UTF-8",
+        }
+        if info.get("userId"):
+            api_headers["loginuserid"] = str(info["userId"])
+
+        now_kl = _dt.datetime.now(MYT_TZ)
+        date_iso = now_kl.strftime("%Y-%m-%d")
+        sem = f"{now_kl.year}/09" if now_kl.month >= 9 else (f"{now_kl.year - 1}/09" if now_kl.month == 1 else (f"{now_kl.year}/02" if now_kl.month <= 3 else f"{now_kl.year}/04"))
+
+        _, sem_raw = _open_req(opener, f"{ACAD_BASE}/mobile/api/jwxt-jcsj/common/semester/selectXnXqListTy?_t={int(time.time()*1000)}", headers=api_headers)
+        try:
+            sem_data = json.loads(sem_raw.decode("utf-8")).get("data")
+            if isinstance(sem_data, list):
+                for r in sem_data:
+                    if str(r.get("sfdqxq") or "") == "1" or (str(r.get("ksrq") or "")[:10] <= date_iso <= str(r.get("jsrq") or "")[:10]):
+                        sem = str(r.get("semester") or r.get("semesterId") or sem).strip()
+                        break
+        except Exception:
+            pass
+
+        def query_classes():
+            payload = json.dumps({"pageNo": 1, "pageSize": 1000, "param": {"menuType": "4", "arrangeDate": date_iso, "semesterId": sem}}).encode("utf-8")
+            _, r = _open_req(opener, f"{ACAD_BASE}/mobile/api/jwxt-ktkq/mobile/attendanceStudent/query/opt?_t={int(time.time()*1000)}", method="POST", headers=api_headers, data=payload)
+            return (json.loads(r.decode("utf-8")).get("data") or {}).get("records") or []
+
+        classes = query_classes()
+        open_cls = [c for c in classes if c.get("settingId") and _status_code(c) not in ("1", "2")]
+        if not open_cls:
+            now_hhmm = _dt.datetime.now(MYT_TZ).strftime("%H:%M")
+            active_signed = [c for c in classes if _is_class_active_now(c, now_hhmm) and _status_code(c) == "1"]
+            if active_signed:
+                c = active_signed[0]
+                msg = f"Already signed in: {c.get('courseCode') or ''} {c.get('courseName') or ''}".strip()
+            else:
+                msg = "No open attendance slot right now."
+            print(msg)
+            termux_notify("XMUM Attendance", msg)
+            return 0
+
+        cls = open_cls[0]
+        label = f"{cls.get('courseCode') or ''} {cls.get('courseName') or 'Class'}".strip()
+        body = {
+            "menuType": "4",
+            "settingId": str(cls["settingId"]),
+            "roomNumber": str(cls.get("roomNumber") or cls.get("roomIdRanges") or ""),
+            "studentId": username,
+            "attendanceStatus": "1",
+            "modifySource": "2",
+        }
+        if pin:
+            body["quickResponse"] = pin
+
+        def submit_once() -> dict:
+            _, sub_raw = _open_req(
+                opener,
+                f"{ACAD_BASE}/mobile/api/jwxt-ktkq/mobile/attendanceStudent/updateStuAttendance?_t={int(time.time()*1000)}",
+                method="POST",
+                headers=api_headers,
+                data=json.dumps(body).encode("utf-8"),
+                retries=1,
+            )
+            return json.loads(sub_raw.decode("utf-8"))
+
+        sub_json = submit_once()
+        meta = sub_json.get("meta") or {}
+        err_msg = str(meta.get("message") or "")
+        if (
+            (meta.get("success") is False or sub_json.get("data") is False)
+            and not pin
+            and sys.stdin
+            and sys.stdin.isatty()
+            and any(k in err_msg.lower() for k in ("code", "pin", "验证码", "签到码", "口令"))
+        ):
+            pin = input(f"Enter attendance PIN/code for {label}: ").strip()
+            if pin:
+                body["quickResponse"] = pin
+                sub_json = submit_once()
+                meta = sub_json.get("meta") or {}
+                err_msg = str(meta.get("message") or "")
+
+        refreshed = query_classes()
+        verified = any(str(r.get("settingId") or "") == str(cls["settingId"]) and _status_code(r) == "1" for r in refreshed)
+        if verified or meta.get("success") is True or sub_json.get("data") is True:
+            msg = f"Signed in: {label} ({cls.get('roomName') or 'Campus'})"
+            print(msg)
+            termux_notify("XMUM Attendance", msg)
+            return 0
+
+        err_msg = err_msg or "Connect to Student / Student-5G Wi-Fi in the classroom."
+        print(f"Failed: {err_msg}", file=sys.stderr)
+        termux_notify("XMUM Attendance Failed", err_msg)
+        return 1
+    except Exception as exc:
+        msg = str(exc)
+        print(f"Error: {msg}", file=sys.stderr)
         termux_notify("XMUM Attendance Error", msg)
         return 1
-
-    ticket = t_json.get("ticket") or (t_json.get("data") or {}).get("ticket")
-    if not ticket:
-        raise RuntimeError(f"CAS ticket missing (HTTP {st})")
-
-    _open_req(opener, f"{SHIRO_CAS_URL}?ticket={urllib.parse.quote(ticket)}", headers={"User-Agent": DESKTOP_UA})
-    _, info_raw = _open_req(
-        opener,
-        f"{TRY_LOGIN_URL}?_t={int(time.time())}",
-        method="POST",
-        headers={
-            "User-Agent": DESKTOP_UA,
-            "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
-            "X-Requested-With": "XMLHttpRequest",
-            "gatewayappid": "ly-cea-mlxyjwxt",
-            "gatewayserviceid": "ly-cea-mlxyjwxt",
-        },
-        data=b"",
-    )
-    info = json.loads(info_raw.decode("utf-8")).get("data") or {}
-    token = ""
-    for c in jar:
-        if c.name == "Authorization" and c.value and c.value != "deleteMe":
-            token = c.value
-            break
-    token = token or info.get("authorization") or info.get("tokenId") or info.get("accessToken") or ""
-    if not token:
-        raise RuntimeError("Academic Portal session initialization failed")
-
-    api_headers = {
-        "User-Agent": DESKTOP_UA,
-        "Accept": "application/json, text/plain, */*",
-        "Origin": ACAD_BASE,
-        "Referer": f"{ACAD_BASE}/mobile/",
-        "gatewayappid": "ly-cea-mlxyjw-mobile",
-        "originflag": "1",
-        "X-Requested-With": "XMLHttpRequest",
-        "Authorization": str(token),
-        "Content-Type": "application/json;charset=UTF-8",
-    }
-    if info.get("userId"):
-        api_headers["loginuserid"] = str(info["userId"])
-
-    now_kl = _dt.datetime.now(MYT_TZ)
-    date_iso = now_kl.strftime("%Y-%m-%d")
-    sem = f"{now_kl.year}/09" if now_kl.month >= 9 else (f"{now_kl.year - 1}/09" if now_kl.month == 1 else (f"{now_kl.year}/02" if now_kl.month <= 3 else f"{now_kl.year}/04"))
-
-    _, sem_raw = _open_req(opener, f"{ACAD_BASE}/mobile/api/jwxt-jcsj/common/semester/selectXnXqListTy?_t={int(time.time()*1000)}", headers=api_headers)
-    try:
-        sem_data = json.loads(sem_raw.decode("utf-8")).get("data")
-        if isinstance(sem_data, list):
-            for r in sem_data:
-                if str(r.get("sfdqxq") or "") == "1" or (str(r.get("ksrq") or "")[:10] <= date_iso <= str(r.get("jsrq") or "")[:10]):
-                    sem = str(r.get("semester") or r.get("semesterId") or sem).strip()
-                    break
-    except Exception:
-        pass
-
-    def query_classes():
-        payload = json.dumps({"pageNo": 1, "pageSize": 1000, "param": {"menuType": "4", "arrangeDate": date_iso, "semesterId": sem}}).encode("utf-8")
-        _, r = _open_req(opener, f"{ACAD_BASE}/mobile/api/jwxt-ktkq/mobile/attendanceStudent/query/opt?_t={int(time.time()*1000)}", method="POST", headers=api_headers, data=payload)
-        return (json.loads(r.decode("utf-8")).get("data") or {}).get("records") or []
-
-    classes = query_classes()
-    open_cls = [c for c in classes if c.get("settingId") and _status_code(c) not in ("1", "2")]
-    if not open_cls:
-        signed = [c for c in classes if _status_code(c) == "1"]
-        msg = f"Already signed in: {signed[-1].get('courseCode') or ''} {signed[-1].get('courseName') or ''}".strip() if signed else "No open attendance slot right now."
-        print(msg)
-        termux_notify("XMUM Attendance", msg)
-        return 0
-
-    cls = open_cls[0]
-    label = f"{cls.get('courseCode') or ''} {cls.get('courseName') or 'Class'}".strip()
-    body = {
-        "menuType": "4",
-        "settingId": str(cls["settingId"]),
-        "roomNumber": str(cls.get("roomNumber") or cls.get("roomIdRanges") or ""),
-        "studentId": username,
-        "attendanceStatus": "1",
-        "modifySource": "2",
-    }
-    if pin:
-        body["quickResponse"] = pin
-
-    _, sub_raw = _open_req(
-        opener,
-        f"{ACAD_BASE}/mobile/api/jwxt-ktkq/mobile/attendanceStudent/updateStuAttendance?_t={int(time.time()*1000)}",
-        method="POST",
-        headers=api_headers,
-        data=json.dumps(body).encode("utf-8"),
-    )
-    sub_json = json.loads(sub_raw.decode("utf-8"))
-    refreshed = query_classes()
-    verified = any(str(r.get("settingId") or "") == str(cls["settingId"]) and _status_code(r) == "1" for r in refreshed)
-    meta = sub_json.get("meta") or {}
-    if verified or meta.get("success") is True or sub_json.get("data") is True:
-        msg = f"Signed in: {label} ({cls.get('roomName') or 'Campus'})"
-        print(msg)
-        termux_notify("XMUM Attendance", msg)
-        return 0
-
-    err_msg = meta.get("message") or "Connect to Student / Student-5G Wi-Fi in the classroom."
-    print(f"Failed: {err_msg}", file=sys.stderr)
-    termux_notify("XMUM Attendance Failed", err_msg)
-    return 1
 
 
 if __name__ == "__main__":

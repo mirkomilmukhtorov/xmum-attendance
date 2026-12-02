@@ -68,7 +68,9 @@ from xmum_attendance.wifi import (
     is_campus_ip,
     parse_windows_profiles,
     select_student_ssid,
+    should_skip_wifi_refresh,
 )
+from xmum_attendance.tray_macos import MacStatusTray
 
 
 class FakeTransport:
@@ -226,6 +228,69 @@ class TestAttendance(unittest.TestCase):
             clear_credentials(platform="darwin", posix_path=p)
             self.assertEqual(load_credentials(env={}, platform="darwin", posix_path=p), ("", ""))
 
+    def test_macos_keychain_storage_and_env_migration(self):
+        store = {}
+
+        def fake_security(args, stdin_text=None):
+            if args[:1] == ["-i"] and stdin_text:
+                # parse: add-generic-password -U -a "U" -s "S" -X <hex>
+                parts = stdin_text.strip().split()
+                acct = json.loads(parts[parts.index("-a") + 1])
+                svc = json.loads(parts[parts.index("-s") + 1])
+                raw_secret = bytes.fromhex(parts[parts.index("-X") + 1]).decode("utf-8")
+                store[svc] = (acct, raw_secret)
+                return 0, "", ""
+            if args[:2] == ["delete-generic-password", "-s"]:
+                svc = args[2]
+                return (0, "", "") if store.pop(svc, None) is not None else (44, "", "not found")
+            if args[:2] == ["find-generic-password", "-s"]:
+                svc = args[2]
+                if svc not in store:
+                    return 44, "", "not found"
+                acct, secret = store[svc]
+                if "-w" in args:
+                    return 0, secret + "\n", ""
+                return 0, f'keychain: "/Users/test/Library/Keychains/login.keychain-db"\n    "acct"<blob>="{acct}"\n', ""
+            return 1, "", "unsupported"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy = Path(tmp) / ".xmum-attendance.env"
+            save_credentials("cst2309001", "pásswörd_测试!", platform="darwin", posix_path=legacy)
+            self.assertTrue(legacy.is_file())
+
+            # First load on macOS with Keychain enabled auto-migrates legacy .env & deletes plaintext file
+            u, pw = load_credentials(
+                env={},
+                platform="darwin",
+                posix_path=legacy,
+                use_keychain=True,
+                security_run_fn=fake_security,
+            )
+            self.assertEqual((u, pw), ("CST2309001", "pásswörd_测试!"))
+            self.assertFalse(legacy.exists())
+            self.assertIn("xmum-attendance", store)
+
+            # Subsequent save/load/clear uses Keychain without touching .env
+            save_credentials(
+                "dsc2502221",
+                "a\"b\\c $!@#",
+                platform="darwin",
+                posix_path=legacy,
+                use_keychain=True,
+                security_run_fn=fake_security,
+            )
+            self.assertEqual(
+                load_credentials(env={}, platform="darwin", posix_path=legacy, use_keychain=True, security_run_fn=fake_security),
+                ("DSC2502221", "a\"b\\c $!@#"),
+            )
+            self.assertFalse(legacy.exists())
+
+            clear_credentials(platform="darwin", posix_path=legacy, use_keychain=True, security_run_fn=fake_security)
+            self.assertEqual(
+                load_credentials(env={}, platform="darwin", posix_path=legacy, use_keychain=True, security_run_fn=fake_security),
+                ("", ""),
+            )
+
     def test_mobile_scripts_parity_and_syntax(self):
         root = Path(__file__).resolve().parent.parent
         android_py = root / "mobile" / "android" / "android_checkin.py"
@@ -234,6 +299,8 @@ class TestAttendance(unittest.TestCase):
         exec(compile(android_py.read_text(encoding="utf-8"), str(android_py), "exec"), ns)
         for sample in ("SecretPassword123", "My!Pass#2026"):
             self.assertEqual(ns["encrypt_cas_password"](sample), encrypt_cas_password(sample))
+        self.assertTrue(ns["_is_class_active_now"]({"startClassTime": "10:00", "endClassTime": "12:00"}, "10:30"))
+        self.assertFalse(ns["_is_class_active_now"]({"startClassTime": "10:00", "endClassTime": "12:00"}, "14:00"))
 
         ios_js = root / "mobile" / "ios" / "XMUM-Attendance-Scriptable.js"
         self.assertTrue(ios_js.is_file())
@@ -719,6 +786,88 @@ class TestAttendance(unittest.TestCase):
             with self.assertRaises(AuthError):
                 _checkin_with_retry(attempts=3, retry_delay=0.1, username="U", password="P")
         self.assertEqual(len(auth_attempts), 1)
+
+    def test_skip_wifi_refresh_and_prefetched_checkin_and_tray_noop(self):
+        open_cls = [{
+            "courseCode": "CST401",
+            "courseName": "Software Engineering",
+            "roomName": "A1#213",
+            "roomNumber": "213",
+            "startClassTime": "10:00",
+            "endClassTime": "12:00",
+            "settingId": "s1",
+            "attendanceStatus": "0",
+        }]
+        signed_cls = [{"courseCode": "CST401", "roomName": "A1#213", "settingId": "s1", "attendanceStatus": "1"}]
+
+        # Skip when no classes are open
+        skip_none, _ = should_skip_wifi_refresh(
+            signed_cls,
+            lookup_fn=lambda _: "10.68.102.2",
+            platform="win32",
+        )
+        self.assertTrue(skip_none)
+
+        # Skip when open class classroom AP matches
+        skip_matched, reason = should_skip_wifi_refresh(
+            open_cls,
+            check_ap_fn=lambda room, sync_enabled=True: {"status": "matched"},
+            lookup_fn=lambda _: "10.68.102.2",
+            platform="win32",
+        )
+        self.assertTrue(skip_matched)
+        self.assertIn("A1#213", reason)
+
+        # Do NOT skip when AP is different or redacted
+        skip_diff, _ = should_skip_wifi_refresh(
+            open_cls,
+            check_ap_fn=lambda room, sync_enabled=True: {"status": "different_ap"},
+            lookup_fn=lambda _: "10.68.102.2",
+            platform="win32",
+        )
+        self.assertFalse(skip_diff)
+
+        # Do NOT skip when off campus
+        skip_off, _ = should_skip_wifi_refresh(
+            signed_cls,
+            lookup_fn=lambda _: "129.221.154.149",
+            platform="win32",
+        )
+        self.assertFalse(skip_off)
+
+        # prefetched skips redundant fetch_classes_for_date inside run_attendance_checkin
+        sess = {
+            "transport": FakeTransport(lambda *a: (200, {}, json.dumps({"meta": {"success": True}, "data": True}).encode())),
+            "auth_token": "tok",
+            "extra_headers": {},
+        }
+        prefetched = {
+            "status": "status_only",
+            "date_iso": "2026-12-02",
+            "semester_id": "2026/09",
+            "classes": open_cls,
+            "session": sess,
+        }
+        res = run_attendance_checkin(
+            "CST2309001",
+            "p",
+            login_fn=lambda u, p: (_ for _ in ()).throw(AssertionError("should not relogin")),
+            prefetched=prefetched,
+        )
+        self.assertEqual(res["status"], "signed_in")
+
+        # Tray degrades cleanly when non-darwin
+        with mock.patch("xmum_attendance.tray_macos.sys.platform", "linux"):
+            tray = MacStatusTray(
+                None,
+                on_open=lambda: None,
+                on_checkin=lambda: None,
+                on_toggle_watch=lambda: None,
+                on_quit=lambda: None,
+            )
+            tray.set_status("Test")
+            tray.set_watch_state(True)
+            tray.destroy()
 
 
 if __name__ == "__main__":

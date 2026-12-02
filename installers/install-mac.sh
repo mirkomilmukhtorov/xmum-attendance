@@ -49,10 +49,21 @@ rm -rf "$DESKTOP_APP"
 osacompile -o "$DESKTOP_APP" "$TMP_SCRIPT"
 cp "$INSTALL_DIR/assets/icon.icns" "$DESKTOP_APP/Contents/Resources/applet.icns"
 
-/usr/libexec/PlistBuddy -c "Set :CFBundleName Attendance" "$DESKTOP_APP/Contents/Info.plist" 2>/dev/null || \
-  /usr/libexec/PlistBuddy -c "Add :CFBundleName string Attendance" "$DESKTOP_APP/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleIconFile applet" "$DESKTOP_APP/Contents/Info.plist" 2>/dev/null || \
-  /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string applet" "$DESKTOP_APP/Contents/Info.plist"
+APP_VER="$("$PY_BIN" -c "import sys; sys.path.insert(0, '$INSTALL_DIR'); import xmum_attendance; print(xmum_attendance.__version__)" 2>/dev/null || echo "1.6.0")"
+PLIST="$DESKTOP_APP/Contents/Info.plist"
+for k_v in \
+  "CFBundleIdentifier:com.xmum.attendance" \
+  "CFBundleName:Attendance" \
+  "CFBundleDisplayName:XMUM Attendance" \
+  "CFBundleIconFile:applet" \
+  "CFBundleShortVersionString:$APP_VER" \
+  "CFBundleVersion:$APP_VER" \
+  "LSMinimumSystemVersion:12.0"; do
+  K="${k_v%%:*}"
+  V="${k_v#*:}"
+  /usr/libexec/PlistBuddy -c "Set :$K $V" "$PLIST" 2>/dev/null || \
+    /usr/libexec/PlistBuddy -c "Add :$K string $V" "$PLIST"
+done
 
 touch "$DESKTOP_APP"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$DESKTOP_APP" >/dev/null 2>&1 || true
