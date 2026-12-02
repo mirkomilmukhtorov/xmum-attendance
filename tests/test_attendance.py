@@ -14,6 +14,8 @@ import urllib.request
 from pathlib import Path
 
 from server.ap_registry_server import RoomAPStore, create_server
+from unittest import mock
+from xmum_attendance.app import _checkin_with_retry
 from xmum_attendance.background import (
     acquire_watch_lock,
     build_macos_plist,
@@ -326,7 +328,66 @@ class TestAttendance(unittest.TestCase):
         self.assertTrue(res_mac["refreshed"])
         self.assertIn(["networksetup", "-setairportpower", "en0", "off"], mac_cmds)
         self.assertIn(["networksetup", "-setairportpower", "en0", "on"], mac_cmds)
-        self.assertIn(["networksetup", "-setairportnetwork", "en0", "Student-5G"], mac_cmds)
+        # Must NOT call -setairportnetwork once Auto-Join connects (prevents breaking 802.1X)
+        self.assertNotIn(["networksetup", "-setairportnetwork", "en0", "Student-5G"], mac_cmds)
+
+        # macOS force_refresh waits for DHCP 10.x.x.x IP before trusting DNS cache
+        mac_dhcp_cmds = []
+        mac_ips = iter([
+            (0, "10.72.230.221\n", ""),  # pre-refresh campus IP
+            (1, "", ""),                 # DHCP still acquiring
+            (1, "", ""),                 # 802.1X/DHCP still acquiring
+            (0, "10.72.230.225\n", ""),  # bound campus IP
+        ])
+
+        def mock_mac_dhcp_run(cmd):
+            mac_dhcp_cmds.append(cmd)
+            if cmd == ["networksetup", "-listallhardwareports"]:
+                return 0, "Hardware Port: Wi-Fi\nDevice: en0\n", ""
+            if cmd == ["networksetup", "-listpreferredwirelessnetworks", "en0"]:
+                return 0, "Preferred networks on en0:\n\tStudent-5G\n", ""
+            if cmd == ["ipconfig", "getifaddr", "en0"]:
+                return next(mac_ips, (0, "10.72.230.225\n", ""))
+            return 0, "", ""
+
+        res_dhcp = ensure_campus_wifi(
+            lookup_fn=lambda _: "10.68.102.2",
+            run_fn=mock_mac_dhcp_run,
+            sleep_fn=lambda _: None,
+            platform="darwin",
+            force_refresh=True,
+        )
+        self.assertTrue(res_dhcp["on_campus"])
+        self.assertTrue(res_dhcp["refreshed"])
+        self.assertNotIn(["networksetup", "-setairportnetwork", "en0", "Student-5G"], mac_dhcp_cmds)
+
+        # macOS force_refresh falls back to -setairportnetwork if Auto-Join lands on non-campus Wi-Fi
+        mac_fb_cmds = []
+        fb_ips = iter([
+            (0, "172.20.10.2\n", ""),    # pre-refresh hotspot
+            (0, "172.20.10.2\n", ""),    # auto-join picked hotspot again
+            (0, "10.72.230.226\n", ""),  # after -setairportnetwork switched to Student-5G
+        ])
+
+        def mock_mac_fb_run(cmd):
+            mac_fb_cmds.append(cmd)
+            if cmd == ["networksetup", "-listallhardwareports"]:
+                return 0, "Hardware Port: Wi-Fi\nDevice: en0\n", ""
+            if cmd == ["networksetup", "-listpreferredwirelessnetworks", "en0"]:
+                return 0, "Preferred networks on en0:\n\tStudent-5G\n", ""
+            if cmd == ["ipconfig", "getifaddr", "en0"]:
+                return next(fb_ips, (0, "10.72.230.226\n", ""))
+            return 0, "", ""
+
+        res_fb = ensure_campus_wifi(
+            lookup_fn=lambda _: "10.68.102.2",
+            run_fn=mock_mac_fb_run,
+            sleep_fn=lambda _: None,
+            platform="darwin",
+            force_refresh=True,
+        )
+        self.assertTrue(res_fb["on_campus"])
+        self.assertIn(["networksetup", "-setairportnetwork", "en0", "Student-5G"], mac_fb_cmds)
 
         # Windows force_refresh disconnects before connecting even when already holding 10.x.x.x IP
         win_cmds = []
@@ -631,6 +692,33 @@ class TestAttendance(unittest.TestCase):
             self.assertTrue(acquire_watch_lock(pid_file))
             release_watch_lock(pid_file)
             self.assertFalse(pid_file.exists())
+
+    def test_checkin_with_retry_only_retries_network_errors(self):
+        attempts = []
+
+        def flaky_checkin(**_kw):
+            attempts.append(1)
+            if len(attempts) < 3:
+                raise PortalError("Network error: [Errno 8] nodename nor servname provided")
+            return {"status": "none_open", "classes": [], "date_iso": "2026-12-02"}
+
+        with mock.patch("xmum_attendance.app.run_attendance_checkin", side_effect=flaky_checkin), \
+             mock.patch("xmum_attendance.app.time.sleep"):
+            res = _checkin_with_retry(attempts=3, retry_delay=0.1, username="U", password="P")
+        self.assertEqual(res["status"], "none_open")
+        self.assertEqual(len(attempts), 3)
+
+        auth_attempts = []
+
+        def bad_auth(**_kw):
+            auth_attempts.append(1)
+            raise AuthError("bad password")
+
+        with mock.patch("xmum_attendance.app.run_attendance_checkin", side_effect=bad_auth), \
+             mock.patch("xmum_attendance.app.time.sleep"):
+            with self.assertRaises(AuthError):
+                _checkin_with_retry(attempts=3, retry_delay=0.1, username="U", password="P")
+        self.assertEqual(len(auth_attempts), 1)
 
 
 if __name__ == "__main__":

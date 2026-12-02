@@ -20,6 +20,7 @@ from .background import (
 )
 from .client import (
     AuthError,
+    PortalError,
     fetch_classes_for_date,
     get_kl_now,
     get_status_code,
@@ -114,6 +115,28 @@ def _format_classes_lines(classes: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _checkin_with_retry(
+    *,
+    attempts: int = 3,
+    retry_delay: float = 1.5,
+    on_retry: Optional[Callable[[int], None]] = None,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """Run check-in, retrying brief network-route glitches (e.g. right after Wi-Fi DHCP)."""
+    total = max(1, int(attempts))
+    for idx in range(total):
+        try:
+            return run_attendance_checkin(**kwargs)
+        except PortalError as exc:
+            is_net_err = str(exc).startswith("Network error:")
+            if not is_net_err or idx + 1 >= total:
+                raise
+            if on_retry is not None:
+                on_retry(idx + 1)
+            time.sleep(retry_delay)
+    raise AssertionError("unreachable")
+
+
 def run_cli(args: argparse.Namespace) -> int:
     if args.reset:
         clear_credentials()
@@ -183,9 +206,10 @@ def run_cli(args: argparse.Namespace) -> int:
 
     _safe_print(f"Checking attendance for {username}...")
     try:
-        outcome = run_attendance_checkin(
-            username,
-            password,
+        outcome = _checkin_with_retry(
+            attempts=3 if (not args.no_wifi_switch and not status_mode) else 1,
+            username=username,
+            password=password,
             code=args.code or "",
             status_only=status_mode,
             date_iso=target_date,
@@ -1344,7 +1368,7 @@ def run_gui(args: argparse.Namespace) -> int:
             show_login_screen()
             return
 
-        do_refresh = (not args.no_wifi_refresh) and bool(prefs.get("refresh_wifi", True))
+        do_refresh = (not args.no_wifi_refresh) and bool(prefs.get("refresh_wifi", True)) and not bool(pin_code)
         init_status = "Refreshing campus Wi-Fi AP..." if (do_refresh and not args.no_wifi_switch and not args.status) else "Checking campus Wi-Fi..."
         status_var = tk.StringVar(value=init_status)
         detail_var = tk.StringVar(value=f"Account · {username}")
@@ -1370,6 +1394,7 @@ def run_gui(args: argparse.Namespace) -> int:
         active_progress.append(prog)
 
         def worker() -> None:
+            wifi: Dict[str, Any] = {}
             try:
                 if not args.no_wifi_switch and not args.status:
                     wifi = ensure_campus_wifi(force_refresh=do_refresh)
@@ -1378,11 +1403,15 @@ def run_gui(args: argparse.Namespace) -> int:
                         root.after(0, lambda s=wifi.get("ssid"), v=verb: detail_var.set(f"{v} {s}"))
                     elif wifi.get("already_on_campus"):
                         root.after(0, lambda: detail_var.set("Connected to campus network"))
+                    elif not wifi.get("skipped") and not wifi.get("on_campus"):
+                        root.after(0, lambda: detail_var.set("Campus Wi-Fi still connecting — checking portal..."))
 
                 root.after(0, lambda: status_var.set(f"Signing in as {username}..."))
-                outcome = run_attendance_checkin(
-                    username,
-                    password,
+                outcome = _checkin_with_retry(
+                    attempts=3 if (not args.no_wifi_switch and not args.status) else 1,
+                    on_retry=lambda n: root.after(0, lambda n=n: status_var.set(f"Waiting for network (retry {n})...")),
+                    username=username,
+                    password=password,
                     code=pin_code or args.code or "",
                     status_only=args.status,
                     session=session_ref[0],
@@ -1453,7 +1482,11 @@ def run_gui(args: argparse.Namespace) -> int:
                 root.after(0, lambda e=str(exc): show_error_card("CAS Login Rejected", e))
             except Exception as exc:
                 session_ref[0] = None
-                root.after(0, lambda e=str(exc): show_error_card("Connection Error", e))
+                err_msg = str(exc)
+                if wifi and not wifi.get("skipped") and not wifi.get("on_campus"):
+                    reason = wifi.get("error") or "Wi-Fi not connected to Student / Student-5G"
+                    err_msg = f"{reason}.\n\n{err_msg}"
+                root.after(0, lambda e=err_msg: show_error_card("Connection Error", e))
 
         threading.Thread(target=worker, daemon=True).start()
 
