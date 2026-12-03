@@ -40,7 +40,7 @@ def build_watch_command(
     app_entry_path: Optional[Path] = None,
 ) -> List[str]:
     is_frozen = bool(getattr(sys, "frozen", False)) if frozen is None else frozen
-    exe = str(Path(executable or sys.executable))
+    exe = str(executable or sys.executable)
     if is_frozen:
         return [exe, "--watch"]
     entry = app_entry_path or (Path(__file__).resolve().parent.parent / "app_entry.py")
