@@ -1631,6 +1631,319 @@ class TestAttendance(unittest.TestCase):
             delays_in.append(w_in._next_error_delay())
         self.assertEqual(delays_in, [20.0, 60.0, 60.0])
 
+    def test_ios_smart_wifi_refresh_and_ap_sync(self):
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+        root = Path(__file__).resolve().parent.parent
+        ios_js = root / "mobile" / "ios" / "XMUM-Attendance-Scriptable.js"
+        expected_rsa = encrypt_cas_password("SecretPassword123")
+
+        js_test = r"""
+const assert = require("assert");
+const mod = require(process.argv[1]);
+const expectedRsa = process.argv[2];
+
+(async () => {
+  // 1. RSA parity & normalization helpers
+  assert.strictEqual(mod.encryptCasPassword("SecretPassword123"), expectedRsa);
+  assert.strictEqual(mod.normalizeBssid("AA-BB-CC-DD-EE-11"), "aa:bb:cc:dd:ee:11");
+  assert.strictEqual(mod.normalizeBssid("4:18:d6:a:0:c"), "04:18:d6:0a:00:0c");
+  assert.strictEqual(mod.normalizeBssid("<redacted>"), "");
+  assert.strictEqual(mod.normalizeBssid("00:00:00:00:00:00"), "");
+  assert.strictEqual(mod.normalizeBssid("ff:ff:ff:ff:ff:ff"), "");
+
+  assert.strictEqual(mod.rssiToSignalPct(-50), 100);
+  assert.strictEqual(mod.rssiToSignalPct(-60), 80);
+  assert.strictEqual(mod.rssiToSignalPct(-72), 56);
+  assert.strictEqual(mod.rssiToSignalPct(-73), 54);
+  assert.strictEqual(mod.rssiToSignalPct("-65 dBm"), 70);
+  assert.strictEqual(mod.rssiToSignalPct(0), null);
+  assert.strictEqual(mod.rssiToSignalPct(""), null);
+
+  assert.strictEqual(mod.isCampusSsid("Student"), true);
+  assert.strictEqual(mod.isCampusSsid("Student-5G"), true);
+  assert.strictEqual(mod.isCampusSsid("student 5g"), true);
+  assert.strictEqual(mod.isCampusSsid("Student@APU"), false);
+  assert.strictEqual(mod.isCampusSsid("HomeWiFi"), false);
+  assert.strictEqual(mod.isCampusSsid(""), false);
+
+  // 2. Shortcut parameter parsing (backwards-compatible strings + JSON + Dictionary)
+  assert.strictEqual(mod.parseShortcutParam(undefined).mode, "checkin");
+  assert.strictEqual(mod.parseShortcutParam("reset").reset, true);
+  assert.strictEqual(mod.parseShortcutParam("smart").mode, "smart");
+  assert.strictEqual(mod.parseShortcutParam("4567").pin, "4567");
+  const fromJson = mod.parseShortcutParam(
+    JSON.stringify({ mode: "smart", ssid: "Student-5G", bssid: "4:18:d6:a:0:c", rssi: "-58", syncAp: "false" })
+  );
+  assert.strictEqual(fromJson.mode, "smart");
+  assert.strictEqual(fromJson.ssid, "Student-5G");
+  assert.strictEqual(fromJson.bssid, "04:18:d6:0a:00:0c");
+  assert.strictEqual(fromJson.signalPct, 84);
+  assert.strictEqual(fromJson.band, "5 GHz");
+  assert.strictEqual(fromJson.syncAp, false);
+
+  const fromDict = mod.parseShortcutParam({ Mode: "SMART", "Network Name": "Student", BSSID: "aa:bb:cc:dd:ee:11", Channel: 6 });
+  assert.strictEqual(fromDict.mode, "smart");
+  assert.strictEqual(fromDict.band, "2.4 GHz");
+  assert.strictEqual(fromDict.syncAp, true);
+
+  // 3. checkRoomApMatch (off-campus, local hit skips VPS, remote hit caches locally, mismatch, unknown)
+  const offRes = await mod.checkRoomApMatch("A2#G11", { ssid: "HomeWiFi", bssid: "aa:bb:cc:dd:ee:11" });
+  assert.strictEqual(offRes.status, "off_campus");
+  assert.strictEqual(offRes.matched, false);
+
+  let remoteFetches = 0;
+  let memCache = { "A2#G11": [{ roomName: "A2#G11", bssid: "aa:bb:cc:dd:ee:11", seenCount: 1 }] };
+  const localHit = await mod.checkRoomApMatch(
+    "A2#G11",
+    { ssid: "Student-5G", bssid: "aa:bb:cc:dd:ee:11" },
+    {
+      loadCache: () => memCache,
+      saveCache: (c) => { memCache = c; },
+      fetchRoomAps: async () => { remoteFetches++; return []; },
+    }
+  );
+  assert.strictEqual(localHit.matched, true);
+  assert.strictEqual(localHit.source, "local");
+  assert.strictEqual(remoteFetches, 0);
+
+  memCache = {};
+  const remoteHit = await mod.checkRoomApMatch(
+    "A2#G11",
+    { ssid: "Student-5G", bssid: "aa:bb:cc:dd:ee:22", signalPct: 82 },
+    {
+      loadCache: () => memCache,
+      saveCache: (c) => { memCache = c; },
+      fetchRoomAps: async () => { remoteFetches++; return [{ bssid: "aa:bb:cc:dd:ee:22" }]; },
+    }
+  );
+  assert.strictEqual(remoteHit.matched, true);
+  assert.strictEqual(remoteHit.source, "registry");
+  assert.strictEqual(remoteFetches, 1);
+  assert.strictEqual(memCache["A2#G11"][0].bssid, "aa:bb:cc:dd:ee:22");
+
+  const diffRes = await mod.checkRoomApMatch(
+    "A2#G11",
+    { ssid: "Student-5G", bssid: "aa:bb:cc:dd:ee:99" },
+    {
+      loadCache: () => memCache,
+      fetchRoomAps: async () => [],
+    }
+  );
+  assert.strictEqual(diffRes.status, "different_ap");
+  assert.strictEqual(diffRes.matched, false);
+
+  // 4. executeAttendanceFlow end-to-end scenarios
+  const openCls = {
+    courseCode: "MAT315",
+    courseName: "Time Series",
+    roomName: "A2#G11",
+    roomNumber: "211",
+    startClassTime: "10:00",
+    endClassTime: "12:00",
+    settingId: "s_1",
+    attendanceStatus: "0",
+  };
+  const signedCls = { ...openCls, attendanceStatus: "1" };
+
+  function makeDeps(overrides = {}) {
+    const state = {
+      submits: [],
+      notices: [],
+      outputs: [],
+      posts: [],
+      cache: overrides.initialCache || {},
+      signed: false,
+    };
+    const deps = {
+      creds: { username: "CST2309001", password: "pw" },
+      interactive: false,
+      loginCas: async () => ({ authToken: "tok" }),
+      fetchSemester: async () => "2026/09",
+      fetchClasses: async () => (state.signed ? [signedCls] : [openCls]),
+      submitAttendance: async (_s, payload) => {
+        state.submits.push(payload);
+        state.signed = true;
+        return { meta: { success: true }, data: true };
+      },
+      notify: async (t, b) => {
+        state.notices.push([t, b]);
+        state.outputs.push(`${t}: ${b}`);
+      },
+      setShortcutOutput: (v) => state.outputs.push(v),
+      loadCache: () => state.cache,
+      saveCache: (c) => { state.cache = c; },
+      fetchRoomAps: async () => [],
+      postRoomAp: async (p) => { state.posts.push(p); return { ok: true }; },
+      nowDate: () => new Date("2026-12-03T02:15:00Z"),
+      sleepFn: async () => {},
+      ...overrides,
+    };
+    return { deps, state };
+  }
+
+  // 4a. Smart mode: no open class -> skips refresh, 0 submits
+  {
+    const { deps, state } = makeDeps({ fetchClasses: async () => [] });
+    const r = await mod.executeAttendanceFlow(mod.parseShortcutParam({ mode: "smart", ssid: "", bssid: "" }), deps);
+    assert.strictEqual(r.outcome, "no_open_class");
+    assert.notStrictEqual(r.output, mod.REFRESH_WIFI_TOKEN);
+    assert.strictEqual(state.submits.length, 0);
+  }
+
+  // 4b. Smart mode: already signed in -> skips refresh, 0 submits
+  {
+    const { deps, state } = makeDeps({ fetchClasses: async () => [signedCls] });
+    const r = await mod.executeAttendanceFlow(mod.parseShortcutParam({ mode: "smart", ssid: "", bssid: "" }), deps);
+    assert.strictEqual(r.outcome, "already_signed_in");
+    assert.notStrictEqual(r.output, mod.REFRESH_WIFI_TOKEN);
+    assert.strictEqual(state.submits.length, 0);
+  }
+
+  // 4c. Smart mode: open class + sticky corridor AP (different BSSID) -> returns REFRESH_WIFI, 0 submits, 0 notices
+  {
+    const { deps, state } = makeDeps({
+      initialCache: { "A2#G11": [{ bssid: "aa:bb:cc:dd:ee:11" }] },
+    });
+    const r = await mod.executeAttendanceFlow(
+      mod.parseShortcutParam({ mode: "smart", ssid: "Student-5G", bssid: "aa:bb:cc:dd:ee:99", rssi: -60 }),
+      deps
+    );
+    assert.strictEqual(r.outcome, "refresh_wifi");
+    assert.strictEqual(r.reason, "different_ap");
+    assert.strictEqual(state.outputs[0], mod.REFRESH_WIFI_TOKEN);
+    assert.strictEqual(state.submits.length, 0);
+    assert.strictEqual(state.notices.length, 0);
+  }
+
+  // 4d. Smart mode: open class + matched classroom AP -> signs in immediately in Pass 1 (0 Wi-Fi toggles!)
+  {
+    const { deps, state } = makeDeps({
+      fetchRoomAps: async () => [{ bssid: "aa:bb:cc:dd:ee:11" }],
+    });
+    const r = await mod.executeAttendanceFlow(
+      mod.parseShortcutParam({ mode: "smart", ssid: "Student-5G", bssid: "aa:bb:cc:dd:ee:11", rssi: -55 }),
+      deps
+    );
+    assert.strictEqual(r.outcome, "signed_in");
+    assert.strictEqual(state.submits.length, 1);
+    assert.strictEqual(state.posts.length, 1);
+    assert.strictEqual(state.posts[0].roomName, "A2#G11");
+    assert.strictEqual(state.posts[0].signalPct, 90);
+    assert.strictEqual(state.notices.length, 1);
+    assert.notStrictEqual(state.outputs[state.outputs.length - 1], mod.REFRESH_WIFI_TOKEN);
+  }
+
+  // 4e. Smart mode: matched AP but portal rejects (non-PIN) while still open -> returns REFRESH_WIFI
+  {
+    const { deps, state } = makeDeps({
+      initialCache: { "A2#G11": [{ bssid: "aa:bb:cc:dd:ee:11" }] },
+      submitAttendance: async () => ({ meta: { success: false, message: "Not in classroom Wi-Fi range" }, data: false }),
+    });
+    const r = await mod.executeAttendanceFlow(
+      mod.parseShortcutParam({ mode: "smart", ssid: "Student-5G", bssid: "aa:bb:cc:dd:ee:11", rssi: -55 }),
+      deps
+    );
+    assert.strictEqual(r.outcome, "refresh_wifi");
+    assert.strictEqual(r.reason, "submit_rejected_on_matched_ap");
+    assert.strictEqual(state.notices.length, 0);
+  }
+
+  // 4f. Smart mode: matched AP but PIN required -> notifies failure, does NOT trigger pointless Wi-Fi refresh
+  {
+    const { deps, state } = makeDeps({
+      initialCache: { "A2#G11": [{ bssid: "aa:bb:cc:dd:ee:11" }] },
+      submitAttendance: async () => ({ meta: { success: false, message: "Invalid attendance PIN code" }, data: false }),
+    });
+    const r = await mod.executeAttendanceFlow(
+      mod.parseShortcutParam({ mode: "smart", ssid: "Student-5G", bssid: "aa:bb:cc:dd:ee:11", rssi: -55 }),
+      deps
+    );
+    assert.strictEqual(r.outcome, "failed");
+    assert.notStrictEqual(r.output, mod.REFRESH_WIFI_TOKEN);
+    assert.strictEqual(state.notices.length, 1);
+  }
+
+  // 4g. Smart mode: network error (e.g. Wi-Fi Off) -> returns REFRESH_WIFI so Shortcut turns Wi-Fi On
+  {
+    const { deps, state } = makeDeps({
+      loginCas: async () => { throw new Error("The Internet connection appears to be offline."); },
+    });
+    const r = await mod.executeAttendanceFlow(
+      mod.parseShortcutParam({ mode: "smart", ssid: "", bssid: "" }),
+      deps
+    );
+    assert.strictEqual(r.outcome, "refresh_wifi");
+    assert.strictEqual(r.reason, "network_error");
+    assert.strictEqual(state.notices.length, 0);
+  }
+
+  // 4h. Smart mode: bad CAS password -> auth_error, never returns REFRESH_WIFI
+  {
+    const { deps, state } = makeDeps({
+      loginCas: async () => {
+        const e = new Error("CAS login failed.");
+        e.code = "ACAD_INVALID_LOGIN";
+        throw e;
+      },
+    });
+    const r = await mod.executeAttendanceFlow(
+      mod.parseShortcutParam({ mode: "smart", ssid: "Student", bssid: "" }),
+      deps
+    );
+    assert.strictEqual(r.outcome, "auth_error");
+    assert.strictEqual(state.notices.length, 1);
+  }
+
+  // 4i. Checkin mode (Pass 2 after Wi-Fi refresh): retries transient login glitch, verifies, and syncs AP
+  {
+    let loginTries = 0;
+    const { deps, state } = makeDeps({
+      loginCas: async () => {
+        loginTries++;
+        if (loginTries === 1) throw new Error("The network connection was lost.");
+        return { authToken: "tok2" };
+      },
+    });
+    const r = await mod.executeAttendanceFlow(
+      mod.parseShortcutParam({ mode: "checkin", ssid: "Student-5G", bssid: "4:18:d6:a:0:c", rssi: -58 }),
+      deps
+    );
+    assert.strictEqual(r.outcome, "signed_in");
+    assert.strictEqual(loginTries, 2);
+    assert.strictEqual(state.posts.length, 1);
+    assert.strictEqual(state.posts[0].bssid, "04:18:d6:0a:00:0c");
+    assert.strictEqual(state.posts[0].signalPct, 84);
+    assert.strictEqual(state.cache["A2#G11"][0].bssid, "04:18:d6:0a:00:0c");
+  }
+
+  // 4j. Checkin mode: weak signal (<55%) still checks in but does NOT pollute local cache or VPS
+  {
+    const { deps, state } = makeDeps();
+    const r = await mod.executeAttendanceFlow(
+      mod.parseShortcutParam({ mode: "checkin", ssid: "Student-5G", bssid: "aa:bb:cc:dd:ee:77", rssi: -80 }),
+      deps
+    );
+    assert.strictEqual(r.outcome, "signed_in");
+    assert.strictEqual(state.posts.length, 0);
+    assert.strictEqual(state.cache["A2#G11"], undefined);
+  }
+
+  console.log("IOS_SMART_TESTS_OK");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            ["node", "-e", js_test, str(ios_js), expected_rsa],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+        self.assertIn("IOS_SMART_TESTS_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,11 +4,19 @@
 //
 // XMUM 1-Tap Attendance Check-In for iOS Scriptable + Apple Shortcuts
 // Runs directly on your iPhone over Campus Wi-Fi (Student / Student-5G) with iOS Keychain credentials.
+// Supports Smart Wi-Fi AP Refresh via Apple Shortcuts (skips Wi-Fi cycle when already on the classroom AP).
 
 const CAS_BASE = "https://cas.xmu.edu.my/lyuapServer";
 const ACAD_BASE = "https://acad.xmu.edu.my";
 const SHIRO_CAS_URL = `${ACAD_BASE}/pc/shiro-cas`;
 const TRY_LOGIN_URL = `${ACAD_BASE}/pc/tryLoginUserInfo`;
+const AP_REGISTRY_URL = "https://xmum-ap.149-118-48-80.sslip.io";
+const AP_CACHE_FILENAME = "xmum-attendance-room-aps.json";
+const MIN_REPORT_SIGNAL_PCT = 55;
+const REFRESH_WIFI_TOKEN = "REFRESH_WIFI";
+const CAMPUS_SSIDS = new Set(["student", "student-5g", "student 5g"]);
+const ROOM_RE = /^[A-Z0-9#._/\- ]{2,40}$/;
+const PIN_ERROR_RE = /code|pin|验证码|签到码|口令/i;
 const KEY_USER = "xmum_att_user";
 const KEY_PASS = "xmum_att_pass";
 const UA =
@@ -471,7 +479,365 @@ function isClassActiveNow(cls, nowTimeHHMM) {
   return nowM >= startM - 5 && nowM <= endM + 5;
 }
 
+// ---- Smart Wi-Fi AP matching & Shortcut parameter helpers ----
+function isCampusSsid(ssid) {
+  return CAMPUS_SSIDS.has(String(ssid == null ? "" : ssid).trim().toLowerCase());
+}
+
+function normalizeRoomName(raw) {
+  const cleaned = String(raw == null ? "" : raw).trim().toUpperCase().replace(/\s+/g, " ");
+  return ROOM_RE.test(cleaned) ? cleaned : "";
+}
+
+function normalizeBssid(raw) {
+  const text = String(raw == null ? "" : raw).trim();
+  if (!text || /redacted/i.test(text)) return "";
+  const parts = text.split(/[:-]/);
+  let hexOnly = "";
+  if (parts.length === 6 && parts.every((p) => /^[0-9a-fA-F]{1,2}$/.test(p.trim()))) {
+    hexOnly = parts.map((p) => p.trim().padStart(2, "0").toLowerCase()).join("");
+  } else {
+    hexOnly = text.replace(/[^0-9a-fA-F]/g, "").toLowerCase();
+  }
+  if (!/^[0-9a-f]{12}$/.test(hexOnly)) return "";
+  const mac = hexOnly.match(/.{2}/g).join(":");
+  if (mac === "00:00:00:00:00:00" || mac === "ff:ff:ff:ff:ff:ff") return "";
+  return mac;
+}
+
+function rssiToSignalPct(rssi, explicitPct = null) {
+  if (explicitPct != null && String(explicitPct).trim() !== "") {
+    const pctNum = Number(String(explicitPct).replace(/[^0-9.\-]/g, ""));
+    if (Number.isFinite(pctNum) && pctNum >= 0 && pctNum <= 100) {
+      return Math.round(pctNum);
+    }
+  }
+  if (rssi == null || String(rssi).trim() === "") return null;
+  const m = /-?\d+(?:\.\d+)?/.exec(String(rssi).trim());
+  if (!m) return null;
+  const dbm = Number(m[0]);
+  // Valid Wi-Fi RSSI is negative dBm (iOS reports 0 or empty when disconnected).
+  if (!Number.isFinite(dbm) || dbm >= 0 || dbm < -120) return null;
+  return Math.max(0, Math.min(100, Math.round(2 * (dbm + 100))));
+}
+
+function inferWifiBand(band, channel, ssid) {
+  const cleanBand = String(band == null ? "" : band).trim();
+  if (cleanBand) return cleanBand.slice(0, 32);
+  if (channel != null && String(channel).trim() !== "") {
+    const m = /\d+/.exec(String(channel));
+    if (m) {
+      const ch = Number(m[0]);
+      if (ch >= 1 && ch <= 14) return "2.4 GHz";
+      if (ch >= 32 && ch <= 177) return "5 GHz";
+    }
+  }
+  if (/5g/i.test(String(ssid || ""))) return "5 GHz";
+  return "";
+}
+
+function parseBoolOption(val, defaultVal) {
+  if (val == null || val === "") return defaultVal;
+  if (typeof val === "boolean") return val;
+  if (typeof val === "number") return val !== 0;
+  const s = String(val).trim().toLowerCase();
+  if (["false", "0", "no", "off"].indexOf(s) >= 0) return false;
+  if (["true", "1", "yes", "on"].indexOf(s) >= 0) return true;
+  return defaultVal;
+}
+
+function parseShortcutParam(raw) {
+  const base = {
+    mode: "checkin",
+    reset: false,
+    pin: "",
+    ssid: "",
+    bssid: "",
+    band: "",
+    signalPct: null,
+    syncAp: true,
+    registryUrl: AP_REGISTRY_URL,
+  };
+  if (raw == null) return base;
+
+  let obj = null;
+  if (typeof raw === "object" && !Array.isArray(raw)) {
+    obj = raw;
+  } else {
+    const text = String(raw).trim();
+    if (!text) return base;
+    if (text.startsWith("{") && text.endsWith("}")) {
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) obj = parsed;
+      } catch {}
+    }
+    if (!obj) {
+      const lower = text.toLowerCase();
+      if (lower === "reset") {
+        base.reset = true;
+      } else if (lower === "smart") {
+        base.mode = "smart";
+      } else if (lower === "checkin" || lower === "refresh_done") {
+        base.mode = "checkin";
+      } else {
+        base.pin = text;
+      }
+      return base;
+    }
+  }
+
+  const ci = {};
+  for (const k of Object.keys(obj)) {
+    ci[String(k).trim().toLowerCase()] = obj[k];
+  }
+  const pick = (...keys) => {
+    for (const k of keys) {
+      const v = ci[k];
+      if (v != null && String(v).trim() !== "") return v;
+    }
+    return undefined;
+  };
+
+  const modeRaw = String(pick("mode", "action") || "checkin").trim().toLowerCase();
+  base.mode = modeRaw === "smart" || modeRaw === "check" ? "smart" : "checkin";
+  base.reset = parseBoolOption(pick("reset"), false) || modeRaw === "reset";
+  base.pin = String(pick("pin", "code") || "").trim();
+  base.ssid = String(pick("ssid", "network", "networkname", "network name") || "").trim().slice(0, 64);
+  base.bssid = normalizeBssid(pick("bssid", "ap", "mac"));
+  base.signalPct = rssiToSignalPct(pick("rssi"), pick("signalpct", "signal_pct", "signal"));
+  base.band = inferWifiBand(pick("band"), pick("channel", "channelnumber", "channel number"), base.ssid);
+  base.syncAp = parseBoolOption(pick("syncap", "sync_ap", "sync"), true);
+  const customUrl = String(pick("registryurl", "registry_url") || "").trim().replace(/\/+$/, "");
+  if (customUrl && /^https?:\/\//i.test(customUrl)) base.registryUrl = customUrl;
+  return base;
+}
+
+function sleepMs(ms) {
+  const delay = Math.max(0, Number(ms) || 0);
+  if (delay === 0) return Promise.resolve();
+  if (typeof Timer !== "undefined" && typeof Timer.schedule === "function") {
+    return new Promise((resolve) => Timer.schedule(delay, false, resolve));
+  }
+  if (typeof setTimeout === "function") {
+    return new Promise((resolve) => setTimeout(resolve, delay));
+  }
+  return Promise.resolve();
+}
+
+function isRetryableNetworkError(err) {
+  if (!err || err.code === "ACAD_INVALID_LOGIN") return false;
+  const msg = String(err.message || err || "");
+  return /offline|network|timed?\s*out|hostname|could not connect|cannot connect|cannot find host|connection|socket|ssl|tls|reset|abort|lost|wifi|internet|couldn.?t be read|unexpected end/i.test(
+    msg
+  );
+}
+
+async function withNetworkRetry(fn, { attempts = 3, baseDelayMs = 1500, sleepFn = sleepMs } = {}) {
+  const total = Math.max(1, Number(attempts) || 1);
+  let lastErr;
+  for (let i = 0; i < total; i++) {
+    try {
+      return await fn(i);
+    } catch (err) {
+      lastErr = err;
+      if (!isRetryableNetworkError(err) || i + 1 >= total) throw err;
+      await sleepFn(baseDelayMs * (i + 1));
+    }
+  }
+  throw lastErr;
+}
+
+function recordLocalRoomApInCache(cache, roomName, wifi) {
+  const normRoom = normalizeRoomName(roomName);
+  const normBssid = normalizeBssid(wifi && wifi.bssid);
+  if (!normRoom || !normBssid) return false;
+  const next = cache && typeof cache === "object" ? cache : {};
+  if (!Array.isArray(next[normRoom])) next[normRoom] = [];
+  const entries = next[normRoom];
+  const ssid = String((wifi && wifi.ssid) || "").trim().slice(0, 64);
+  const band = String((wifi && wifi.band) || "").trim().slice(0, 32);
+  const sig = wifi && typeof wifi.signalPct === "number" ? wifi.signalPct : null;
+
+  for (const entry of entries) {
+    if (normalizeBssid(entry && entry.bssid) === normBssid) {
+      if (ssid) entry.ssid = ssid;
+      if (band) entry.band = band;
+      if (sig != null) {
+        entry.maxSignalPct = typeof entry.maxSignalPct === "number" ? Math.max(entry.maxSignalPct, sig) : sig;
+      }
+      entry.seenCount = (Number(entry.seenCount) || 1) + 1;
+      return true;
+    }
+  }
+  entries.push({
+    roomName: normRoom,
+    bssid: normBssid,
+    ssid,
+    band,
+    maxSignalPct: sig,
+    seenCount: 1,
+  });
+  return true;
+}
+
+async function checkRoomApMatch(roomName, wifi, deps = {}) {
+  const normRoom = normalizeRoomName(roomName);
+  const ssid = String((wifi && wifi.ssid) || "").trim();
+  const currentBssid = normalizeBssid(wifi && wifi.bssid);
+
+  if (!isCampusSsid(ssid)) {
+    return { status: "off_campus", matched: false, bssid: currentBssid };
+  }
+  if (!currentBssid) {
+    return { status: "missing_bssid", matched: false, bssid: "" };
+  }
+  if (!normRoom) {
+    return { status: "unknown", matched: false, bssid: currentBssid };
+  }
+
+  const loadCache = deps.loadCache || (() => ({}));
+  const saveCache = deps.saveCache || (() => {});
+  const fetchRoomAps = deps.fetchRoomAps || fetchRoomApsScriptable;
+  const syncAp = deps.syncAp !== false;
+  const registryUrl = deps.registryUrl || AP_REGISTRY_URL;
+
+  const cache = loadCache() || {};
+  const known = new Set();
+  for (const item of Array.isArray(cache[normRoom]) ? cache[normRoom] : []) {
+    const mac = normalizeBssid(item && item.bssid);
+    if (mac) known.add(mac);
+  }
+  if (known.has(currentBssid)) {
+    return { status: "matched", matched: true, source: "local", bssid: currentBssid, roomName: normRoom };
+  }
+
+  if (syncAp) {
+    const remoteAps = await fetchRoomAps(normRoom, registryUrl);
+    for (const item of Array.isArray(remoteAps) ? remoteAps : []) {
+      const mac = normalizeBssid(item && item.bssid);
+      if (mac) known.add(mac);
+    }
+    if (known.has(currentBssid)) {
+      recordLocalRoomApInCache(cache, normRoom, wifi);
+      saveCache(cache);
+      return { status: "matched", matched: true, source: "registry", bssid: currentBssid, roomName: normRoom };
+    }
+  }
+
+  if (known.size === 0) {
+    return { status: "unknown", matched: false, bssid: currentBssid, roomName: normRoom };
+  }
+  return { status: "different_ap", matched: false, bssid: currentBssid, roomName: normRoom };
+}
+
+async function reportVerifiedRoomAp(roomName, wifi, deps = {}) {
+  const normRoom = normalizeRoomName(roomName);
+  const normBssid = normalizeBssid(wifi && wifi.bssid);
+  const ssid = String((wifi && wifi.ssid) || "").trim();
+  if (!normRoom || !normBssid) {
+    return { recordedLocal: false, synced: false, reason: "missing_room_or_bssid" };
+  }
+  if (ssid && !isCampusSsid(ssid)) {
+    return { recordedLocal: false, synced: false, reason: "off_campus_ssid" };
+  }
+  const sig = wifi && typeof wifi.signalPct === "number" ? wifi.signalPct : null;
+  if (sig != null && sig < MIN_REPORT_SIGNAL_PCT) {
+    return { recordedLocal: false, synced: false, reason: "weak_signal" };
+  }
+
+  const loadCache = deps.loadCache || (() => ({}));
+  const saveCache = deps.saveCache || (() => {});
+  const postRoomAp = deps.postRoomAp || postRoomApScriptable;
+  const syncAp = deps.syncAp !== false;
+  const registryUrl = deps.registryUrl || AP_REGISTRY_URL;
+
+  const cache = loadCache() || {};
+  recordLocalRoomApInCache(cache, normRoom, wifi);
+  saveCache(cache);
+
+  if (!syncAp) {
+    return { recordedLocal: true, synced: false, roomName: normRoom, bssid: normBssid };
+  }
+
+  const payload = {
+    roomName: normRoom,
+    bssid: normBssid,
+    ssid,
+    band: String((wifi && wifi.band) || "").trim(),
+  };
+  if (sig != null) payload.signalPct = sig;
+
+  const res = await postRoomAp(payload, registryUrl);
+  return {
+    recordedLocal: true,
+    synced: Boolean(res && res.ok),
+    roomName: normRoom,
+    bssid: normBssid,
+  };
+}
+
 // ---- Scriptable HTTP & UI runtime ----
+function createScriptableApCache() {
+  return {
+    load() {
+      try {
+        if (typeof FileManager === "undefined") return {};
+        const fm = FileManager.local();
+        const filePath = fm.joinPath(fm.documentsDirectory(), AP_CACHE_FILENAME);
+        if (!fm.fileExists(filePath)) return {};
+        const parsed = JSON.parse(fm.readString(filePath));
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+      } catch {}
+      return {};
+    },
+    save(cache) {
+      try {
+        if (typeof FileManager === "undefined") return;
+        const fm = FileManager.local();
+        const filePath = fm.joinPath(fm.documentsDirectory(), AP_CACHE_FILENAME);
+        fm.writeString(filePath, JSON.stringify(cache, null, 2));
+      } catch {}
+    },
+  };
+}
+
+async function fetchRoomApsScriptable(roomName, registryUrl = AP_REGISTRY_URL) {
+  const normRoom = normalizeRoomName(roomName);
+  if (!normRoom) return [];
+  try {
+    const req = new Request(`${registryUrl}/api/v1/rooms/${encodeURIComponent(normRoom)}`);
+    req.method = "GET";
+    req.timeoutInterval = 4;
+    req.headers = { Accept: "application/json", "User-Agent": "xmum-attendance-ios/1.0" };
+    const data = await req.loadJSON();
+    const status = (req.response && req.response.statusCode) || 200;
+    if (status !== 200 || !data || !Array.isArray(data.aps)) return [];
+    return data.aps;
+  } catch {
+    return [];
+  }
+}
+
+async function postRoomApScriptable(payload, registryUrl = AP_REGISTRY_URL) {
+  try {
+    const req = new Request(`${registryUrl}/api/v1/rooms/report`);
+    req.method = "POST";
+    req.timeoutInterval = 4;
+    req.headers = {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "User-Agent": "xmum-attendance-ios/1.0",
+    };
+    req.body = JSON.stringify(payload);
+    const data = await req.loadJSON();
+    const status = (req.response && req.response.statusCode) || 0;
+    return status === 200 ? { ok: true, data } : { ok: false };
+  } catch {
+    return { ok: false };
+  }
+}
+
 function absorbResponseCookies(cookieMap, req) {
   const resp = req.response || {};
   const cookies = Array.isArray(resp.cookies) ? resp.cookies : [];
@@ -539,6 +905,7 @@ async function ensureCredentials(forceReset = false) {
 async function loginCasScriptable(username, password) {
   const ticketReq = new Request(`${CAS_BASE}/v1/tickets`);
   ticketReq.method = "POST";
+  ticketReq.timeoutInterval = 15;
   ticketReq.headers = {
     "Content-Type": "application/x-www-form-urlencoded",
     "X-Requested-With": "XMLHttpRequest",
@@ -571,6 +938,7 @@ async function loginCasScriptable(username, password) {
   const cookieMap = new Map();
   const shiroReq = new Request(`${SHIRO_CAS_URL}?ticket=${encodeURIComponent(ticket)}`);
   shiroReq.method = "GET";
+  shiroReq.timeoutInterval = 15;
   shiroReq.headers = { "User-Agent": UA };
   shiroReq.onRedirect = () => null;
   await shiroReq.load();
@@ -579,6 +947,7 @@ async function loginCasScriptable(username, password) {
 
   const infoReq = new Request(`${TRY_LOGIN_URL}?_t=${Math.floor(Date.now() / 1000)}`);
   infoReq.method = "POST";
+  infoReq.timeoutInterval = 15;
   infoReq.body = "";
   const infoHeaders = {
     "User-Agent": UA,
@@ -618,6 +987,7 @@ async function acadApi(session, apiPath, method = "POST", body = undefined) {
   const sep = apiPath.indexOf("?") >= 0 ? "&" : "?";
   const req = new Request(`${ACAD_BASE}${apiPath}${sep}_t=${Date.now()}`);
   req.method = method;
+  req.timeoutInterval = 15;
   const headers = {
     "User-Agent": UA,
     Accept: "application/json, text/plain, */*",
@@ -695,41 +1065,82 @@ async function notifyAndOutput(title, body, interactive, { offerWifiSettings = f
   }
 }
 
-async function runScriptable() {
-  const param = typeof args !== "undefined" && args.shortcutParameter ? String(args.shortcutParameter).trim() : "";
-  const interactive = typeof config !== "undefined" ? Boolean(config.runsInApp) : true;
-  const resetRequested = param.toLowerCase() === "reset";
-  let pinCode = resetRequested ? "" : param;
+async function executeAttendanceFlow(opts, deps) {
+  const {
+    creds,
+    interactive = false,
+    loginCas,
+    fetchSemester,
+    fetchClasses,
+    submitAttendance,
+    promptPin,
+    promptUpdateCreds,
+    notify,
+    setShortcutOutput,
+    loadCache,
+    saveCache,
+    fetchRoomAps,
+    postRoomAp,
+    nowDate = () => new Date(),
+    sleepFn = sleepMs,
+  } = deps;
 
-  const creds = await ensureCredentials(resetRequested);
-  if (!creds) {
-    if (interactive) await notifyAndOutput("XMUM Attendance", "Setup cancelled.", false);
-    Script.complete();
-    return;
-  }
+  const isSmart = opts.mode === "smart";
+  const wifi = {
+    ssid: opts.ssid,
+    bssid: opts.bssid,
+    band: opts.band,
+    signalPct: opts.signalPct,
+  };
+  const apDeps = {
+    loadCache,
+    saveCache,
+    fetchRoomAps,
+    postRoomAp,
+    syncAp: opts.syncAp,
+    registryUrl: opts.registryUrl,
+  };
+
+  let pinCode = opts.pin || "";
 
   try {
-    const session = await loginCasScriptable(creds.username, creds.password);
-    const semesterId = await fetchSemesterId(session);
-    const classes = await fetchTodayClasses(session, semesterId);
+    const netAttempts = isSmart ? 1 : 3;
+    const session = await withNetworkRetry(() => loginCas(creds.username, creds.password), {
+      attempts: netAttempts,
+      baseDelayMs: 1500,
+      sleepFn,
+    });
+    const semesterId = await fetchSemester(session);
+    const classes = await withNetworkRetry(() => fetchClasses(session, semesterId), {
+      attempts: netAttempts,
+      baseDelayMs: 1200,
+      sleepFn,
+    });
     const open = classes.filter(isOpenForStudent);
 
     if (open.length === 0) {
-      const { timeHHMM } = getMytParts();
+      const { timeHHMM } = getMytParts(nowDate());
       const activeSigned = classes.find((c) => isClassActiveNow(c, timeHHMM) && isSignedIn(c));
       if (activeSigned) {
         const label = `${activeSigned.courseCode || ""} ${activeSigned.courseName || ""}`.trim();
-        await notifyAndOutput("XMUM Attendance ✅", `Already signed in: ${label}`, interactive);
-      } else {
-        await notifyAndOutput("XMUM Attendance", "No open attendance slot right now.", interactive);
+        await notify("XMUM Attendance ✅", `Already signed in: ${label}`, interactive);
+        return { outcome: "already_signed_in", output: `XMUM Attendance ✅: Already signed in: ${label}` };
       }
-      Script.complete();
-      return;
+      await notify("XMUM Attendance", "No open attendance slot right now.", interactive);
+      return { outcome: "no_open_class", output: "XMUM Attendance: No open attendance slot right now." };
     }
 
     const cls = open[0];
     const courseLabel = `${cls.courseCode || ""} ${cls.courseName || "Class"}`.trim();
     const roomLabel = cls.roomName || cls.roomNumber || "Campus";
+
+    if (isSmart) {
+      const match = await checkRoomApMatch(cls.roomName || "", wifi, apDeps);
+      if (!match.matched) {
+        if (setShortcutOutput) setShortcutOutput(REFRESH_WIFI_TOKEN);
+        return { outcome: "refresh_wifi", reason: match.status, output: REFRESH_WIFI_TOKEN };
+      }
+    }
 
     const submitPayload = {
       menuType: "4",
@@ -741,63 +1152,125 @@ async function runScriptable() {
     };
     if (pinCode) submitPayload.quickResponse = pinCode;
 
-    let res = await acadApi(
-      session,
-      "/mobile/api/jwxt-ktkq/mobile/attendanceStudent/updateStuAttendance",
-      "POST",
-      submitPayload
-    );
-
+    let res = await submitAttendance(session, submitPayload);
     let msg = (res && res.meta && res.meta.message) || "";
-    if ((!res || (res.meta && res.meta.success === false) || res.data === false) && !pinCode && interactive && /code|pin|验证码|签到码|口令/i.test(msg)) {
+    const isRejected = (r) => !r || (r.meta && r.meta.success === false) || r.data === false;
+
+    if (isRejected(res) && !pinCode && interactive && PIN_ERROR_RE.test(msg) && promptPin) {
+      const entered = await promptPin(courseLabel);
+      if (entered) {
+        pinCode = entered;
+        submitPayload.quickResponse = pinCode;
+        res = await submitAttendance(session, submitPayload);
+        msg = (res && res.meta && res.meta.message) || "";
+      }
+    }
+
+    const refreshed = await fetchClasses(session, semesterId).catch(() => null);
+    const refreshedList = Array.isArray(refreshed) ? refreshed : [];
+    const verified = refreshedList.some((r) => String(r.settingId || "") === String(cls.settingId) && isSignedIn(r));
+    const ok = verified || (res && res.meta && res.meta.success === true) || (res && res.data === true);
+
+    if (ok) {
+      await reportVerifiedRoomAp(cls.roomName || "", wifi, apDeps).catch(() => {});
+      await notify("XMUM Attendance ✅", `Signed in: ${courseLabel} (${roomLabel})`, interactive);
+      return { outcome: "signed_in", output: `XMUM Attendance ✅: Signed in: ${courseLabel} (${roomLabel})` };
+    }
+
+    // In smart mode, if a mapped AP still failed while the slot remains open (and not a PIN error),
+    // return REFRESH_WIFI so Shortcuts cycles Wi-Fi and retries on a freshly associated classroom AP.
+    if (isSmart && !PIN_ERROR_RE.test(msg)) {
+      const stillOpen =
+        refreshed === null ||
+        refreshedList.some((r) => String(r.settingId || "") === String(cls.settingId) && isOpenForStudent(r));
+      if (stillOpen) {
+        if (setShortcutOutput) setShortcutOutput(REFRESH_WIFI_TOKEN);
+        return { outcome: "refresh_wifi", reason: "submit_rejected_on_matched_ap", output: REFRESH_WIFI_TOKEN };
+      }
+    }
+
+    const errDetail = msg || "Check that your iPhone is connected to Student / Student-5G Wi-Fi inside the classroom.";
+    await notify("XMUM Attendance ❌", errDetail, interactive, { offerWifiSettings: !PIN_ERROR_RE.test(msg) });
+    return { outcome: "failed", output: `XMUM Attendance ❌: ${errDetail}` };
+  } catch (err) {
+    if (err && err.code === "ACAD_INVALID_LOGIN") {
+      if (interactive && promptUpdateCreds) {
+        await promptUpdateCreds(creds.username);
+        if (setShortcutOutput) setShortcutOutput("XMUM Attendance ❌: CAS login failed");
+      } else {
+        await notify("XMUM Attendance ❌", err.message || "CAS login failed.", interactive);
+      }
+      return { outcome: "auth_error", output: `XMUM Attendance ❌: ${err.message || "CAS login failed."}` };
+    }
+
+    // In smart mode, a network error (e.g. Wi-Fi turned off) signals Shortcuts to turn Wi-Fi on & retry.
+    if (isSmart && isRetryableNetworkError(err)) {
+      if (setShortcutOutput) setShortcutOutput(REFRESH_WIFI_TOKEN);
+      return { outcome: "refresh_wifi", reason: "network_error", output: REFRESH_WIFI_TOKEN };
+    }
+
+    const errMsg = (err && err.message) || "Unexpected error";
+    await notify("XMUM Attendance ❌", errMsg, interactive, {
+      offerWifiSettings: isRetryableNetworkError(err) || /wifi|host|connect/i.test(errMsg),
+    });
+    return { outcome: "error", output: `XMUM Attendance ❌: ${errMsg}` };
+  }
+}
+
+async function runScriptable() {
+  const rawParam = typeof args !== "undefined" ? args.shortcutParameter : undefined;
+  const opts = parseShortcutParam(rawParam);
+  const interactive = typeof config !== "undefined" ? Boolean(config.runsInApp) : true;
+  const setShortcutOutput = (val) => {
+    if (typeof Script !== "undefined" && Script.setShortcutOutput) {
+      Script.setShortcutOutput(val);
+    }
+  };
+
+  const creds = await ensureCredentials(opts.reset);
+  if (!creds) {
+    if (interactive) await notifyAndOutput("XMUM Attendance", "Setup cancelled.", false);
+    else setShortcutOutput("CANCELLED");
+    Script.complete();
+    return;
+  }
+
+  const apCache = createScriptableApCache();
+  await executeAttendanceFlow(opts, {
+    creds,
+    interactive,
+    loginCas: loginCasScriptable,
+    fetchSemester: fetchSemesterId,
+    fetchClasses: fetchTodayClasses,
+    submitAttendance: (session, payload) =>
+      acadApi(session, "/mobile/api/jwxt-ktkq/mobile/attendanceStudent/updateStuAttendance", "POST", payload),
+    promptPin: async (courseLabel) => {
       const pinAlert = new Alert();
       pinAlert.title = "Attendance PIN Required";
       pinAlert.message = `Enter code for ${courseLabel}:`;
       pinAlert.addTextField("PIN / Code", "");
       pinAlert.addAction("Sign In");
       pinAlert.addCancelAction("Cancel");
-      if ((await pinAlert.presentAlert()) !== -1) {
-        pinCode = (pinAlert.textFieldValue(0) || "").trim();
-        if (pinCode) {
-          submitPayload.quickResponse = pinCode;
-          res = await acadApi(
-            session,
-            "/mobile/api/jwxt-ktkq/mobile/attendanceStudent/updateStuAttendance",
-            "POST",
-            submitPayload
-          );
-          msg = (res && res.meta && res.meta.message) || "";
-        }
-      }
-    }
-
-    const refreshed = await fetchTodayClasses(session, semesterId).catch(() => []);
-    const verified = refreshed.some((r) => String(r.settingId || "") === String(cls.settingId) && isSignedIn(r));
-    const ok = verified || (res && res.meta && res.meta.success === true) || (res && res.data === true);
-
-    if (ok) {
-      await notifyAndOutput("XMUM Attendance ✅", `Signed in: ${courseLabel} (${roomLabel})`, interactive);
-    } else {
-      const errDetail = msg || "Check that your iPhone is connected to Student / Student-5G Wi-Fi inside the classroom.";
-      await notifyAndOutput("XMUM Attendance ❌", errDetail, interactive, { offerWifiSettings: true });
-    }
-  } catch (err) {
-    if (err && err.code === "ACAD_INVALID_LOGIN" && interactive) {
+      if ((await pinAlert.presentAlert()) === -1) return "";
+      return (pinAlert.textFieldValue(0) || "").trim();
+    },
+    promptUpdateCreds: async (username) => {
       const retry = new Alert();
       retry.title = "CAS Login Failed";
       retry.message = "Stored password was rejected. Update saved Keychain credentials?";
       retry.addAction("Update Credentials");
       retry.addCancelAction("Close");
       if ((await retry.presentAlert()) === 0) {
-        await promptCredentials(creds.username);
+        await promptCredentials(username);
       }
-    } else {
-      const errMsg = (err && err.message) || "Unexpected error";
-      await notifyAndOutput("XMUM Attendance ❌", errMsg, interactive, {
-        offerWifiSettings: /network|offline|timed out|wifi|host|connect/i.test(errMsg),
-      });
-    }
-  }
+    },
+    notify: notifyAndOutput,
+    setShortcutOutput,
+    loadCache: () => apCache.load(),
+    saveCache: (data) => apCache.save(data),
+    fetchRoomAps: fetchRoomApsScriptable,
+    postRoomAp: postRoomApScriptable,
+  });
   Script.complete();
 }
 
@@ -806,5 +1279,24 @@ if (typeof Request !== "undefined" && typeof Keychain !== "undefined") {
 }
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { encryptCasPassword, toFormBody, getStatusCode, isOpenForStudent, isSignedIn };
+  module.exports = {
+    AP_REGISTRY_URL,
+    REFRESH_WIFI_TOKEN,
+    encryptCasPassword,
+    toFormBody,
+    getStatusCode,
+    isOpenForStudent,
+    isSignedIn,
+    isCampusSsid,
+    normalizeRoomName,
+    normalizeBssid,
+    rssiToSignalPct,
+    inferWifiBand,
+    parseShortcutParam,
+    isRetryableNetworkError,
+    withNetworkRetry,
+    checkRoomApMatch,
+    reportVerifiedRoomAp,
+    executeAttendanceFlow,
+  };
 }

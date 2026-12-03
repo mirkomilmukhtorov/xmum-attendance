@@ -55,7 +55,22 @@ Or download `XMUM-Attendance-macOS.dmg` from [**Releases**](https://github.com/m
 1. Install [**Scriptable**](https://apps.apple.com/app/scriptable/id1405459188) (free on the App Store).
 2. Download [`XMUM-Attendance-Scriptable.js`](mobile/ios/XMUM-Attendance-Scriptable.js) (or copy-paste it into a new Scriptable script named `XMUM Attendance`).
 3. Tap **▶** once in Scriptable to save your XMUM ID & CAS password in **iOS Keychain**.
-4. **1-Tap Home Screen icon:** Open Apple **Shortcuts** → **`+`** → **Run Script (Scriptable)** → pick `XMUM Attendance` → turn **Run In App: OFF** & **Show When Run: OFF** → **Add to Home Screen** (optional: use [`assets/icon.png`](assets/icon.png) as the icon).
+4. **1-Tap Home Screen icon with Smart Wi-Fi AP Refresh (iOS 17+):** Because iOS does not allow third-party apps to toggle Wi-Fi directly, create one Apple **Shortcut** that checks your current classroom AP first and only cycles Wi-Fi when you are on a sticky corridor AP or off Campus Wi-Fi:
+   1. **Get Network Details** → `Network Name` of `Wi-Fi`
+   2. **Get Network Details** → `BSSID` of `Wi-Fi`
+   3. **Get Network Details** → `RSSI` of `Wi-Fi`
+   4. **Dictionary** → `mode` = `smart`, `ssid` = *[Network Name]*, `bssid` = *[BSSID]*, `rssi` = *[RSSI]* *(optional: add `syncAp` = `false` to keep Room-AP mapping local-only)*
+   5. **Run Script (Scriptable)** → `XMUM Attendance`, **Parameter** = *[Dictionary]*, **Run In App: OFF**, **Show When Run: OFF**
+   6. **If** *[Script Result]* **is** `REFRESH_WIFI`:
+      - **Set Wi-Fi** → `Off`
+      - **Wait** → `2 seconds`
+      - **Set Wi-Fi** → `On`
+      - **Repeat 12 times**: **Get Network Details** (`Network Name` of `Wi-Fi`) → **If** *[Network Name]* **does not begin with** `Student` → **Wait** `1 second` → **End If** → **End Repeat**
+      - **Wait** → `2 seconds` *(lets DHCP finish on the new classroom AP)*
+      - Re-read **Get Network Details** (`Network Name`, `BSSID`, `RSSI`) → **Dictionary** (`mode` = `checkin`, `ssid`, `bssid`, `rssi`)
+      - **Run Script (Scriptable)** → `XMUM Attendance`, **Parameter** = *[Dictionary]*, **Run In App: OFF**, **Show When Run: OFF**
+   7. **End If** → **Add to Home Screen** (optional: use [`assets/icon.png`](assets/icon.png) as the icon).
+   - *Simple fallback:* A single **Run Script (Scriptable)** action with no parameter still works directly without Wi-Fi auto-refresh.
    - *Tip:* Add a **Shortcuts Automation → Wi-Fi → When I join `Student`** to auto-run when you walk into class!
 
 ---
@@ -93,6 +108,6 @@ python3 app_entry.py --cli --reset            # Clear saved credentials
   - **macOS / iOS:** Stored locally in Apple **Keychain** (`xmum-attendance` on macOS; iOS Keychain on iPhone).
   - **Android / Linux:** Stored locally in `~/.xmum-attendance.env` with `chmod 600`.
 - **Optional Community Room-AP Registry (`https://xmum-ap.149-118-48-80.sslip.io`):**
-  - After a verified classroom sign-in, if **Sync APs** is enabled (default ON in GUI; disable anytime via the **Sync APs** checkbox or `--no-ap-sync`), the app shares **only** the anonymous classroom name, Wi-Fi AP BSSID, SSID/band, and signal % (`{roomName, bssid, ssid, band, signalPct}`) — **never** your Student ID, password, or identity.
-  - When background alerts detect open attendance, it checks whether your laptop is on the classroom's mapped AP or needs a Wi-Fi AP refresh once seated. *(Note: macOS Sonoma/Sequoia hides BSSIDs unless Location Services access is granted, so Windows 10/11 contributes most room APs.)*
+  - After a verified classroom sign-in, if **Sync APs** is enabled (default ON in GUI; disable anytime via the **Sync APs** checkbox, `--no-ap-sync`, or `syncAp: false` on iOS), the app shares **only** the anonymous classroom name, Wi-Fi AP BSSID, SSID/band, and signal % (`{roomName, bssid, ssid, band, signalPct}`) — **never** your Student ID, password, or identity.
+  - Before check-in (Desktop & iOS Smart Shortcut), it checks whether your device is already on the classroom's mapped AP or needs a Wi-Fi AP refresh once seated. *(Note: macOS Sonoma/Sequoia hides BSSIDs unless Location Services access is granted, so Windows 10/11 and iOS 17+ contribute most room APs.)*
 - Pure Python standard library + zero third-party runtime packages — every line is auditable in [`xmum_attendance/`](xmum_attendance/) and [`server/`](server/).
