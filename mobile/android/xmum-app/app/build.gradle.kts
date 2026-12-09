@@ -5,7 +5,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val appVersionName = "1.7.2"
+val appVersionName = "1.8.1"
 val appVersionCode = 10702
 
 android {
