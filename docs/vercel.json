@@ -1,0 +1,41 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "cleanUrls": true,
+  "redirects": [
+    {
+      "source": "/dl/XMUM-Attendance-Windows.exe",
+      "destination": "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest/download/XMUM-Attendance-Windows.exe",
+      "permanent": false
+    },
+    {
+      "source": "/dl/XMUM-Attendance-macOS.dmg",
+      "destination": "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest/download/XMUM-Attendance-macOS.dmg",
+      "permanent": false
+    },
+    {
+      "source": "/dl/XMUM-Attendance-Android.apk",
+      "destination": "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest/download/XMUM-Attendance-Android.apk",
+      "permanent": false
+    },
+    {
+      "source": "/dl/XMUM-Attendance-Setup.shortcut",
+      "destination": "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest/download/XMUM-Attendance-Setup.shortcut",
+      "permanent": false
+    },
+    {
+      "source": "/dl/XMUM-Attendance.shortcut",
+      "destination": "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest/download/XMUM-Attendance.shortcut",
+      "permanent": false
+    },
+    {
+      "source": "/mac.sh",
+      "destination": "https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/installers/install-mac.sh",
+      "permanent": false
+    },
+    {
+      "source": "/termux.sh",
+      "destination": "https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/mobile/android/install-termux.sh",
+      "permanent": false
+    }
+  ]
+}

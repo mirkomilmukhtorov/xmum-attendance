@@ -10,7 +10,7 @@
   <meta property="og:title" content="XMUM Attendance" />
   <meta property="og:description" content="One-tap classroom attendance check-in on XMUM campus Wi-Fi for Mac, Windows, iPhone, and Android." />
   <meta property="og:type" content="website" />
-  <meta property="og:image" content="https://mirkomilmukhtorov.github.io/xmum-attendance/icon.png" />
+  <meta property="og:image" content="https://xmum-att.vercel.app/icon.png" />
   <link rel="icon" type="image/png" href="icon.png" />
   <link rel="preload" href="fonts/schibsted-grotesk-latin.woff2" as="font" type="font/woff2" crossorigin />
   <style>
@@ -991,9 +991,9 @@
         <img src="icon.png" alt="" width="30" height="30" />
         <span>XMUM Attendance</span>
       </a>
-      <nav class="topbar-meta" aria-label="Release links">
-        <span id="version-label">Open source</span>
-        <a href="https://github.com/mirkomilmukhtorov/xmum-attendance" target="_blank" rel="noopener">GitHub</a>
+      <nav class="topbar-meta" aria-label="Version">
+        <span id="version-label">v1.7.0</span>
+        <a href="#how-heading">Privacy</a>
       </nav>
     </div>
   </header>
@@ -1024,11 +1024,11 @@
             <!-- iPhone Actions -->
             <div class="action-panel" data-actions="ios">
               <div class="cta-row">
-                <a class="btn btn-primary" href="https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/mobile/ios/XMUM-Attendance-Setup.shortcut">
+                <a class="btn btn-primary" href="https://xmum-att.vercel.app/dl/XMUM-Attendance-Setup.shortcut">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>
                   Install iPhone script
                 </a>
-                <a class="btn btn-secondary" href="https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/mobile/ios/XMUM-Attendance.shortcut">
+                <a class="btn btn-secondary" href="https://xmum-att.vercel.app/dl/XMUM-Attendance.shortcut">
                   Add check-in Shortcut
                 </a>
               </div>
@@ -1040,7 +1040,7 @@
             <!-- Android Actions -->
             <div class="action-panel" data-actions="android">
               <div class="cta-row">
-                <a class="btn btn-primary" href="https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest/download/XMUM-Attendance-Android.apk">
+                <a class="btn btn-primary" href="https://xmum-att.vercel.app/dl/XMUM-Attendance-Android.apk">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>
                   Download Android app (.apk)
                 </a>
@@ -1053,11 +1053,11 @@
             <!-- Mac Actions -->
             <div class="action-panel" data-actions="macos">
               <div class="cta-row">
-                <a class="btn btn-primary" href="https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest/download/XMUM-Attendance-macOS.dmg">
+                <a class="btn btn-primary" href="https://xmum-att.vercel.app/dl/XMUM-Attendance-macOS.dmg">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>
                   Download for Mac (.dmg)
                 </a>
-                <button class="btn btn-secondary" type="button" data-copy="curl -fsSL https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/installers/install-mac.sh | bash">
+                <button class="btn btn-secondary" type="button" data-copy="curl -fsSL https://xmum-att.vercel.app/mac.sh | bash">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
                   Copy Terminal installer
                 </button>
@@ -1070,7 +1070,7 @@
             <!-- Windows Actions -->
             <div class="action-panel" data-actions="windows">
               <div class="cta-row">
-                <a class="btn btn-primary" href="https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest/download/XMUM-Attendance-Windows.exe">
+                <a class="btn btn-primary" href="https://xmum-att.vercel.app/dl/XMUM-Attendance-Windows.exe">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>
                   Download for Windows (.exe)
                 </a>
@@ -1162,8 +1162,8 @@
               <details class="alt-install">
                 <summary>Use Termux CLI instead</summary>
                 <div class="cmd-row">
-                  <code>curl -fsSL https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/mobile/android/install-termux.sh | bash</code>
-                  <button class="copy-btn" type="button" data-copy="curl -fsSL https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/mobile/android/install-termux.sh | bash">Copy</button>
+                  <code>curl -fsSL https://xmum-att.vercel.app/termux.sh | bash</code>
+                  <button class="copy-btn" type="button" data-copy="curl -fsSL https://xmum-att.vercel.app/termux.sh | bash">Copy</button>
                 </div>
               </details>
             </div>
@@ -1186,8 +1186,8 @@
               <div>
                 <p class="aside-label">Terminal installer (skips Gatekeeper)</p>
                 <div class="cmd-row">
-                  <code>curl -fsSL https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/installers/install-mac.sh | bash</code>
-                  <button class="copy-btn" type="button" data-copy="curl -fsSL https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/installers/install-mac.sh | bash">Copy</button>
+                  <code>curl -fsSL https://xmum-att.vercel.app/mac.sh | bash</code>
+                  <button class="copy-btn" type="button" data-copy="curl -fsSL https://xmum-att.vercel.app/mac.sh | bash">Copy</button>
                 </div>
               </div>
               <div class="note-box">
@@ -1253,9 +1253,8 @@
     <div class="wrap footer-inner">
       <span>XMUM Attendance</span>
       <div class="footer-links">
-        <a href="https://github.com/mirkomilmukhtorov/xmum-attendance" target="_blank" rel="noopener">Source on GitHub</a>
-        <a href="https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest" target="_blank" rel="noopener">Latest release</a>
-        <a href="https://github.com/mirkomilmukhtorov/xmum-attendance/issues" target="_blank" rel="noopener">Report an issue</a>
+        <a href="#main">Downloads</a>
+        <a href="#how-heading">Privacy &amp; Wi-Fi</a>
       </div>
     </div>
   </footer>

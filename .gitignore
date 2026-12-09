@@ -15,6 +15,7 @@ credentials.json
 
 # Android / Gradle
 .gradle/
+.kotlin/
 local.properties
 *.apk
 *.aab
@@ -26,3 +27,4 @@ mobile/android/xmum-app/app/build/
 # OS
 .DS_Store
 Thumbs.db
+.vercel/

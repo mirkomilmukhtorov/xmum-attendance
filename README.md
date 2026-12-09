@@ -11,7 +11,7 @@
 
 <p align="center">
   <strong>👉 Easy Download Page (auto-detects your device, no GitHub needed):</strong><br/>
-  <a href="https://mirkomilmukhtorov.github.io/xmum-attendance/"><strong>https://mirkomilmukhtorov.github.io/xmum-attendance/</strong></a>
+  <a href="https://xmum-att.vercel.app"><strong>https://xmum-att.vercel.app</strong></a>
 </p>
 
 ---
@@ -88,7 +88,7 @@ Or download `XMUM-Attendance-macOS.dmg` from [**Releases**](https://github.com/m
 
 ### Android (1-Tap Standalone `.apk` — Recommended)
 
-1. Download **`XMUM-Attendance-Android.apk`** from the [**Download Page**](https://mirkomilmukhtorov.github.io/xmum-attendance/) or [**Latest Release**](https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest).
+1. Download **`XMUM-Attendance-Android.apk`** from the [**Download Page**](https://xmum-att.vercel.app) or [**Latest Release**](https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest).
 2. Tap the APK to install *(allow **Install unknown apps** for your browser once)*.
 3. Open **XMUM Attendance**, sign in once (encrypted with **Android Keystore**, preserved across updates), and optionally add the **XMUM Check In** Home Screen widget. Includes Yesterday/Today/Tomorrow schedule, PIN prompt, Room-AP matching & sync, and built-in update alerts.
 
