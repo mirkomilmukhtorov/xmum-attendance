@@ -1996,6 +1996,134 @@ const expectedRsa = process.argv[2];
     assert.strictEqual(state.cache["A2#G11"], undefined);
   }
 
+  // 4k. Default smart mode inference for loop shortcut ({attempt, maxAttempts, ssid, bssid, rssi} with no mode key)
+  {
+    const p1 = mod.parseShortcutParam({ attempt: "1", maxAttempts: "3", ssid: "Student-5G", bssid: "aa:bb:cc:dd:ee:99", rssi: -58 });
+    assert.strictEqual(p1.mode, "smart");
+    assert.strictEqual(p1.attempt, 1);
+    assert.strictEqual(p1.maxAttempts, 3);
+    assert.strictEqual(p1.syncAp, true);
+  }
+
+  // 4l. Full 3-attempt loop with Room-AP Recheck:
+  //     Attempt 1: wrong AP -> caches VPS APs & returns REFRESH_WIFI
+  //     Attempt 2: STILL wrong AP -> RECHECKS Room AP & returns REFRESH_WIFI again (0 submits!)
+  //     Attempt 3: landed on classroom AP -> matches local cache & signs in + syncs AP
+  {
+    let vpsFetches = 0;
+    const { deps, state } = makeDeps({
+      fetchRoomAps: async () => {
+        vpsFetches++;
+        return [{ bssid: "aa:bb:cc:dd:ee:11", ssid: "Student-5G", band: "5 GHz", seenCount: 4 }];
+      },
+    });
+    const r1 = await mod.executeAttendanceFlow(
+      mod.parseShortcutParam({ attempt: 1, maxAttempts: 3, ssid: "Student-5G", bssid: "aa:bb:cc:dd:ee:99", rssi: -60 }),
+      deps
+    );
+    assert.strictEqual(r1.outcome, "refresh_wifi");
+    assert.strictEqual(r1.reason, "different_ap");
+    assert.strictEqual(vpsFetches, 1);
+    assert.strictEqual(state.cache["A2#G11"][0].bssid, "aa:bb:cc:dd:ee:11");
+    assert.strictEqual(state.submits.length, 0);
+    assert.strictEqual(state.notices.length, 0);
+
+    const r2 = await mod.executeAttendanceFlow(
+      mod.parseShortcutParam({ attempt: 2, maxAttempts: 3, ssid: "Student-5G", bssid: "aa:bb:cc:dd:ee:99", rssi: -61 }),
+      deps
+    );
+    assert.strictEqual(r2.outcome, "refresh_wifi");
+    assert.strictEqual(r2.reason, "recheck_different_ap");
+    assert.strictEqual(vpsFetches, 2);
+    assert.strictEqual(state.submits.length, 0);
+    assert.strictEqual(state.notices.length, 0);
+
+    const r3 = await mod.executeAttendanceFlow(
+      mod.parseShortcutParam({ attempt: 3, maxAttempts: 3, ssid: "Student-5G", bssid: "aa:bb:cc:dd:ee:11", rssi: -52 }),
+      deps
+    );
+    assert.strictEqual(r3.outcome, "signed_in");
+    assert.strictEqual(r3.apMatch.status, "matched");
+    assert.strictEqual(state.submits.length, 1);
+    assert.strictEqual(state.posts.length, 1);
+    assert.strictEqual(state.posts[0].bssid, "aa:bb:cc:dd:ee:11");
+  }
+
+  // 4m. Attempt 2 recheck for brand-new unmapped room (unknown, on Student-5G) submits immediately & teaches VPS
+  {
+    const { deps, state } = makeDeps();
+    const r1 = await mod.executeAttendanceFlow(
+      mod.parseShortcutParam({ attempt: 1, maxAttempts: 3, ssid: "Student-5G", bssid: "aa:bb:cc:dd:ee:55", rssi: -55 }),
+      deps
+    );
+    assert.strictEqual(r1.outcome, "refresh_wifi");
+    assert.strictEqual(r1.reason, "unknown");
+    assert.strictEqual(state.submits.length, 0);
+
+    const r2 = await mod.executeAttendanceFlow(
+      mod.parseShortcutParam({ attempt: 2, maxAttempts: 3, ssid: "Student-5G", bssid: "aa:bb:cc:dd:ee:55", rssi: -54 }),
+      deps
+    );
+    assert.strictEqual(r2.outcome, "signed_in");
+    assert.strictEqual(state.submits.length, 1);
+    assert.strictEqual(state.posts.length, 1);
+    assert.strictEqual(state.posts[0].bssid, "aa:bb:cc:dd:ee:55");
+  }
+
+  // 4n. Off-campus on Attempt 2 -> refreshes again; still off-campus on Attempt 3 -> fails cleanly without submitting
+  {
+    const { deps, state } = makeDeps();
+    const r2 = await mod.executeAttendanceFlow(
+      mod.parseShortcutParam({ attempt: 2, maxAttempts: 3, ssid: "HomeWiFi", bssid: "aa:bb:cc:dd:ee:99", rssi: -55 }),
+      deps
+    );
+    assert.strictEqual(r2.outcome, "refresh_wifi");
+    assert.strictEqual(r2.reason, "recheck_off_campus");
+    assert.strictEqual(state.submits.length, 0);
+
+    const r3 = await mod.executeAttendanceFlow(
+      mod.parseShortcutParam({ attempt: 3, maxAttempts: 3, ssid: "HomeWiFi", bssid: "aa:bb:cc:dd:ee:99", rssi: -55 }),
+      deps
+    );
+    assert.strictEqual(r3.outcome, "failed");
+    assert.strictEqual(r3.reason, "off_campus");
+    assert.strictEqual(state.submits.length, 0);
+    assert.strictEqual(state.notices.length, 1);
+  }
+
+  // 4o. Final Attempt 3 still on different AP -> tries submit; if rejected, includes AP mismatch details
+  {
+    let submitCount = 0;
+    const { deps, state } = makeDeps({
+      initialCache: { "A2#G11": [{ bssid: "aa:bb:cc:dd:ee:11" }] },
+      submitAttendance: async () => {
+        submitCount++;
+        return { meta: { success: false, message: "Outside classroom range" }, data: false };
+      },
+    });
+    const r3 = await mod.executeAttendanceFlow(
+      mod.parseShortcutParam({ attempt: 3, maxAttempts: 3, ssid: "Student-5G", bssid: "aa:bb:cc:dd:ee:99", rssi: -58 }),
+      deps
+    );
+    assert.strictEqual(r3.outcome, "failed");
+    assert.strictEqual(submitCount, 1);
+    assert.ok(r3.output.includes("aa:bb:cc:dd:ee:99"), r3.output);
+    assert.ok(r3.output.includes("A2#G11"), r3.output);
+  }
+
+  // 4p. Already signed in with valid campus Wi-Fi still records & syncs verified Room AP
+  {
+    const { deps, state } = makeDeps({ fetchClasses: async () => [signedCls] });
+    const r = await mod.executeAttendanceFlow(
+      mod.parseShortcutParam({ attempt: 1, maxAttempts: 3, ssid: "Student-5G", bssid: "aa:bb:cc:dd:ee:11", rssi: -55 }),
+      deps
+    );
+    assert.strictEqual(r.outcome, "already_signed_in");
+    assert.strictEqual(state.posts.length, 1);
+    assert.strictEqual(state.posts[0].roomName, "A2#G11");
+    assert.strictEqual(state.posts[0].bssid, "aa:bb:cc:dd:ee:11");
+  }
+
   console.log("IOS_SMART_TESTS_OK");
 })().catch((err) => {
   console.error(err);
@@ -2010,6 +2138,71 @@ const expectedRsa = process.argv[2];
         )
         self.assertEqual(proc.returncode, 0, msg=f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
         self.assertIn("IOS_SMART_TESTS_OK", proc.stdout)
+
+    def test_ios_shortcut_builder_and_signed_artifact(self):
+        import importlib.util
+        import plistlib
+
+        root = Path(__file__).resolve().parent.parent
+        builder_path = root / "mobile" / "ios" / "build_shortcut.py"
+        signed_path = root / "mobile" / "ios" / "XMUM-Attendance.shortcut"
+        self.assertTrue(builder_path.is_file())
+        self.assertTrue(signed_path.is_file())
+
+        # Committed .shortcut artifact must be Apple-signed (AEA1 archive header)
+        signed_bytes = signed_path.read_bytes()
+        self.assertTrue(signed_bytes.startswith(b"AEA1"), "XMUM-Attendance.shortcut must be signed with `shortcuts sign`")
+        self.assertGreater(len(signed_bytes), 2048)
+
+        spec = importlib.util.spec_from_file_location("xmum_ios_build_shortcut", builder_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        wf = mod.build_shortcut_dict()
+        actions = wf["WFWorkflowActions"]
+        self.assertEqual(actions[0]["WFWorkflowActionIdentifier"], "is.workflow.actions.repeat.count")
+        self.assertEqual(actions[0]["WFWorkflowActionParameters"]["WFRepeatCount"], 3)
+
+        # Verify balanced control flow groups (Repeat / If)
+        open_groups = []
+        for act in actions:
+            params = act["WFWorkflowActionParameters"]
+            mode = params.get("WFControlFlowMode")
+            gid = params.get("GroupingIdentifier")
+            if mode == 0:
+                open_groups.append(gid)
+            elif mode == 1:
+                self.assertTrue(open_groups and open_groups[-1] == gid)
+            elif mode == 2:
+                self.assertEqual(open_groups.pop(), gid)
+        self.assertEqual(open_groups, [])
+
+        # Verify Dictionary keys & Scriptable Run Script action
+        dict_act = next(a for a in actions if a["WFWorkflowActionIdentifier"] == "is.workflow.actions.dictionary")
+        keys = [
+            item["WFKey"]["Value"]["string"]
+            for item in dict_act["WFWorkflowActionParameters"]["WFItems"]["Value"]["WFDictionaryFieldValueItems"]
+        ]
+        self.assertEqual(keys, ["attempt", "maxAttempts", "ssid", "bssid", "rssi"])
+
+        run_act = next(
+            a for a in actions if a["WFWorkflowActionIdentifier"] == "dk.simonbs.Scriptable.ParameterizedRunScriptIntent"
+        )
+        run_params = run_act["WFWorkflowActionParameters"]
+        self.assertEqual(run_params["fileName"], "XMUM Attendance")
+        self.assertFalse(run_params["ShowWhenRun"])
+        self.assertFalse(run_params["runInApp"])
+        self.assertEqual(
+            run_params["parameter"]["Value"]["OutputUUID"],
+            dict_act["WFWorkflowActionParameters"]["UUID"],
+        )
+
+        # Verify unsigned binary plist round-trips cleanly
+        with tempfile.TemporaryDirectory() as tmp:
+            out_p = Path(tmp) / "test.shortcut"
+            mod.write_shortcut(out_p, sign=False)
+            loaded = plistlib.loads(out_p.read_bytes())
+            self.assertEqual(len(loaded["WFWorkflowActions"]), len(actions))
 
 
 if __name__ == "__main__":

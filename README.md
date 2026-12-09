@@ -50,28 +50,33 @@ Or download `XMUM-Attendance-macOS.dmg` from [**Releases**](https://github.com/m
 
 ---
 
-### iPhone (iOS Scriptable + Apple Shortcuts)
+### iPhone (iOS Scriptable + 1-Tap Apple Shortcut)
 
 1. Install [**Scriptable**](https://apps.apple.com/app/scriptable/id1405459188) (free on the App Store).
-2. Download [`XMUM-Attendance-Scriptable.js`](mobile/ios/XMUM-Attendance-Scriptable.js) (or copy-paste it into a new Scriptable script named `XMUM Attendance`).
-3. Tap **▶** once in Scriptable to save your XMUM ID & CAS password in **iOS Keychain**.
-4. **1-Tap Home Screen icon with Smart Wi-Fi AP Refresh (iOS 17+):** Because iOS does not allow third-party apps to toggle Wi-Fi directly, create one Apple **Shortcut** that checks your current classroom AP first and only cycles Wi-Fi when you are on a sticky corridor AP or off Campus Wi-Fi:
+2. Download [`XMUM-Attendance-Scriptable.js`](https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/mobile/ios/XMUM-Attendance-Scriptable.js) (or copy-paste it into a new Scriptable script named **`XMUM Attendance`**), then tap **▶** once in Scriptable to save your XMUM ID & CAS password in **iOS Keychain**.
+3. On your iPhone in Safari, download [**`XMUM-Attendance.shortcut`**](https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/mobile/ios/XMUM-Attendance.shortcut) (Apple-signed, ready to import) → tap **Add Shortcut** → tap **⋯ → Add to Home Screen** *(optional: use [`assets/icon.png`](assets/icon.png) as the icon)*.
+   - **How it works:** Automatically checks if you're already on the classroom's Wi-Fi AP (0 Wi-Fi toggles when matched). If you're on a sticky corridor AP or off Campus Wi-Fi, it cycles Wi-Fi, waits for `Student`, **rechecks the Room AP** (up to 3 passes so a sticky AP reconnect gets retried automatically), signs in, verifies, and syncs the room AP.
+   - *Tip:* Add a **Shortcuts Automation → Wi-Fi → When I join `Student`** → **Run Shortcut (`XMUM Attendance`)** to auto-run when you walk into class!
+   - *Simple fallback:* Running `XMUM Attendance` directly in Scriptable (with no Shortcut parameter) still works anytime without Wi-Fi auto-refresh.
+
+<details>
+<summary>Optional: Build the Shortcut manually (1 compact loop)</summary>
+
+1. **Repeat 3 times**
    1. **Get Network Details** → `Network Name` of `Wi-Fi`
    2. **Get Network Details** → `BSSID` of `Wi-Fi`
    3. **Get Network Details** → `RSSI` of `Wi-Fi`
-   4. **Dictionary** → `mode` = `smart`, `ssid` = *[Network Name]*, `bssid` = *[BSSID]*, `rssi` = *[RSSI]* *(optional: add `syncAp` = `false` to keep Room-AP mapping local-only)*
+   4. **Dictionary** → `attempt` = *[Repeat Index]*, `maxAttempts` = `3`, `ssid` = *[Network Name]*, `bssid` = *[BSSID]*, `rssi` = *[RSSI]*
    5. **Run Script (Scriptable)** → `XMUM Attendance`, **Parameter** = *[Dictionary]*, **Run In App: OFF**, **Show When Run: OFF**
    6. **If** *[Script Result]* **is** `REFRESH_WIFI`:
-      - **Set Wi-Fi** → `Off`
-      - **Wait** → `2 seconds`
-      - **Set Wi-Fi** → `On`
-      - **Repeat 12 times**: **Get Network Details** (`Network Name` of `Wi-Fi`) → **If** *[Network Name]* **does not begin with** `Student` → **Wait** `1 second` → **End If** → **End Repeat**
-      - **Wait** → `2 seconds` *(lets DHCP finish on the new classroom AP)*
-      - Re-read **Get Network Details** (`Network Name`, `BSSID`, `RSSI`) → **Dictionary** (`mode` = `checkin`, `ssid`, `bssid`, `rssi`)
-      - **Run Script (Scriptable)** → `XMUM Attendance`, **Parameter** = *[Dictionary]*, **Run In App: OFF**, **Show When Run: OFF**
-   7. **End If** → **Add to Home Screen** (optional: use [`assets/icon.png`](assets/icon.png) as the icon).
-   - *Simple fallback:* A single **Run Script (Scriptable)** action with no parameter still works directly without Wi-Fi auto-refresh.
-   - *Tip:* Add a **Shortcuts Automation → Wi-Fi → When I join `Student`** to auto-run when you walk into class!
+      - **Set Wi-Fi** → `Off` → **Wait** `2 seconds` → **Set Wi-Fi** → `On`
+      - **Repeat 12 times**: **Get Network Details** (`Network Name` of `Wi-Fi`) → **If** *[Network Name]* **begins with** `Student` → *(empty)* **Otherwise** → **Wait** `1 second` → **End If** → **End Repeat**
+      - **Wait** `2 seconds`
+   7. **Otherwise** → **Stop This Shortcut**
+   8. **End If**
+2. **End Repeat**
+
+</details>
 
 ---
 

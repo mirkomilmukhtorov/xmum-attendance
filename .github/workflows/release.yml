@@ -118,4 +118,5 @@ jobs:
             release-assets/XMUM-Attendance-Windows/XMUM-Attendance-Windows.exe
             release-assets/XMUM-Attendance-macOS/XMUM-Attendance-macOS.dmg
             mobile/ios/XMUM-Attendance-Scriptable.js
+            mobile/ios/XMUM-Attendance.shortcut
             mobile/android/android_checkin.py

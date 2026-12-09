@@ -4,7 +4,7 @@
 //
 // XMUM 1-Tap Attendance Check-In for iOS Scriptable + Apple Shortcuts
 // Runs directly on your iPhone over Campus Wi-Fi (Student / Student-5G) with iOS Keychain credentials.
-// Supports Smart Wi-Fi AP Refresh via Apple Shortcuts (skips Wi-Fi cycle when already on the classroom AP).
+// Supports Smart Wi-Fi AP Refresh + post-refresh Room-AP Recheck via Apple Shortcuts.
 
 const CAS_BASE = "https://cas.xmu.edu.my/lyuapServer";
 const ACAD_BASE = "https://acad.xmu.edu.my";
@@ -546,9 +546,18 @@ function parseBoolOption(val, defaultVal) {
   return defaultVal;
 }
 
+function parsePositiveInt(val, defaultVal, { min = 1, max = 10 } = {}) {
+  if (val == null || String(val).trim() === "") return defaultVal;
+  const n = Number(String(val).trim());
+  if (!Number.isFinite(n)) return defaultVal;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
 function parseShortcutParam(raw) {
   const base = {
     mode: "checkin",
+    attempt: 1,
+    maxAttempts: 1,
     reset: false,
     pin: "",
     ssid: "",
@@ -576,10 +585,12 @@ function parseShortcutParam(raw) {
       const lower = text.toLowerCase();
       if (lower === "reset") {
         base.reset = true;
-      } else if (lower === "smart") {
+      } else if (lower === "smart" || lower === "loop") {
         base.mode = "smart";
+        base.maxAttempts = 2;
       } else if (lower === "checkin" || lower === "refresh_done") {
         base.mode = "checkin";
+        base.maxAttempts = 1;
       } else {
         base.pin = text;
       }
@@ -599,8 +610,10 @@ function parseShortcutParam(raw) {
     return undefined;
   };
 
-  const modeRaw = String(pick("mode", "action") || "checkin").trim().toLowerCase();
-  base.mode = modeRaw === "smart" || modeRaw === "check" ? "smart" : "checkin";
+  const modeRaw = String(pick("mode", "action") || "").trim().toLowerCase();
+  const attemptRaw = pick("attempt", "pass", "try", "index", "repeatindex", "repeat index");
+  const maxAttemptsRaw = pick("maxattempts", "max_attempts", "maxtries", "max_tries", "limit");
+
   base.reset = parseBoolOption(pick("reset"), false) || modeRaw === "reset";
   base.pin = String(pick("pin", "code") || "").trim();
   base.ssid = String(pick("ssid", "network", "networkname", "network name") || "").trim().slice(0, 64);
@@ -610,6 +623,19 @@ function parseShortcutParam(raw) {
   base.syncAp = parseBoolOption(pick("syncap", "sync_ap", "sync"), true);
   const customUrl = String(pick("registryurl", "registry_url") || "").trim().replace(/\/+$/, "");
   if (customUrl && /^https?:\/\//i.test(customUrl)) base.registryUrl = customUrl;
+
+  const hasWifiOrAttempt = attemptRaw !== undefined || Boolean(base.ssid || base.bssid || base.signalPct != null);
+  if (modeRaw === "smart" || modeRaw === "check" || modeRaw === "loop") {
+    base.mode = "smart";
+  } else if (modeRaw === "checkin" || modeRaw === "refresh_done") {
+    base.mode = "checkin";
+  } else {
+    base.mode = hasWifiOrAttempt ? "smart" : "checkin";
+  }
+
+  base.attempt = parsePositiveInt(attemptRaw, 1, { min: 1, max: 5 });
+  const defaultMax = base.mode === "smart" ? (attemptRaw !== undefined ? 3 : 2) : 1;
+  base.maxAttempts = parsePositiveInt(maxAttemptsRaw, defaultMax, { min: 1, max: 5 });
   return base;
 }
 
@@ -681,25 +707,75 @@ function recordLocalRoomApInCache(cache, roomName, wifi) {
   return true;
 }
 
+function mergeRemoteRoomApsInCache(cache, roomName, remoteAps) {
+  const normRoom = normalizeRoomName(roomName);
+  if (!normRoom || !Array.isArray(remoteAps) || remoteAps.length === 0) return false;
+  const next = cache && typeof cache === "object" ? cache : {};
+  if (!Array.isArray(next[normRoom])) next[normRoom] = [];
+  const entries = next[normRoom];
+  let changed = false;
+
+  for (const item of remoteAps) {
+    const mac = normalizeBssid(item && item.bssid);
+    if (!mac) continue;
+    const ssid = String((item && item.ssid) || "").trim().slice(0, 64);
+    const band = String((item && item.band) || "").trim().slice(0, 32);
+    const sig = item && typeof item.maxSignalPct === "number" ? item.maxSignalPct : null;
+    const seen = Math.max(1, Number((item && item.seenCount) || 1) || 1);
+
+    const existing = entries.find((e) => normalizeBssid(e && e.bssid) === mac);
+    if (existing) {
+      if (!existing.ssid && ssid) {
+        existing.ssid = ssid;
+        changed = true;
+      }
+      if (!existing.band && band) {
+        existing.band = band;
+        changed = true;
+      }
+      if (sig != null && (typeof existing.maxSignalPct !== "number" || sig > existing.maxSignalPct)) {
+        existing.maxSignalPct = sig;
+        changed = true;
+      }
+      if (seen > (Number(existing.seenCount) || 1)) {
+        existing.seenCount = seen;
+        changed = true;
+      }
+    } else {
+      entries.push({
+        roomName: normRoom,
+        bssid: mac,
+        ssid,
+        band,
+        maxSignalPct: sig,
+        seenCount: seen,
+      });
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 async function checkRoomApMatch(roomName, wifi, deps = {}) {
   const normRoom = normalizeRoomName(roomName);
   const ssid = String((wifi && wifi.ssid) || "").trim();
   const currentBssid = normalizeBssid(wifi && wifi.bssid);
 
   if (!isCampusSsid(ssid)) {
-    return { status: "off_campus", matched: false, bssid: currentBssid };
+    return { status: "off_campus", matched: false, bssid: currentBssid, roomName: normRoom };
   }
   if (!currentBssid) {
-    return { status: "missing_bssid", matched: false, bssid: "" };
+    return { status: "missing_bssid", matched: false, bssid: "", roomName: normRoom };
   }
   if (!normRoom) {
-    return { status: "unknown", matched: false, bssid: currentBssid };
+    return { status: "unknown", matched: false, bssid: currentBssid, roomName: "" };
   }
 
   const loadCache = deps.loadCache || (() => ({}));
   const saveCache = deps.saveCache || (() => {});
   const fetchRoomAps = deps.fetchRoomAps || fetchRoomApsScriptable;
   const syncAp = deps.syncAp !== false;
+  const forceRemote = Boolean(deps.forceRemote);
   const registryUrl = deps.registryUrl || AP_REGISTRY_URL;
 
   const cache = loadCache() || {};
@@ -708,8 +784,8 @@ async function checkRoomApMatch(roomName, wifi, deps = {}) {
     const mac = normalizeBssid(item && item.bssid);
     if (mac) known.add(mac);
   }
-  if (known.has(currentBssid)) {
-    return { status: "matched", matched: true, source: "local", bssid: currentBssid, roomName: normRoom };
+  if (!forceRemote && known.has(currentBssid)) {
+    return { status: "matched", matched: true, source: "local", bssid: currentBssid, roomName: normRoom, knownCount: known.size };
   }
 
   if (syncAp) {
@@ -718,17 +794,21 @@ async function checkRoomApMatch(roomName, wifi, deps = {}) {
       const mac = normalizeBssid(item && item.bssid);
       if (mac) known.add(mac);
     }
+    const merged = mergeRemoteRoomApsInCache(cache, normRoom, remoteAps);
     if (known.has(currentBssid)) {
       recordLocalRoomApInCache(cache, normRoom, wifi);
       saveCache(cache);
-      return { status: "matched", matched: true, source: "registry", bssid: currentBssid, roomName: normRoom };
+      return { status: "matched", matched: true, source: "registry", bssid: currentBssid, roomName: normRoom, knownCount: known.size };
+    }
+    if (merged) {
+      saveCache(cache);
     }
   }
 
   if (known.size === 0) {
-    return { status: "unknown", matched: false, bssid: currentBssid, roomName: normRoom };
+    return { status: "unknown", matched: false, bssid: currentBssid, roomName: normRoom, knownCount: 0 };
   }
-  return { status: "different_ap", matched: false, bssid: currentBssid, roomName: normRoom };
+  return { status: "different_ap", matched: false, bssid: currentBssid, roomName: normRoom, knownCount: known.size };
 }
 
 async function reportVerifiedRoomAp(roomName, wifi, deps = {}) {
@@ -1038,7 +1118,22 @@ async function fetchTodayClasses(session, semesterId) {
     pageSize: 1000,
     param: { menuType: "4", arrangeDate: dateISO, semesterId },
   });
-  return (json && json.data && (json.data.records || json.data.list || json.data.rows)) || [];
+  const meta = json && typeof json.meta === "object" ? json.meta : {};
+  if (meta.success === false) {
+    throw new Error(meta.message || "Academic API returned success=false");
+  }
+  const statusCode = meta.statusCode;
+  if (statusCode != null && statusCode !== "" && String(statusCode) !== "200") {
+    throw new Error(meta.message || `Academic API statusCode ${statusCode}`);
+  }
+  if (!json || !json.data || typeof json.data !== "object") {
+    throw new Error("Network error: invalid data payload on attendance query/opt");
+  }
+  const records = json.data.records || json.data.list || json.data.rows || [];
+  if (!Array.isArray(records)) {
+    throw new Error("Network error: non-list records on attendance query/opt");
+  }
+  return records;
 }
 
 async function notifyAndOutput(title, body, interactive, { offerWifiSettings = false } = {}) {
@@ -1086,6 +1181,10 @@ async function executeAttendanceFlow(opts, deps) {
   } = deps;
 
   const isSmart = opts.mode === "smart";
+  const attempt = Math.max(1, Number(opts.attempt) || 1);
+  const maxAttempts = Math.max(1, Number(opts.maxAttempts) || (isSmart ? 2 : 1));
+  const isFinalAttempt = !isSmart || attempt >= maxAttempts;
+  const hasWifiInfo = Boolean(opts.ssid || opts.bssid || opts.signalPct != null);
   const wifi = {
     ssid: opts.ssid,
     bssid: opts.bssid,
@@ -1104,7 +1203,7 @@ async function executeAttendanceFlow(opts, deps) {
   let pinCode = opts.pin || "";
 
   try {
-    const netAttempts = isSmart ? 1 : 3;
+    const netAttempts = isSmart && attempt === 1 ? 1 : 3;
     const session = await withNetworkRetry(() => loginCas(creds.username, creds.password), {
       attempts: netAttempts,
       baseDelayMs: 1500,
@@ -1122,6 +1221,7 @@ async function executeAttendanceFlow(opts, deps) {
       const { timeHHMM } = getMytParts(nowDate());
       const activeSigned = classes.find((c) => isClassActiveNow(c, timeHHMM) && isSignedIn(c));
       if (activeSigned) {
+        await reportVerifiedRoomAp(activeSigned.roomName || "", wifi, apDeps).catch(() => {});
         const label = `${activeSigned.courseCode || ""} ${activeSigned.courseName || ""}`.trim();
         await notify("XMUM Attendance ✅", `Already signed in: ${label}`, interactive);
         return { outcome: "already_signed_in", output: `XMUM Attendance ✅: Already signed in: ${label}` };
@@ -1134,11 +1234,27 @@ async function executeAttendanceFlow(opts, deps) {
     const courseLabel = `${cls.courseCode || ""} ${cls.courseName || "Class"}`.trim();
     const roomLabel = cls.roomName || cls.roomNumber || "Campus";
 
-    if (isSmart) {
-      const match = await checkRoomApMatch(cls.roomName || "", wifi, apDeps);
-      if (!match.matched) {
-        if (setShortcutOutput) setShortcutOutput(REFRESH_WIFI_TOKEN);
-        return { outcome: "refresh_wifi", reason: match.status, output: REFRESH_WIFI_TOKEN };
+    let apMatch = null;
+    if (isSmart || hasWifiInfo) {
+      apMatch = await checkRoomApMatch(cls.roomName || "", wifi, apDeps);
+    }
+
+    if (isSmart && apMatch) {
+      if (!isFinalAttempt) {
+        if (attempt === 1 && !apMatch.matched) {
+          if (setShortcutOutput) setShortcutOutput(REFRESH_WIFI_TOKEN);
+          return { outcome: "refresh_wifi", reason: apMatch.status, apMatch, output: REFRESH_WIFI_TOKEN };
+        }
+        // Recheck Room AP after Wi-Fi refresh: if still stuck on a different AP or off-campus, refresh again.
+        if (attempt > 1 && (apMatch.status === "different_ap" || apMatch.status === "off_campus")) {
+          if (setShortcutOutput) setShortcutOutput(REFRESH_WIFI_TOKEN);
+          return { outcome: "refresh_wifi", reason: `recheck_${apMatch.status}`, apMatch, output: REFRESH_WIFI_TOKEN };
+        }
+      } else if (apMatch.status === "off_campus") {
+        const curNet = wifi.ssid ? `currently on ${wifi.ssid}` : "Wi-Fi disconnected";
+        const detail = `Not on Student / Student-5G Wi-Fi (${curNet}). Connect to Student Wi-Fi in ${roomLabel} and try again.`;
+        await notify("XMUM Attendance ❌", detail, interactive, { offerWifiSettings: true });
+        return { outcome: "failed", reason: "off_campus", apMatch, output: `XMUM Attendance ❌: ${detail}` };
       }
     }
 
@@ -1174,24 +1290,30 @@ async function executeAttendanceFlow(opts, deps) {
     if (ok) {
       await reportVerifiedRoomAp(cls.roomName || "", wifi, apDeps).catch(() => {});
       await notify("XMUM Attendance ✅", `Signed in: ${courseLabel} (${roomLabel})`, interactive);
-      return { outcome: "signed_in", output: `XMUM Attendance ✅: Signed in: ${courseLabel} (${roomLabel})` };
+      return { outcome: "signed_in", apMatch, output: `XMUM Attendance ✅: Signed in: ${courseLabel} (${roomLabel})` };
     }
 
-    // In smart mode, if a mapped AP still failed while the slot remains open (and not a PIN error),
-    // return REFRESH_WIFI so Shortcuts cycles Wi-Fi and retries on a freshly associated classroom AP.
-    if (isSmart && !PIN_ERROR_RE.test(msg)) {
+    // In smart mode before the final attempt, if check-in still failed while the slot remains open
+    // (and not a PIN error), return REFRESH_WIFI so Shortcuts cycles Wi-Fi and rechecks on a fresh AP.
+    if (isSmart && !isFinalAttempt && !PIN_ERROR_RE.test(msg)) {
       const stillOpen =
         refreshed === null ||
         refreshedList.some((r) => String(r.settingId || "") === String(cls.settingId) && isOpenForStudent(r));
       if (stillOpen) {
         if (setShortcutOutput) setShortcutOutput(REFRESH_WIFI_TOKEN);
-        return { outcome: "refresh_wifi", reason: "submit_rejected_on_matched_ap", output: REFRESH_WIFI_TOKEN };
+        const reason = apMatch && apMatch.matched ? "submit_rejected_on_matched_ap" : "submit_rejected_recheck";
+        return { outcome: "refresh_wifi", reason, apMatch, output: REFRESH_WIFI_TOKEN };
       }
     }
 
-    const errDetail = msg || "Check that your iPhone is connected to Student / Student-5G Wi-Fi inside the classroom.";
+    let errDetail = msg || "Check that your iPhone is connected to Student / Student-5G Wi-Fi inside the classroom.";
+    if (!PIN_ERROR_RE.test(msg) && apMatch && apMatch.status === "different_ap") {
+      errDetail = msg
+        ? `${msg} (Still on different Wi-Fi AP ${apMatch.bssid} instead of ${roomLabel}.)`
+        : `Still on different Wi-Fi AP (${apMatch.bssid}) instead of ${roomLabel} — move closer or retry.`;
+    }
     await notify("XMUM Attendance ❌", errDetail, interactive, { offerWifiSettings: !PIN_ERROR_RE.test(msg) });
-    return { outcome: "failed", output: `XMUM Attendance ❌: ${errDetail}` };
+    return { outcome: "failed", apMatch, output: `XMUM Attendance ❌: ${errDetail}` };
   } catch (err) {
     if (err && err.code === "ACAD_INVALID_LOGIN") {
       if (interactive && promptUpdateCreds) {
@@ -1203,8 +1325,8 @@ async function executeAttendanceFlow(opts, deps) {
       return { outcome: "auth_error", output: `XMUM Attendance ❌: ${err.message || "CAS login failed."}` };
     }
 
-    // In smart mode, a network error (e.g. Wi-Fi turned off) signals Shortcuts to turn Wi-Fi on & retry.
-    if (isSmart && isRetryableNetworkError(err)) {
+    // In smart mode before the final attempt, a network error (e.g. Wi-Fi Off) triggers Shortcuts to cycle Wi-Fi.
+    if (isSmart && !isFinalAttempt && isRetryableNetworkError(err)) {
       if (setShortcutOutput) setShortcutOutput(REFRESH_WIFI_TOKEN);
       return { outcome: "refresh_wifi", reason: "network_error", output: REFRESH_WIFI_TOKEN };
     }
@@ -1295,6 +1417,8 @@ if (typeof module !== "undefined" && module.exports) {
     parseShortcutParam,
     isRetryableNetworkError,
     withNetworkRetry,
+    recordLocalRoomApInCache,
+    mergeRemoteRoomApsInCache,
     checkRoomApMatch,
     reportVerifiedRoomAp,
     executeAttendanceFlow,
