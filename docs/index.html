@@ -3,170 +3,364 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>XMUM Attendance — 1-Tap Classroom Check-In</title>
-  <meta name="description" content="1-tap local XMUM classroom attendance check-in for Windows, Mac, iPhone, and Android. Zero browser issues, 100% local credentials." />
+  <title>XMUM Attendance: One-tap classroom check-in</title>
+  <meta name="description" content="Sign in to XMUM classes on campus Wi-Fi from Mac, Windows, iPhone, or Android. Your CAS login stays encrypted on your own device." />
+  <meta name="theme-color" content="#fbfcfa" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#0d1210" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="XMUM Attendance" />
+  <meta property="og:description" content="One-tap classroom attendance check-in on XMUM campus Wi-Fi for Mac, Windows, iPhone, and Android." />
+  <meta property="og:type" content="website" />
+  <meta property="og:image" content="https://mirkomilmukhtorov.github.io/xmum-attendance/icon.png" />
   <link rel="icon" type="image/png" href="icon.png" />
+  <link rel="preload" href="fonts/schibsted-grotesk-latin.woff2" as="font" type="font/woff2" crossorigin />
   <style>
-    :root {
-      --bg: #f3f6f4;
-      --surface: #ffffff;
-      --surface-alt: #f7faf8;
-      --border: #dce4df;
-      --primary: #164630;
-      --primary-hover: #0f3523;
-      --hero: #143e2b;
-      --hero-accent: #2b7a54;
-      --hero-sub: #b8dbc9;
-      --text: #111827;
-      --muted: #52605a;
-      --subtle: #73827b;
-      --success-bg: #e8f5ee;
-      --success-fg: #14532d;
-      --warn-bg: #fef3c7;
-      --warn-fg: #92400e;
-      --sec-bg: #edf1ee;
-      --sec-hover: #e0e7e2;
+    @font-face {
+      font-family: "Schibsted Grotesk";
+      font-style: normal;
+      font-weight: 400 800;
+      font-display: swap;
+      src: url("fonts/schibsted-grotesk-latin-ext.woff2") format("woff2");
+      unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+    }
+    @font-face {
+      font-family: "Schibsted Grotesk";
+      font-style: normal;
+      font-weight: 400 800;
+      font-display: swap;
+      src: url("fonts/schibsted-grotesk-latin.woff2") format("woff2");
+      unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
     }
 
-    * { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      color-scheme: light dark;
+      --font-display: "Schibsted Grotesk", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif;
+      --font-body: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+      --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+      --bg: #fbfcfa;
+      --surface: #ffffff;
+      --recessed: #eef2ef;
+      --recessed-hover: #e4ebe6;
+      --seg-track: #edf2ee;
+      --seg-thumb: #ffffff;
+      --seg-thumb-edge: rgba(15, 29, 22, 0.06);
+      --bar-bg: rgba(251, 252, 250, 0.78);
+      --ink: #0f1d16;
+      --ink-secondary: #3c4d44;
+      --ink-muted: #506158;
+      --line: rgba(15, 29, 22, 0.11);
+      --line-strong: rgba(15, 29, 22, 0.18);
+
+      --accent: #14462e;
+      --accent-hover: #0e3522;
+      --accent-ink: #ffffff;
+      --accent-tint: rgba(20, 70, 46, 0.09);
+      --ok: #155c38;
+      --ok-bg: #e6f4ec;
+      --selection-bg: rgba(20, 70, 46, 0.18);
+
+      --app-shell: #ffffff;
+      --app-row: #f3f6f4;
+      --app-header: #143e2b;
+      --app-header-sub: #c6e2d3;
+      --app-shadow: 0 24px 56px -18px rgba(15, 29, 22, 0.16), 0 4px 14px -4px rgba(15, 29, 22, 0.07);
+      --thumb-shadow: 0 2px 6px rgba(15, 29, 22, 0.10), 0 1px 2px rgba(15, 29, 22, 0.06);
+
+      --radius-sm: 10px;
+      --radius-md: 14px;
+      --radius-lg: 18px;
+      --wrap: 1040px;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0c120f;
+        --surface: #151e19;
+        --recessed: #18221d;
+        --recessed-hover: #212e27;
+        --seg-track: #131b17;
+        --seg-thumb: #26352d;
+        --seg-thumb-edge: rgba(238, 244, 240, 0.14);
+        --bar-bg: rgba(12, 18, 15, 0.78);
+        --ink: #eef4f0;
+        --ink-secondary: #b7c7be;
+        --ink-muted: #93a79c;
+        --line: rgba(238, 244, 240, 0.12);
+        --line-strong: rgba(238, 244, 240, 0.22);
+
+        --accent: #31a06a;
+        --accent-hover: #3cb57a;
+        --accent-ink: #06140d;
+        --accent-tint: rgba(49, 160, 106, 0.18);
+        --ok: #6ee0a4;
+        --ok-bg: rgba(49, 160, 106, 0.20);
+        --selection-bg: rgba(49, 160, 106, 0.34);
+
+        --app-shell: #131b17;
+        --app-row: #1b2620;
+        --app-header: #123827;
+        --app-header-sub: #b8dec9;
+        --app-shadow: 0 28px 64px -18px rgba(0, 0, 0, 0.70), 0 4px 16px -4px rgba(0, 0, 0, 0.45);
+        --thumb-shadow: 0 2px 8px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.09);
+      }
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html {
+      font: 100%/1.55 var(--font-body);
+      background: var(--bg);
+      color: var(--ink);
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+      scroll-behavior: smooth;
+      scrollbar-color: var(--line-strong) transparent;
+    }
 
     body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      margin: 0;
+      min-height: 100vh;
       background: var(--bg);
-      color: var(--text);
-      line-height: 1.5;
-      -webkit-font-smoothing: antialiased;
+      color: var(--ink);
+      overflow-x: clip;
     }
 
-    header {
-      background: var(--hero);
-      color: #fff;
-      border-bottom: 4px solid var(--hero-accent);
-      padding: 36px 20px 32px;
-      text-align: center;
+    ::selection {
+      background: var(--selection-bg);
+      color: var(--ink);
     }
 
-    .hero-inner {
-      max-width: 680px;
-      margin: 0 auto;
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 3px;
     }
 
-    .logo {
-      width: 72px;
-      height: 72px;
-      border-radius: 16px;
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
-      margin-bottom: 14px;
+    a {
+      color: inherit;
+      text-underline-offset: 3px;
     }
 
-    header h1 {
-      font-size: clamp(1.65rem, 4vw, 2.2rem);
-      font-weight: 800;
-      letter-spacing: -0.02em;
+    button {
+      font: inherit;
+      color: inherit;
+      -webkit-tap-highlight-color: transparent;
+      touch-action: manipulation;
     }
 
-    header p {
-      color: var(--hero-sub);
-      margin-top: 8px;
-      font-size: 1rem;
-    }
-
-    .ver-pill {
-      display: inline-block;
-      margin-top: 12px;
-      background: rgba(255, 255, 255, 0.12);
-      border: 1px solid rgba(255, 255, 255, 0.2);
-      color: #e6f4ec;
-      font-size: 0.8rem;
+    .skip-link {
+      position: fixed;
+      top: 12px;
+      left: 16px;
+      z-index: 200;
+      padding: 10px 14px;
+      border-radius: var(--radius-sm);
+      background: var(--accent);
+      color: var(--accent-ink);
       font-weight: 600;
-      padding: 4px 12px;
-      border-radius: 999px;
+      font-size: 0.875rem;
+      text-decoration: none;
+      transform: translateY(-160%);
+      transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
     }
 
-    main {
-      max-width: 720px;
-      margin: 24px auto 48px;
-      padding: 0 16px;
+    .skip-link:focus {
+      transform: translateY(0);
     }
 
-    .tabs {
+    .wrap {
+      width: 100%;
+      max-width: var(--wrap);
+      margin-inline: auto;
+      padding-inline: clamp(20px, 4vw, 36px);
+    }
+
+    /* Translucent Apple navigation bar with scroll-edge hairline */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: var(--bar-bg);
+      backdrop-filter: blur(20px) saturate(180%);
+      -webkit-backdrop-filter: blur(20px) saturate(180%);
+      border-bottom: 1px solid transparent;
+      transition: border-color 180ms ease;
+    }
+
+    .topbar.scrolled {
+      border-bottom-color: var(--line);
+    }
+
+    .topbar-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      min-height: 62px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 11px;
+      text-decoration: none;
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 1rem;
+      letter-spacing: -0.015em;
+    }
+
+    .brand img {
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      display: block;
+    }
+
+    .topbar-meta {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+      font-size: 0.875rem;
+      color: var(--ink-muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .topbar-meta a {
+      text-decoration: none;
+      font-weight: 500;
+      color: var(--ink-secondary);
+      transition: color 140ms ease;
+    }
+
+    .topbar-meta a:hover {
+      color: var(--ink);
+      text-decoration: underline;
+    }
+
+    /* Hero */
+    .hero {
+      padding-top: clamp(32px, 5vw, 60px);
+      padding-bottom: clamp(44px, 6vw, 76px);
+    }
+
+    .hero-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.08fr) minmax(0, 0.92fr);
+      gap: clamp(32px, 5vw, 64px);
+      align-items: center;
+    }
+
+    .hero-copy h1 {
+      margin: 0;
+      font-family: var(--font-display);
+      font-size: clamp(2.15rem, 4.4vw, 3.2rem);
+      font-weight: 700;
+      line-height: 1.07;
+      letter-spacing: -0.03em;
+      text-wrap: balance;
+    }
+
+    .hero-lead {
+      margin: 16px 0 0;
+      max-width: 48ch;
+      font-size: 1.04rem;
+      line-height: 1.55;
+      color: var(--ink-secondary);
+    }
+
+    /* Apple sliding segmented control */
+    .platform-picker {
+      margin-top: 28px;
+    }
+
+    .picker-label {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 10px;
+      font-size: 0.875rem;
+      color: var(--ink-muted);
+    }
+
+    .detected-note {
+      font-weight: 600;
+      color: var(--ok);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .segmented {
+      position: relative;
       display: grid;
       grid-template-columns: repeat(4, 1fr);
-      gap: 8px;
-      margin-bottom: 16px;
+      padding: 4px;
+      border-radius: 13px;
+      background: var(--seg-track);
+      border: 1px solid var(--line);
     }
 
-    .tab-btn {
+    .seg-thumb {
+      position: absolute;
+      top: 4px;
+      left: 4px;
+      height: calc(100% - 8px);
+      border-radius: 9px;
+      background: var(--seg-thumb);
+      border: 1px solid var(--seg-thumb-edge);
+      box-shadow: var(--thumb-shadow);
+      pointer-events: none;
+      will-change: transform, width;
+    }
+
+    .seg-btn {
+      position: relative;
+      z-index: 1;
       appearance: none;
-      border: 1px solid var(--border);
-      background: var(--surface);
-      color: var(--muted);
-      font-size: 0.92rem;
-      font-weight: 700;
-      padding: 11px 8px;
-      border-radius: 12px;
-      cursor: pointer;
-      transition: all 0.15s ease;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 2px;
-    }
-
-    .tab-btn:hover { background: var(--surface-alt); color: var(--text); }
-
-    .tab-btn.active {
-      background: var(--primary);
-      border-color: var(--primary);
-      color: #fff;
-      box-shadow: 0 4px 12px rgba(22, 70, 48, 0.22);
-    }
-
-    .tab-tag {
-      font-size: 0.68rem;
+      border: 0;
+      background: transparent;
+      padding: 10px 8px;
+      border-radius: 9px;
+      font-family: var(--font-display);
       font-weight: 600;
-      opacity: 0.85;
+      font-size: 0.92rem;
+      color: var(--ink-secondary);
+      cursor: pointer;
+      transition: color 140ms ease, transform 90ms ease-out;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-height: 44px;
     }
 
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 24px 22px;
-      box-shadow: 0 2px 10px rgba(17, 24, 39, 0.04);
-      margin-bottom: 16px;
+    .seg-btn:hover {
+      color: var(--ink);
     }
 
-    .panel { display: none; }
-    .panel.active { display: block; }
-
-    .detected-badge {
-      display: inline-block;
-      background: var(--success-bg);
-      color: var(--success-fg);
-      font-size: 0.78rem;
-      font-weight: 700;
-      padding: 4px 10px;
-      border-radius: 999px;
-      margin-bottom: 10px;
+    .seg-btn:active {
+      transform: scale(0.97);
     }
 
-    .panel h2 {
-      font-size: 1.35rem;
-      margin-bottom: 6px;
+    .seg-btn[aria-selected="true"] {
+      color: var(--ink);
     }
 
-    .panel .lead {
-      color: var(--muted);
-      font-size: 0.95rem;
-      margin-bottom: 18px;
+    /* Primary CTA bar */
+    .action-panel {
+      display: none;
+      margin-top: 16px;
     }
 
-    .cta-group {
+    .action-panel.active {
+      display: block;
+    }
+
+    .cta-row {
       display: flex;
-      flex-direction: column;
+      flex-wrap: wrap;
       gap: 10px;
-      margin-bottom: 20px;
+      align-items: center;
     }
 
     .btn {
@@ -174,333 +368,907 @@
       align-items: center;
       justify-content: center;
       gap: 8px;
-      text-decoration: none;
-      font-weight: 700;
-      font-size: 0.98rem;
-      padding: 13px 18px;
+      min-height: 46px;
+      padding: 11px 17px;
       border-radius: 12px;
+      font-family: var(--font-display);
+      font-weight: 600;
+      font-size: 0.92rem;
+      letter-spacing: -0.01em;
+      text-decoration: none;
       border: 1px solid transparent;
       cursor: pointer;
-      transition: background 0.15s ease, transform 0.08s ease;
-      text-align: center;
+      white-space: nowrap;
+      transition: background-color 140ms ease, border-color 140ms ease, transform 90ms ease-out;
     }
 
-    .btn:active { transform: scale(0.99); }
+    .btn:active {
+      transform: scale(0.975);
+    }
+
+    .btn svg {
+      width: 17px;
+      height: 17px;
+      flex-shrink: 0;
+    }
 
     .btn-primary {
-      background: var(--primary);
-      color: #fff;
+      background: var(--accent);
+      color: var(--accent-ink);
     }
 
-    .btn-primary:hover { background: var(--primary-hover); }
+    .btn-primary:hover {
+      background: var(--accent-hover);
+    }
 
     .btn-secondary {
-      background: var(--sec-bg);
-      color: var(--text);
-      border-color: var(--border);
+      background: var(--recessed);
+      color: var(--ink);
+      border-color: var(--line);
     }
 
-    .btn-secondary:hover { background: var(--sec-hover); }
-
-    .steps {
-      list-style: none;
-      display: flex;
-      flex-direction: column;
-      gap: 12px;
+    .btn-secondary:hover {
+      background: var(--recessed-hover);
+      border-color: var(--line-strong);
     }
 
-    .steps li {
-      display: flex;
-      gap: 12px;
-      align-items: flex-start;
-      background: var(--surface-alt);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 12px 14px;
-      font-size: 0.92rem;
+    .action-meta {
+      margin: 12px 0 0;
+      font-size: 0.875rem;
+      color: var(--ink-muted);
     }
 
-    .step-num {
-      flex-shrink: 0;
-      width: 24px;
-      height: 24px;
-      border-radius: 999px;
-      background: var(--primary);
-      color: #fff;
-      font-weight: 800;
-      font-size: 0.8rem;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      margin-top: 1px;
+    .action-meta a {
+      color: var(--ink-secondary);
+      font-weight: 600;
     }
 
-    .code-box {
-      background: #111827;
-      color: #e5f4ec;
-      border-radius: 10px;
-      padding: 11px 12px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 0.78rem;
-      overflow-x: auto;
-      margin-top: 8px;
+    /* Interactive real-product preview */
+    .app-window {
+      border-radius: var(--radius-lg);
+      background: var(--app-shell);
+      box-shadow: var(--app-shadow);
+      border: 1px solid var(--line);
+      overflow: hidden;
+    }
+
+    .app-bar {
+      background: var(--app-header);
+      color: #ffffff;
+      padding: 15px 18px 14px;
+    }
+
+    .app-bar-top {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
+      gap: 12px;
     }
 
-    .copy-mini {
-      flex-shrink: 0;
-      background: #2b7a54;
-      color: #fff;
-      border: none;
-      border-radius: 7px;
-      padding: 6px 10px;
-      font-size: 0.75rem;
+    .app-lights {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .app-lights span {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: rgba(255, 255, 255, 0.28);
+    }
+
+    .app-title {
+      font-family: var(--font-display);
       font-weight: 700;
-      cursor: pointer;
+      font-size: 0.94rem;
+      letter-spacing: -0.01em;
     }
 
-    .note {
-      background: var(--warn-bg);
-      color: var(--warn-fg);
-      border-radius: 10px;
-      padding: 10px 12px;
-      font-size: 0.84rem;
-      margin-top: 14px;
+    .app-wifi {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      color: var(--app-header-sub);
     }
 
-    details {
-      margin-top: 14px;
-      font-size: 0.86rem;
-      color: var(--muted);
+    .app-wifi-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #4ade80;
     }
 
-    details summary {
-      cursor: pointer;
-      font-weight: 700;
-      color: var(--primary);
+    .app-body {
+      padding: 16px 18px 18px;
     }
 
-    .trust-grid {
+    .day-tabs {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      grid-template-columns: repeat(3, 1fr);
+      gap: 4px;
+      padding: 3px;
+      border-radius: 10px;
+      background: var(--seg-track);
+      border: 1px solid var(--line);
+    }
+
+    .day-tab {
+      appearance: none;
+      border: 1px solid transparent;
+      background: transparent;
+      padding: 7px 6px;
+      border-radius: 7px;
+      font-size: 0.8125rem;
+      font-weight: 600;
+      color: var(--ink-secondary);
+      cursor: pointer;
+      transition: background-color 140ms ease, color 140ms ease, transform 90ms ease-out;
+    }
+
+    .day-tab:active {
+      transform: scale(0.97);
+    }
+
+    .day-tab[aria-selected="true"] {
+      background: var(--seg-thumb);
+      border-color: var(--seg-thumb-edge);
+      color: var(--ink);
+      box-shadow: var(--thumb-shadow);
+    }
+
+    .slot-list {
+      margin-top: 14px;
+      display: flex;
+      flex-direction: column;
       gap: 10px;
     }
 
-    .trust-item {
-      background: var(--surface);
-      border: 1px solid var(--border);
+    .slot-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 13px;
       border-radius: 12px;
-      padding: 14px;
+      background: var(--app-row);
+      border: 1px solid var(--line);
     }
 
-    .trust-item h3 {
+    .slot-code {
+      font-family: var(--font-display);
+      font-weight: 700;
       font-size: 0.92rem;
-      color: var(--primary);
-      margin-bottom: 4px;
+      letter-spacing: -0.01em;
     }
 
-    .trust-item p {
-      font-size: 0.82rem;
-      color: var(--muted);
+    .slot-detail {
+      margin-top: 2px;
+      font-size: 0.8125rem;
+      color: var(--ink-muted);
+      font-variant-numeric: tabular-nums;
     }
 
+    .slot-state {
+      flex-shrink: 0;
+      font-size: 0.78rem;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--surface);
+      color: var(--ink-secondary);
+      border: 1px solid var(--line);
+    }
+
+    .slot-state.signed {
+      background: var(--ok-bg);
+      color: var(--ok);
+      border-color: transparent;
+    }
+
+    .app-footer {
+      margin-top: 14px;
+      padding-top: 14px;
+      border-top: 1px solid var(--line);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .app-status {
+      font-size: 0.8125rem;
+      color: var(--ink-secondary);
+      line-height: 1.35;
+    }
+
+    .demo-btn {
+      flex-shrink: 0;
+      appearance: none;
+      border: 0;
+      background: var(--accent);
+      color: var(--accent-ink);
+      font-family: var(--font-display);
+      font-weight: 600;
+      font-size: 0.84rem;
+      padding: 9px 14px;
+      border-radius: 10px;
+      cursor: pointer;
+      transition: background-color 140ms ease, transform 90ms ease-out;
+    }
+
+    .demo-btn:hover {
+      background: var(--accent-hover);
+    }
+
+    .demo-btn:active {
+      transform: scale(0.96);
+    }
+
+    .demo-btn:disabled {
+      opacity: 0.72;
+      cursor: default;
+    }
+
+    /* Setup instructions section */
+    .section {
+      border-top: 1px solid var(--line);
+      padding-top: clamp(44px, 6vw, 72px);
+      padding-bottom: clamp(44px, 6vw, 72px);
+    }
+
+    .section-head {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-bottom: 28px;
+    }
+
+    .section h2 {
+      margin: 0;
+      font-family: var(--font-display);
+      font-size: clamp(1.45rem, 2.6vw, 1.9rem);
+      font-weight: 700;
+      line-height: 1.16;
+      letter-spacing: -0.025em;
+    }
+
+    .section-sub {
+      margin: 0;
+      font-size: 0.95rem;
+      color: var(--ink-muted);
+    }
+
+    .guide-panel {
+      display: none;
+    }
+
+    .guide-panel.active {
+      display: block;
+    }
+
+    .guide-layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+      gap: clamp(28px, 4vw, 52px);
+      align-items: start;
+    }
+
+    .setup-steps {
+      list-style: none;
+      counter-reset: step;
+      margin: 0;
+      padding: 0;
+    }
+
+    .guide-aside {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      min-width: 0;
+    }
+
+    .guide-aside > * {
+      min-width: 0;
+      max-width: 100%;
+    }
+
+    .aside-label {
+      margin: 0 0 8px;
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 0.94rem;
+      letter-spacing: -0.01em;
+      color: var(--ink);
+    }
+
+    .setup-steps li {
+      counter-increment: step;
+      display: grid;
+      grid-template-columns: 36px minmax(0, 1fr);
+      gap: 14px;
+      padding-top: 16px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--line);
+      font-size: 0.97rem;
+      line-height: 1.55;
+      color: var(--ink-secondary);
+    }
+
+    .setup-steps li:first-child {
+      padding-top: 4px;
+    }
+
+    .setup-steps li::before {
+      content: "0" counter(step);
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 0.875rem;
+      color: var(--accent);
+      font-variant-numeric: tabular-nums;
+      padding-top: 2px;
+    }
+
+    .setup-steps strong {
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    .setup-steps code,
+    .spec-list code,
+    .note-box code {
+      font-family: var(--font-mono);
+      font-size: 0.86em;
+      padding: 2px 6px;
+      border-radius: 6px;
+      background: var(--recessed);
+      color: var(--ink);
+    }
+
+    .cmd-row {
+      margin-top: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      min-width: 0;
+      max-width: 100%;
+      padding: 12px 14px;
+      border-radius: 12px;
+      background: var(--recessed);
+      border: 1px solid var(--line);
+    }
+
+    .cmd-row code {
+      flex: 1 1 auto;
+      min-width: 0;
+      font-family: var(--font-mono);
+      font-size: 0.8125rem;
+      color: var(--ink);
+      overflow-x: auto;
+      white-space: nowrap;
+      scrollbar-width: thin;
+    }
+
+    .copy-btn {
+      flex-shrink: 0;
+      appearance: none;
+      border: 1px solid var(--line-strong);
+      background: var(--surface);
+      color: var(--ink);
+      font-family: var(--font-display);
+      font-weight: 600;
+      font-size: 0.8125rem;
+      padding: 7px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      transition: background-color 140ms ease, transform 90ms ease-out;
+    }
+
+    .copy-btn:hover {
+      background: var(--recessed-hover);
+    }
+
+    .copy-btn:active {
+      transform: scale(0.96);
+    }
+
+    .note-box {
+      margin-top: 0;
+      padding: 16px 18px;
+      border-radius: 14px;
+      background: var(--recessed);
+      border: 1px solid var(--line);
+      font-size: 0.9rem;
+      line-height: 1.58;
+      color: var(--ink-secondary);
+    }
+
+    .note-box strong {
+      color: var(--ink);
+    }
+
+    details.alt-install {
+      margin-top: 0;
+      padding: 16px 18px;
+      border-radius: 14px;
+      background: var(--recessed);
+      border: 1px solid var(--line);
+      font-size: 0.9rem;
+      color: var(--ink-secondary);
+    }
+
+    details.alt-install .cmd-row {
+      margin-top: 12px;
+      background: var(--surface);
+    }
+
+    details.alt-install summary {
+      cursor: pointer;
+      font-weight: 600;
+      color: var(--ink);
+      list-style: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    details.alt-install summary::-webkit-details-marker {
+      display: none;
+    }
+
+    details.alt-install summary::before {
+      content: "+";
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 20px;
+      height: 20px;
+      border-radius: 6px;
+      background: var(--recessed);
+      font-family: var(--font-mono);
+      font-size: 0.85rem;
+      color: var(--ink);
+    }
+
+    details.alt-install[open] summary::before {
+      content: "-";
+    }
+
+    /* Editorial specification list (replaces generic card grid) */
+    .spec-list {
+      margin: 0;
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 28px 48px;
+    }
+
+    .spec-item {
+      padding-top: 16px;
+      border-top: 1px solid var(--line);
+    }
+
+    .spec-item dt {
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 1rem;
+      letter-spacing: -0.015em;
+      color: var(--ink);
+      margin-bottom: 6px;
+    }
+
+    .spec-item dd {
+      margin: 0;
+      font-size: 0.9375rem;
+      line-height: 1.58;
+      color: var(--ink-secondary);
+      max-width: 48ch;
+    }
+
+    /* Footer */
     footer {
-      text-align: center;
-      color: var(--subtle);
-      font-size: 0.82rem;
-      margin-top: 24px;
+      border-top: 1px solid var(--line);
+      padding-top: 28px;
+      padding-bottom: 40px;
+      font-size: 0.875rem;
+      color: var(--ink-muted);
     }
 
-    footer a { color: var(--primary); text-decoration: none; font-weight: 600; }
+    .footer-inner {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px 24px;
+    }
+
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 20px;
+    }
+
+    .footer-links a {
+      text-decoration: none;
+      color: var(--ink-secondary);
+      font-weight: 500;
+    }
+
+    .footer-links a:hover {
+      color: var(--ink);
+      text-decoration: underline;
+    }
+
+    /* Subtle hero settle from an already-visible default */
+    @keyframes settleIn {
+      from { transform: translateY(6px); }
+      to { transform: translateY(0); }
+    }
+
+    .hero-enter {
+      animation: settleIn 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    }
+
+    @media (max-width: 860px) {
+      .hero-grid,
+      .guide-layout {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 32px;
+      }
+
+      .spec-list {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 22px;
+      }
+    }
 
     @media (max-width: 520px) {
-      .tabs { grid-template-columns: repeat(2, 1fr); }
-      .card { padding: 18px 16px; }
+      .seg-btn {
+        font-size: 0.84rem;
+        padding: 10px 4px;
+      }
+
+      .cta-row {
+        flex-direction: column;
+        align-items: stretch;
+      }
+
+      .btn {
+        width: 100%;
+      }
+
+      .app-footer {
+        flex-direction: column;
+        align-items: stretch;
+      }
+
+      .demo-btn {
+        width: 100%;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      .hero-enter { animation: none; }
+      .btn, .seg-btn, .day-tab, .demo-btn, .copy-btn, .topbar, .skip-link {
+        transition: none;
+      }
+      .btn:active, .seg-btn:active, .day-tab:active, .demo-btn:active, .copy-btn:active {
+        transform: none;
+      }
+    }
+
+    @media (prefers-reduced-transparency: reduce) {
+      .topbar {
+        background: var(--bg);
+        backdrop-filter: none;
+        -webkit-backdrop-filter: none;
+      }
+    }
+
+    @media (prefers-contrast: more) {
+      :root {
+        --line: rgba(15, 29, 22, 0.34);
+        --line-strong: rgba(15, 29, 22, 0.55);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --line: rgba(238, 244, 240, 0.34);
+          --line-strong: rgba(238, 244, 240, 0.55);
+        }
+      }
     }
   </style>
 </head>
 <body>
-  <header>
-    <div class="hero-inner">
-      <img src="icon.png" alt="XMUM Attendance" class="logo" />
-      <h1>XMUM Attendance</h1>
-      <p>1-tap classroom check-in for Windows, Mac, iPhone &amp; Android.</p>
-      <div class="ver-pill" id="version-pill">Free &amp; Open Source · Auto-Updates Built In</div>
+  <a class="skip-link" href="#main">Skip to download</a>
+
+  <header class="topbar" id="topbar">
+    <div class="wrap topbar-inner">
+      <a class="brand" href="#main">
+        <img src="icon.png" alt="" width="30" height="30" />
+        <span>XMUM Attendance</span>
+      </a>
+      <nav class="topbar-meta" aria-label="Release links">
+        <span id="version-label">Open source</span>
+        <a href="https://github.com/mirkomilmukhtorov/xmum-attendance" target="_blank" rel="noopener">GitHub</a>
+      </nav>
     </div>
   </header>
 
-  <main>
-    <div class="tabs" role="tablist" aria-label="Choose your device">
-      <button class="tab-btn" data-platform="ios" role="tab">
-        <span>iPhone</span>
-        <span class="tab-tag">iOS 17+</span>
-      </button>
-      <button class="tab-btn" data-platform="android" role="tab">
-        <span>Android</span>
-        <span class="tab-tag">1-Tap APK</span>
-      </button>
-      <button class="tab-btn" data-platform="macos" role="tab">
-        <span>Mac</span>
-        <span class="tab-tag">macOS 12+</span>
-      </button>
-      <button class="tab-btn" data-platform="windows" role="tab">
-        <span>Windows</span>
-        <span class="tab-tag">Win 10/11</span>
-      </button>
-    </div>
+  <main id="main">
+    <section class="hero">
+      <div class="wrap hero-grid hero-enter">
+        <div class="hero-copy">
+          <h1>Check in to XMUM classes in one tap.</h1>
+          <p class="hero-lead">
+            Sign in directly from your phone or laptop on campus Wi-Fi (<code>Student</code> or <code>Student-5G</code>), with your CAS credentials encrypted locally on your device.
+          </p>
 
-    <div class="card">
-      <!-- iPHONE -->
-      <section class="panel" id="panel-ios">
-        <div class="detected-badge" data-detected="ios" style="display:none">Detected: iPhone</div>
-        <h2>iPhone Setup (3 Quick Taps)</h2>
-        <p class="lead">No GitHub, no copy-pasting code. Auto-updates silently after setup.</p>
-        <div class="cta-group">
-          <a class="btn btn-secondary" href="https://apps.apple.com/app/scriptable/id1405459188" target="_blank" rel="noopener">
-            1. Get Scriptable (Free on App Store)
-          </a>
-          <a class="btn btn-primary" href="https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/mobile/ios/XMUM-Attendance-Setup.shortcut">
-            2. Auto-Install Script (1-Tap Setup Shortcut)
-          </a>
-          <a class="btn btn-primary" href="https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/mobile/ios/XMUM-Attendance.shortcut">
-            3. Add 1-Tap Check-In Shortcut
-          </a>
-        </div>
-        <ol class="steps">
-          <li>
-            <span class="step-num">1</span>
-            <div>Install <strong>Scriptable</strong> from the App Store and open it once.</div>
-          </li>
-          <li>
-            <span class="step-num">2</span>
-            <div>Tap <strong>Auto-Install Script</strong> above → tap <strong>Add Shortcut</strong> → run it once. It automatically installs the script into Scriptable and asks for your XMUM Student ID &amp; CAS password (saved in iOS Keychain).</div>
-          </li>
-          <li>
-            <span class="step-num">3</span>
-            <div>Tap <strong>Add 1-Tap Check-In Shortcut</strong> → <strong>Add Shortcut</strong> → tap <strong>⋯ → Add to Home Screen</strong>. Tap it in class to check in!</div>
-          </li>
-        </ol>
-        <div class="note">
-          <strong>Tip:</strong> In Apple Shortcuts → <strong>Automation → Wi-Fi → When I join <code>Student</code></strong> → run <strong>XMUM Attendance</strong> to auto-check-in when you enter class.
-        </div>
-      </section>
+          <div class="platform-picker">
+            <div class="picker-label">
+              <span>Choose your device</span>
+              <span class="detected-note" id="detected-note"></span>
+            </div>
 
-      <!-- ANDROID -->
-      <section class="panel" id="panel-android">
-        <div class="detected-badge" data-detected="android" style="display:none">Detected: Android</div>
-        <h2>Android Setup (1-Tap App)</h2>
-        <p class="lead">Standalone app with Android Keystore security, Home Screen widget, and built-in update alerts.</p>
-        <div class="cta-group">
-          <a class="btn btn-primary" href="https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest/download/XMUM-Attendance-Android.apk">
-            Download XMUM Attendance (.apk)
-          </a>
-        </div>
-        <ol class="steps">
-          <li>
-            <span class="step-num">1</span>
-            <div>Tap <strong>Download XMUM Attendance (.apk)</strong> and open the downloaded file.</div>
-          </li>
-          <li>
-            <span class="step-num">2</span>
-            <div>If Android asks, enable <strong>Install unknown apps</strong> for your browser once, then tap <strong>Install</strong>.</div>
-          </li>
-          <li>
-            <span class="step-num">3</span>
-            <div>Open <strong>XMUM Attendance</strong>, enter your Student ID &amp; CAS password once, and optionally add the <strong>XMUM Check In</strong> widget to your Home Screen.</div>
-          </li>
-        </ol>
-        <details>
-          <summary>Prefer Termux CLI instead?</summary>
-          <div class="code-box">
-            <code>curl -fsSL https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/mobile/android/install-termux.sh | bash</code>
-            <button class="copy-mini" data-copy="curl -fsSL https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/mobile/android/install-termux.sh | bash">Copy</button>
+            <div class="segmented" id="platform-tabs" role="tablist" aria-label="Device platform">
+              <div class="seg-thumb" id="seg-thumb" aria-hidden="true"></div>
+              <button class="seg-btn" type="button" role="tab" data-platform="ios" aria-selected="false">iPhone</button>
+              <button class="seg-btn" type="button" role="tab" data-platform="android" aria-selected="false">Android</button>
+              <button class="seg-btn" type="button" role="tab" data-platform="macos" aria-selected="false">Mac</button>
+              <button class="seg-btn" type="button" role="tab" data-platform="windows" aria-selected="false">Windows</button>
+            </div>
+
+            <!-- iPhone Actions -->
+            <div class="action-panel" data-actions="ios">
+              <div class="cta-row">
+                <a class="btn btn-primary" href="https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/mobile/ios/XMUM-Attendance-Setup.shortcut">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>
+                  Install iPhone script
+                </a>
+                <a class="btn btn-secondary" href="https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/mobile/ios/XMUM-Attendance.shortcut">
+                  Add check-in Shortcut
+                </a>
+              </div>
+              <p class="action-meta">
+                Requires free <a href="https://apps.apple.com/app/scriptable/id1405459188" target="_blank" rel="noopener">Scriptable</a> from the App Store first. iOS 17 or newer.
+              </p>
+            </div>
+
+            <!-- Android Actions -->
+            <div class="action-panel" data-actions="android">
+              <div class="cta-row">
+                <a class="btn btn-primary" href="https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest/download/XMUM-Attendance-Android.apk">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>
+                  Download Android app (.apk)
+                </a>
+              </div>
+              <p class="action-meta">
+                Android 8.0 or newer. Includes a Home Screen widget and in-app update alerts.
+              </p>
+            </div>
+
+            <!-- Mac Actions -->
+            <div class="action-panel" data-actions="macos">
+              <div class="cta-row">
+                <a class="btn btn-primary" href="https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest/download/XMUM-Attendance-macOS.dmg">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>
+                  Download for Mac (.dmg)
+                </a>
+                <button class="btn btn-secondary" type="button" data-copy="curl -fsSL https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/installers/install-mac.sh | bash">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+                  Copy Terminal installer
+                </button>
+              </div>
+              <p class="action-meta">
+                Apple Silicon and Intel, macOS 12 or newer. Terminal installer skips Gatekeeper prompts.
+              </p>
+            </div>
+
+            <!-- Windows Actions -->
+            <div class="action-panel" data-actions="windows">
+              <div class="cta-row">
+                <a class="btn btn-primary" href="https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest/download/XMUM-Attendance-Windows.exe">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>
+                  Download for Windows (.exe)
+                </a>
+              </div>
+              <p class="action-meta">
+                Windows 10 and 11. Single standalone executable with built-in updates.
+              </p>
+            </div>
           </div>
-        </details>
-      </section>
-
-      <!-- MACOS -->
-      <section class="panel" id="panel-macos">
-        <div class="detected-badge" data-detected="macos" style="display:none">Detected: Mac</div>
-        <h2>Mac Setup (Apple Silicon &amp; Intel)</h2>
-        <p class="lead">Auto-refreshes Campus Wi-Fi, shows Yesterday/Today/Tomorrow, and alerts you when attendance opens.</p>
-        <div class="cta-group">
-          <a class="btn btn-primary" href="https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest/download/XMUM-Attendance-macOS.dmg">
-            Download for Mac (.dmg)
-          </a>
-          <button class="btn btn-secondary" data-copy="curl -fsSL https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/installers/install-mac.sh | bash">
-            Copy Zero-Warning Terminal Installer
-          </button>
         </div>
-        <ol class="steps">
-          <li>
-            <span class="step-num">1</span>
-            <div>Open <strong>XMUM-Attendance-macOS.dmg</strong> and drag <strong>Attendance.app</strong> into <strong>Applications</strong>.</div>
-          </li>
-          <li>
-            <span class="step-num">2</span>
-            <div><strong>First open only:</strong> If macOS says <em>"Not Opened / Unverified Developer"</em> (because open-source builds aren't paid Apple notarized), open <strong>System Settings → Privacy &amp; Security → Open Anyway</strong>.</div>
-          </li>
-          <li>
-            <span class="step-num">3</span>
-            <div>Sign in once with your XMUM Student ID &amp; CAS password (saved securely in macOS Keychain, preserved across updates).</div>
-          </li>
-        </ol>
-      </section>
 
-      <!-- WINDOWS -->
-      <section class="panel" id="panel-windows">
-        <div class="detected-badge" data-detected="windows" style="display:none">Detected: Windows</div>
-        <h2>Windows 10 &amp; 11 Setup</h2>
-        <p class="lead">Single 1-click app with automatic Campus Wi-Fi AP refresh and 1-click auto-updates.</p>
-        <div class="cta-group">
-          <a class="btn btn-primary" href="https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest/download/XMUM-Attendance-Windows.exe">
-            Download for Windows (.exe)
-          </a>
+        <!-- Live interactive preview of the XMUM Attendance UI -->
+        <div class="app-window" aria-label="Interactive XMUM Attendance preview">
+          <div class="app-bar">
+            <div class="app-bar-top">
+              <div class="app-lights" aria-hidden="true">
+                <span></span><span></span><span></span>
+              </div>
+              <span class="app-title">XMUM Attendance</span>
+              <span class="app-wifi">
+                <span class="app-wifi-dot" aria-hidden="true"></span>
+                Student-5G
+              </span>
+            </div>
+          </div>
+
+          <div class="app-body">
+            <div class="day-tabs" role="tablist" aria-label="Preview schedule day">
+              <button class="day-tab" type="button" role="tab" data-day="yesterday" aria-selected="false">Yesterday</button>
+              <button class="day-tab" type="button" role="tab" data-day="today" aria-selected="true">Today</button>
+              <button class="day-tab" type="button" role="tab" data-day="tomorrow" aria-selected="false">Tomorrow</button>
+            </div>
+
+            <div class="slot-list" id="preview-slots"></div>
+
+            <div class="app-footer">
+              <span class="app-status" id="preview-status">Classroom AP matched for A1#213.</span>
+              <button class="demo-btn" type="button" id="preview-checkin">Check in now</button>
+            </div>
+          </div>
         </div>
-        <ol class="steps">
-          <li>
-            <span class="step-num">1</span>
-            <div>Download <strong>XMUM-Attendance-Windows.exe</strong> and move it to your Desktop or pin it to your Taskbar.</div>
-          </li>
-          <li>
-            <span class="step-num">2</span>
-            <div><strong>First run only:</strong> If Windows SmartScreen pops up <em>"Windows protected your PC"</em>, click <strong>More info → Run anyway</strong>.</div>
-          </li>
-          <li>
-            <span class="step-num">3</span>
-            <div>Enter your XMUM Student ID &amp; CAS password once (encrypted locally with Windows DPAPI, preserved across updates).</div>
-          </li>
-        </ol>
-      </section>
-    </div>
+      </div>
+    </section>
 
-    <div class="trust-grid">
-      <div class="trust-item">
-        <h3>100% Local Login</h3>
-        <p>Your Student ID &amp; password stay encrypted on your own device (Keychain / Keystore / DPAPI) and only talk directly to XMUM CAS.</p>
-      </div>
-      <div class="trust-item">
-        <h3>In-Class Wi-Fi Only</h3>
-        <p>Works only when you are physically in class on Campus Wi-Fi (<code>Student</code> / <code>Student-5G</code>). Never spoofs locations or IPs.</p>
-      </div>
-      <div class="trust-item">
-        <h3>Auto-Updates Included</h3>
-        <p>Install once and stay up to date automatically on Windows, Mac, iPhone, and Android without losing your saved login.</p>
-      </div>
-    </div>
+    <section class="section" aria-label="Setup guide">
+      <div class="wrap">
+        <!-- iPhone Guide -->
+        <div class="guide-panel" data-guide="ios">
+          <div class="section-head">
+            <h2 id="setup-heading-ios">Set up on iPhone</h2>
+            <p class="section-sub">Three taps once, then automatic updates in the background.</p>
+          </div>
+          <div class="guide-layout">
+            <ol class="setup-steps">
+              <li><div>Install <strong>Scriptable</strong> from the App Store and open it once so iOS creates its scripts folder.</div></li>
+              <li><div>Tap <strong>Install iPhone script</strong> above, tap <strong>Add Shortcut</strong>, and run it once. It downloads <code>XMUM Attendance.js</code> into Scriptable and opens the first-run login prompt to store your CAS login in iOS Keychain.</div></li>
+              <li><div>Tap <strong>Add check-in Shortcut</strong>, add it, then tap the shortcut menu and choose <strong>Add to Home Screen</strong>. Tap that icon in class to refresh campus Wi-Fi if needed and record attendance.</div></li>
+            </ol>
+            <div class="guide-aside">
+              <div class="note-box">
+                <p class="aside-label">Automatic check-in on Wi-Fi</p>
+                Open Apple Shortcuts, go to <strong>Automation</strong>, add a <strong>Wi-Fi</strong> trigger for joining <code>Student</code>, and select <strong>Run Shortcut: XMUM Attendance</strong>.
+              </div>
+              <div class="note-box">
+                <p class="aside-label">Automatic script updates</p>
+                After a successful check-in, the script checks GitHub Releases once a day and updates itself in place while keeping your iOS Keychain login untouched.
+              </div>
+            </div>
+          </div>
+        </div>
 
-    <footer>
-      <p>
-        Open-source project · <a href="https://github.com/mirkomilmukhtorov/xmum-attendance" target="_blank" rel="noopener">View source on GitHub</a>
-      </p>
-    </footer>
+        <!-- Android Guide -->
+        <div class="guide-panel" data-guide="android">
+          <div class="section-head">
+            <h2 id="setup-heading-android">Set up on Android</h2>
+            <p class="section-sub">Standalone APK using Android Keystore AES-256-GCM encryption.</p>
+          </div>
+          <div class="guide-layout">
+            <ol class="setup-steps">
+              <li><div>Tap <strong>Download Android app (.apk)</strong> above and open the downloaded file from your browser notifications.</div></li>
+              <li><div>If Android prompts you once, allow <strong>Install unknown apps</strong> for your browser, then tap <strong>Install</strong>.</div></li>
+              <li><div>Open <strong>XMUM Attendance</strong>, enter your Student ID and CAS password once, and optionally place the <strong>XMUM Check In</strong> widget on your Home Screen.</div></li>
+            </ol>
+            <div class="guide-aside">
+              <div class="note-box">
+                <p class="aside-label">Room AP matching</p>
+                Grant location permission once when prompted so Android can read the classroom Wi-Fi BSSID and warn you before submitting from a hallway router.
+              </div>
+              <details class="alt-install">
+                <summary>Use Termux CLI instead</summary>
+                <div class="cmd-row">
+                  <code>curl -fsSL https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/mobile/android/install-termux.sh | bash</code>
+                  <button class="copy-btn" type="button" data-copy="curl -fsSL https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/mobile/android/install-termux.sh | bash">Copy</button>
+                </div>
+              </details>
+            </div>
+          </div>
+        </div>
+
+        <!-- Mac Guide -->
+        <div class="guide-panel" data-guide="macos">
+          <div class="section-head">
+            <h2 id="setup-heading-macos">Set up on Mac</h2>
+            <p class="section-sub">Supports automatic campus Wi-Fi switching and menu bar alerts.</p>
+          </div>
+          <div class="guide-layout">
+            <ol class="setup-steps">
+              <li><div>Open <strong>XMUM-Attendance-macOS.dmg</strong> and drag <strong>Attendance.app</strong> into your <strong>Applications</strong> folder.</div></li>
+              <li><div>On first launch, if macOS shows an unverified developer notice, open <strong>System Settings</strong>, go to <strong>Privacy &amp; Security</strong>, and click <strong>Open Anyway</strong>.</div></li>
+              <li><div>Sign in once with your Student ID and CAS password. macOS Keychain keeps your login across future app updates.</div></li>
+            </ol>
+            <div class="guide-aside">
+              <div>
+                <p class="aside-label">Terminal installer (skips Gatekeeper)</p>
+                <div class="cmd-row">
+                  <code>curl -fsSL https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/installers/install-mac.sh | bash</code>
+                  <button class="copy-btn" type="button" data-copy="curl -fsSL https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/installers/install-mac.sh | bash">Copy</button>
+                </div>
+              </div>
+              <div class="note-box">
+                <strong>Why macOS shows a warning on the DMG:</strong> Open-source macOS builds use free ad-hoc signing without a paid Apple Developer certificate. Running the Terminal installer places <code>Attendance.app</code> on your Desktop without browser quarantine flags.
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Windows Guide -->
+        <div class="guide-panel" data-guide="windows">
+          <div class="section-head">
+            <h2 id="setup-heading-windows">Set up on Windows</h2>
+            <p class="section-sub">Auto-switches to campus Wi-Fi and refreshes sticky corridor APs.</p>
+          </div>
+          <div class="guide-layout">
+            <ol class="setup-steps">
+              <li><div>Download <strong>XMUM-Attendance-Windows.exe</strong> and move it to your Desktop or pin it to your Taskbar.</div></li>
+              <li><div>On first run, if Windows SmartScreen shows a warning for an unsigned open-source app, click <strong>More info</strong> and choose <strong>Run anyway</strong>.</div></li>
+              <li><div>Enter your Student ID and CAS password once. Windows DPAPI encrypts your credentials locally so future updates keep you signed in.</div></li>
+            </ol>
+            <div class="guide-aside">
+              <div class="note-box">
+                <p class="aside-label">SmartScreen and updates</p>
+                Because the executable is an open-source build without an EV signing certificate, SmartScreen prompts once per new download. Future updates install in place with one click inside the app.
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="how-heading">
+      <div class="wrap">
+        <div class="section-head">
+          <h2 id="how-heading">Account security and campus Wi-Fi</h2>
+          <p class="section-sub">How the app talks to XMUM servers and what stays on your device.</p>
+        </div>
+
+        <dl class="spec-list">
+          <div class="spec-item">
+            <dt>Local credential storage</dt>
+            <dd>Your Student ID and password are stored in macOS or iOS Keychain, Android Keystore (AES-256-GCM), or Windows DPAPI. They are sent directly to <code>cas.xmu.edu.my</code> over HTTPS and preserved across updates.</dd>
+          </div>
+          <div class="spec-item">
+            <dt>Physical classroom check-in</dt>
+            <dd>Attendance only submits when your device is on campus Wi-Fi (<code>Student</code> or <code>Student-5G</code>) inside your classroom AP range. The app never spoofs IP addresses or location data.</dd>
+          </div>
+          <div class="spec-item">
+            <dt>Room access point refresh</dt>
+            <dd>If your phone or laptop clings to a hallway router, the app checks the classroom AP map and refreshes Wi-Fi before submitting so the portal accepts your check-in.</dd>
+          </div>
+          <div class="spec-item">
+            <dt>Built-in updates</dt>
+            <dd>Mac, Windows, and iPhone install new releases automatically in place. The Android app checks GitHub Releases and shows an in-app update button when a new APK ships.</dd>
+          </div>
+        </dl>
+      </div>
+    </section>
   </main>
+
+  <footer>
+    <div class="wrap footer-inner">
+      <span>XMUM Attendance</span>
+      <div class="footer-links">
+        <a href="https://github.com/mirkomilmukhtorov/xmum-attendance" target="_blank" rel="noopener">Source on GitHub</a>
+        <a href="https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest" target="_blank" rel="noopener">Latest release</a>
+        <a href="https://github.com/mirkomilmukhtorov/xmum-attendance/issues" target="_blank" rel="noopener">Report an issue</a>
+      </div>
+    </div>
+  </footer>
 
   <script>
     (function () {
+      var topbar = document.getElementById("topbar");
+      function syncTopbar() {
+        topbar.classList.toggle("scrolled", window.scrollY > 8);
+      }
+      window.addEventListener("scroll", syncTopbar, { passive: true });
+      syncTopbar();
+
       function detectPlatform() {
         var ua = navigator.userAgent || "";
         var plat = navigator.platform || "";
@@ -512,50 +1280,229 @@
         return "macos";
       }
 
-      var tabs = document.querySelectorAll(".tab-btn");
-      var panels = document.querySelectorAll(".panel");
+      var platformNames = { ios: "iPhone", android: "Android", macos: "Mac", windows: "Windows" };
+      var tabList = document.getElementById("platform-tabs");
+      var tabs = Array.prototype.slice.call(tabList.querySelectorAll(".seg-btn"));
+      var thumb = document.getElementById("seg-thumb");
+      var actionPanels = document.querySelectorAll("[data-actions]");
+      var guidePanels = document.querySelectorAll("[data-guide]");
+      var detectedNote = document.getElementById("detected-note");
+      var reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-      function selectPlatform(name) {
+      // Critically damped spring (damping = 1.0, response = 0.28s) for interruptible thumb slide
+      var spring = { x: 0, vx: 0, w: 0, vw: 0, tx: 0, tw: 0, raf: 0, last: 0, ready: false };
+
+      function applyThumb(x, w) {
+        thumb.style.transform = "translate3d(" + x.toFixed(2) + "px, 0, 0)";
+        thumb.style.width = w.toFixed(2) + "px";
+      }
+
+      function stepSpring(now) {
+        var dt = spring.last ? Math.min((now - spring.last) / 1000, 0.05) : 0.016;
+        spring.last = now;
+        var omega = (2 * Math.PI) / 0.28;
+        var damp = 2 * omega;
+
+        var ax = omega * omega * (spring.tx - spring.x) - damp * spring.vx;
+        spring.vx += ax * dt;
+        spring.x += spring.vx * dt;
+
+        var aw = omega * omega * (spring.tw - spring.w) - damp * spring.vw;
+        spring.vw += aw * dt;
+        spring.w += spring.vw * dt;
+
+        var settled =
+          Math.abs(spring.tx - spring.x) < 0.2 &&
+          Math.abs(spring.vx) < 0.5 &&
+          Math.abs(spring.tw - spring.w) < 0.2 &&
+          Math.abs(spring.vw) < 0.5;
+
+        if (settled) {
+          spring.x = spring.tx;
+          spring.w = spring.tw;
+          spring.vx = 0;
+          spring.vw = 0;
+          spring.raf = 0;
+          spring.last = 0;
+          applyThumb(spring.x, spring.w);
+          return;
+        }
+        applyThumb(spring.x, spring.w);
+        spring.raf = requestAnimationFrame(stepSpring);
+      }
+
+      function moveThumbTo(btn, immediate) {
+        var x = btn.offsetLeft - 4;
+        var w = btn.offsetWidth;
+        spring.tx = x;
+        spring.tw = w;
+        if (immediate || reducedMotion || !spring.ready) {
+          if (spring.raf) cancelAnimationFrame(spring.raf);
+          spring.raf = 0;
+          spring.last = 0;
+          spring.x = x;
+          spring.w = w;
+          spring.vx = 0;
+          spring.vw = 0;
+          spring.ready = true;
+          applyThumb(x, w);
+          return;
+        }
+        if (!spring.raf) {
+          spring.last = 0;
+          spring.raf = requestAnimationFrame(stepSpring);
+        }
+      }
+
+      var currentPlatform = detectPlatform();
+      detectedNote.textContent = "Detected: " + platformNames[currentPlatform];
+
+      function selectPlatform(name, immediate) {
+        currentPlatform = name;
+        var activeBtn = tabs[0];
         tabs.forEach(function (btn) {
           var isAct = btn.getAttribute("data-platform") === name;
-          btn.classList.toggle("active", isAct);
           btn.setAttribute("aria-selected", isAct ? "true" : "false");
+          if (isAct) activeBtn = btn;
         });
-        panels.forEach(function (p) {
-          p.classList.toggle("active", p.id === "panel-" + name);
+        actionPanels.forEach(function (p) {
+          p.classList.toggle("active", p.getAttribute("data-actions") === name);
         });
+        guidePanels.forEach(function (p) {
+          p.classList.toggle("active", p.getAttribute("data-guide") === name);
+        });
+        moveThumbTo(activeBtn, immediate);
       }
 
       tabs.forEach(function (btn) {
         btn.addEventListener("click", function () {
-          selectPlatform(btn.getAttribute("data-platform"));
+          selectPlatform(btn.getAttribute("data-platform"), false);
         });
       });
 
-      var detected = detectPlatform();
-      var badge = document.querySelector('[data-detected="' + detected + '"]');
-      if (badge) badge.style.display = "inline-block";
-      selectPlatform(detected);
+      window.addEventListener("resize", function () {
+        var activeBtn = tabList.querySelector('[aria-selected="true"]');
+        if (activeBtn) moveThumbTo(activeBtn, true);
+      });
 
+      selectPlatform(currentPlatform, true);
+
+      // Copy buttons
       document.querySelectorAll("[data-copy]").forEach(function (el) {
+        var origHtml = el.innerHTML;
+        var timer = 0;
         el.addEventListener("click", function () {
           var txt = el.getAttribute("data-copy") || "";
-          var orig = el.textContent;
-          if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(txt).then(function () {
-              el.textContent = "Copied! Paste in Terminal";
-              setTimeout(function () { el.textContent = orig; }, 2200);
-            });
-          }
+          if (!navigator.clipboard || !navigator.clipboard.writeText) return;
+          navigator.clipboard.writeText(txt).then(function () {
+            clearTimeout(timer);
+            el.textContent = "Copied";
+            timer = setTimeout(function () {
+              el.innerHTML = origHtml;
+            }, 2000);
+          });
         });
       });
 
+      // Interactive live preview widget
+      var schedules = {
+        yesterday: [
+          { code: "MAT203", name: "Linear Algebra", room: "A4#G10", time: "10:00 - 12:00", signed: true, label: "Signed in" },
+          { code: "CST309", name: "Computer Networks", room: "A2#G11", time: "14:00 - 16:00", signed: true, label: "Signed in" }
+        ],
+        today: [
+          { code: "CST401", name: "Software Engineering", room: "A1#213", time: "10:00 - 12:00", signed: false, label: "Open now" },
+          { code: "AIT103", name: "AI Foundations", room: "A1#G08", time: "14:00 - 16:00", signed: false, label: "Upcoming" }
+        ],
+        tomorrow: [
+          { code: "MAT315", name: "Time Series Analysis", room: "A2#205", time: "09:00 - 11:00", signed: false, label: "Scheduled" },
+          { code: "CST401", name: "Software Engineering", room: "A1#213", time: "13:00 - 15:00", signed: false, label: "Scheduled" }
+        ]
+      };
+
+      var previewDay = "today";
+      var signedToday = false;
+      var slotsEl = document.getElementById("preview-slots");
+      var statusEl = document.getElementById("preview-status");
+      var demoBtn = document.getElementById("preview-checkin");
+      var dayBtns = document.querySelectorAll(".day-tab");
+
+      function renderPreview() {
+        var rows = schedules[previewDay];
+        slotsEl.innerHTML = "";
+        rows.forEach(function (item, idx) {
+          var isSigned = item.signed || (previewDay === "today" && idx === 0 && signedToday);
+          var stateLabel = isSigned ? "Signed in" : item.label;
+          var row = document.createElement("div");
+          row.className = "slot-row";
+          row.innerHTML =
+            "<div>" +
+              '<div class="slot-code">' + item.code + " · " + item.name + "</div>" +
+              '<div class="slot-detail">' + item.room + " · " + item.time + "</div>" +
+            "</div>" +
+            '<span class="slot-state' + (isSigned ? " signed" : "") + '">' + stateLabel + "</span>";
+          slotsEl.appendChild(row);
+        });
+
+        if (previewDay === "today") {
+          if (signedToday) {
+            statusEl.textContent = "Verified with acad.xmu.edu.my for A1#213.";
+            demoBtn.textContent = "Checked in";
+            demoBtn.disabled = true;
+          } else {
+            statusEl.textContent = "Classroom AP matched for A1#213.";
+            demoBtn.textContent = "Check in now";
+            demoBtn.disabled = false;
+          }
+        } else if (previewDay === "yesterday") {
+          statusEl.textContent = "Both classes recorded on campus Wi-Fi.";
+          demoBtn.textContent = "Back to today";
+          demoBtn.disabled = false;
+        } else {
+          statusEl.textContent = "Two classes scheduled tomorrow.";
+          demoBtn.textContent = "Back to today";
+          demoBtn.disabled = false;
+        }
+      }
+
+      dayBtns.forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          previewDay = btn.getAttribute("data-day");
+          dayBtns.forEach(function (b) {
+            b.setAttribute("aria-selected", b === btn ? "true" : "false");
+          });
+          renderPreview();
+        });
+      });
+
+      demoBtn.addEventListener("click", function () {
+        if (previewDay !== "today") {
+          previewDay = "today";
+          dayBtns.forEach(function (b) {
+            b.setAttribute("aria-selected", b.getAttribute("data-day") === "today" ? "true" : "false");
+          });
+          renderPreview();
+          return;
+        }
+        if (signedToday) return;
+        demoBtn.disabled = true;
+        demoBtn.textContent = "Checking in...";
+        statusEl.textContent = "Verifying Student-5G AP for A1#213...";
+        setTimeout(function () {
+          signedToday = true;
+          renderPreview();
+        }, reducedMotion ? 10 : 520);
+      });
+
+      renderPreview();
+
+      // Live release tag in header
       fetch("https://api.github.com/repos/mirkomilmukhtorov/xmum-attendance/releases/latest")
         .then(function (r) { return r.ok ? r.json() : null; })
         .then(function (data) {
           if (data && data.tag_name) {
-            var pill = document.getElementById("version-pill");
-            if (pill) pill.textContent = "Latest " + data.tag_name + " · Free & Open Source";
+            var el = document.getElementById("version-label");
+            if (el) el.textContent = data.tag_name;
           }
         })
         .catch(function () {});
