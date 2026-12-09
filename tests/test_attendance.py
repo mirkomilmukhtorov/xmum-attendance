@@ -2402,6 +2402,33 @@ const expectedRsa = process.argv[2];
             dict_act["WFWorkflowActionParameters"]["UUID"],
         )
 
+        # Every conditional comparing text must read from `detect.text` (WFStringContentItem), never raw untyped outputs
+        detect_uuids = {
+            a["WFWorkflowActionParameters"]["UUID"]
+            for a in actions
+            if a["WFWorkflowActionIdentifier"] == "is.workflow.actions.detect.text"
+        }
+        self.assertEqual(len(detect_uuids), 2)
+        cond_starts = [
+            a["WFWorkflowActionParameters"]
+            for a in actions
+            if a["WFWorkflowActionIdentifier"] == "is.workflow.actions.conditional"
+            and a["WFWorkflowActionParameters"].get("WFControlFlowMode") == 0
+        ]
+        self.assertEqual(len(cond_starts), 2)
+        for cp in cond_starts:
+            self.assertIn(cp["WFInput"]["Variable"]["Value"]["OutputUUID"], detect_uuids)
+            self.assertIn(cp["WFCondition"], (99, 999))
+            self.assertTrue(cp["WFConditionalActionString"])
+
+        wifi_sets = [
+            a["WFWorkflowActionParameters"]
+            for a in actions
+            if a["WFWorkflowActionIdentifier"] == "is.workflow.actions.wifi.set"
+        ]
+        self.assertEqual([w["OnValue"] for w in wifi_sets], [0, 1])
+        self.assertTrue(all(type(w["OnValue"]) is int for w in wifi_sets))
+
         # Verify unsigned binary plist round-trips cleanly
         with tempfile.TemporaryDirectory() as tmp:
             out_p = Path(tmp) / "test.shortcut"

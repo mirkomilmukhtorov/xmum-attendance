@@ -43,6 +43,8 @@ _WAIT_REPEAT_END = "7A2E0101-4B8F-4A10-9C21-000000000011"
 _POLL_SSID_UUID = "7A2E0101-4B8F-4A10-9C21-000000000012"
 _STUDENT_IF_GROUP = "7A2E0101-4B8F-4A10-9C21-000000000013"
 _STUDENT_IF_END = "7A2E0101-4B8F-4A10-9C21-000000000014"
+_SCRIPT_TEXT_UUID = "7A2E0101-4B8F-4A10-9C21-000000000015"
+_POLL_SSID_TEXT_UUID = "7A2E0101-4B8F-4A10-9C21-000000000016"
 
 
 def _text_token_string(text: str, attachments: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
@@ -171,25 +173,32 @@ def build_shortcut_dict(
                 "parameter": _action_output_attachment(_DICT_UUID, "Dictionary"),
             },
         },
-        # If Script Result == "REFRESH_WIFI" -> toggle Wi-Fi and wait for Student SSID, then loop to recheck AP
+        # Coerce Scriptable output to Text (WFStringContentItem) so `If` string condition binds cleanly on iOS 17/18/26
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.detect.text",
+            "WFWorkflowActionParameters": {
+                "UUID": _SCRIPT_TEXT_UUID,
+                "WFInput": _action_output_attachment(_SCRIPT_UUID, "Output"),
+            },
+        },
+        # If Text contains "REFRESH_WIFI" -> toggle Wi-Fi and wait for Student SSID, then loop to recheck AP
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
             "WFWorkflowActionParameters": {
                 "GroupingIdentifier": _REFRESH_IF_GROUP,
                 "WFControlFlowMode": 0,
-                "WFCondition": 4,
+                "WFCondition": 99,
                 "WFConditionalActionString": "REFRESH_WIFI",
                 "WFInput": {
                     "Type": "Variable",
-                    "Variable": _action_output_attachment(_SCRIPT_UUID, "Script Result"),
+                    "Variable": _action_output_attachment(_SCRIPT_TEXT_UUID, "Text"),
                 },
             },
         },
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.wifi.set",
             "WFWorkflowActionParameters": {
-                "OnValue": False,
-                "operation": "set",
+                "OnValue": 0,
             },
         },
         {
@@ -199,8 +208,7 @@ def build_shortcut_dict(
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.wifi.set",
             "WFWorkflowActionParameters": {
-                "OnValue": True,
-                "operation": "set",
+                "OnValue": 1,
             },
         },
         # Poll up to 12s until Wi-Fi joins Student / Student-5G
@@ -214,23 +222,23 @@ def build_shortcut_dict(
         },
         _get_wifi_detail_action("Network Name", _POLL_SSID_UUID),
         {
-            "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
+            "WFWorkflowActionIdentifier": "is.workflow.actions.detect.text",
             "WFWorkflowActionParameters": {
-                "GroupingIdentifier": _STUDENT_IF_GROUP,
-                "WFControlFlowMode": 0,
-                "WFCondition": 8,
-                "WFConditionalActionString": "Student",
-                "WFInput": {
-                    "Type": "Variable",
-                    "Variable": _action_output_attachment(_POLL_SSID_UUID, "Network Details"),
-                },
+                "UUID": _POLL_SSID_TEXT_UUID,
+                "WFInput": _action_output_attachment(_POLL_SSID_UUID, "Network Details"),
             },
         },
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
             "WFWorkflowActionParameters": {
                 "GroupingIdentifier": _STUDENT_IF_GROUP,
-                "WFControlFlowMode": 1,
+                "WFControlFlowMode": 0,
+                "WFCondition": 999,
+                "WFConditionalActionString": "Student",
+                "WFInput": {
+                    "Type": "Variable",
+                    "Variable": _action_output_attachment(_POLL_SSID_TEXT_UUID, "Text"),
+                },
             },
         },
         {
@@ -376,6 +384,7 @@ def build_setup_shortcut_dict(
                 "WFWorkflowActionParameters": {
                     "UUID": _SETUP_INLINE_UUID,
                     "ShowWhenRun": False,
+                    "parameter": [],
                     "runInApp": True,
                     "script": inline_js,
                 },
