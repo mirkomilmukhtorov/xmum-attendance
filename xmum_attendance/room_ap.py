@@ -7,8 +7,10 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -742,3 +744,122 @@ def get_live_wifi_telemetry(
         "headline": headline,
         "detail": detail,
     }
+
+
+def default_install_state_path(platform: Optional[str] = None) -> Path:
+    plat = platform or sys.platform
+    if plat == "win32":
+        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return Path(base) / "XMUM-Attendance" / "install.json"
+    return Path.home() / ".xmum-attendance-install.json"
+
+
+def _load_install_state(state_path: Optional[Path] = None, *, platform: Optional[str] = None) -> Dict[str, Any]:
+    target = state_path or default_install_state_path(platform=platform)
+    if target.is_file():
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return raw
+        except Exception:
+            pass
+    return {}
+
+
+def _save_install_state(
+    data: Dict[str, Any],
+    state_path: Optional[Path] = None,
+    *,
+    platform: Optional[str] = None,
+) -> Path:
+    target = state_path or default_install_state_path(platform=platform)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    if (platform or sys.platform) != "win32":
+        try:
+            os.chmod(target, 0o600)
+        except Exception:
+            pass
+    return target
+
+
+def get_or_create_install_id(
+    state_path: Optional[Path] = None,
+    *,
+    platform: Optional[str] = None,
+) -> str:
+    """Return a persistent random anonymous UUID for this installation (never linked to Student ID)."""
+    state = _load_install_state(state_path=state_path, platform=platform)
+    existing = str(state.get("installId") or "").strip().lower()
+    if re.match(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", existing):
+        return existing
+    new_id = str(uuid.uuid4())
+    state["installId"] = new_id
+    try:
+        _save_install_state(state, state_path=state_path, platform=platform)
+    except Exception:
+        pass
+    return new_id
+
+
+def _platform_label(platform: Optional[str] = None) -> str:
+    plat = str(platform or sys.platform).lower()
+    if plat == "darwin":
+        return "macos"
+    if plat == "win32":
+        return "windows"
+    if plat in ("ios", "android", "linux", "macos", "windows"):
+        return plat
+    return "linux"
+
+
+def send_active_heartbeat(
+    *,
+    sync_enabled: bool = True,
+    app_version: str = __version__,
+    min_interval_sec: float = 86400.0,
+    force: bool = False,
+    registry_url: Optional[str] = None,
+    state_path: Optional[Path] = None,
+    platform: Optional[str] = None,
+    post_fn: Optional[Callable[[str, Dict[str, Any], float], Any]] = None,
+    now_fn: Callable[[], float] = time.time,
+    timeout: float = 3.0,
+) -> Dict[str, Any]:
+    """Send an anonymous daily active-install heartbeat (UUID + platform + version only)."""
+    if not sync_enabled:
+        return {"sent": False, "reason": "disabled"}
+
+    state = _load_install_state(state_path=state_path, platform=platform)
+    install_id = get_or_create_install_id(state_path=state_path, platform=platform)
+    state["installId"] = install_id
+
+    now_ts = float(now_fn())
+    last_ts = float(state.get("lastHeartbeatAt") or 0.0)
+    last_ver = str(state.get("lastHeartbeatVersion") or "")
+    if not force and last_ts > 0 and (now_ts - last_ts) < float(min_interval_sec) and last_ver == str(app_version):
+        return {"sent": False, "reason": "throttled", "installId": install_id}
+
+    payload = {
+        "installId": install_id,
+        "platform": _platform_label(platform),
+        "appVersion": str(app_version or "").strip(),
+    }
+    base = get_registry_url(registry_url)
+    poster = post_fn or _default_http_post
+    try:
+        res = poster(f"{base}/api/v1/heartbeat", payload, timeout)
+        if isinstance(res, tuple):
+            status, _ = res
+            ok = int(status) == 200
+            if ok:
+                state["lastHeartbeatAt"] = now_ts
+                state["lastHeartbeatVersion"] = payload["appVersion"]
+                try:
+                    _save_install_state(state, state_path=state_path, platform=platform)
+                except Exception:
+                    pass
+            return {"sent": ok, "installId": install_id, "platform": payload["platform"]}
+    except Exception:
+        pass
+    return {"sent": False, "installId": install_id, "platform": payload["platform"]}

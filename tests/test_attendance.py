@@ -1360,6 +1360,7 @@ class TestAttendance(unittest.TestCase):
                 mock.patch("xmum_attendance.app.MacStatusTray", FakeTray),
                 mock.patch("xmum_attendance.app.AttendanceWatcher", FakeWatcher),
                 mock.patch("xmum_attendance.app.check_for_update", return_value=None),
+                mock.patch("xmum_attendance.app.send_active_heartbeat", return_value={"sent": False, "reason": "mocked"}),
                 mock.patch("xmum_attendance.app.is_ap_hud_enabled", return_value=hud_enabled),
                 mock.patch(
                     "xmum_attendance.app.get_live_wifi_telemetry",
@@ -2190,14 +2191,152 @@ const expectedRsa = process.argv[2];
     assert.ok(rWrong.output.includes("WRONG AP (A2#G11)"), rWrong.output);
   }
 
+  // 4s. iOS self-updater: semver, URL allowlist, payload validation, 24h throttle, and safe overwrite
+  {
+    const expectedVersion = process.argv[3];
+    assert.strictEqual(mod.SCRIPT_VERSION, expectedVersion, "SCRIPT_VERSION must match xmum_attendance.__version__");
+    assert.strictEqual(mod.parseShortcutParam("update").mode, "update");
+    assert.strictEqual(mod.isNewerVersion("v1.7.0", "1.6.6"), true);
+    assert.strictEqual(mod.isNewerVersion("v1.6.6", "1.6.6"), false);
+    assert.strictEqual(mod.isAllowedUpdateUrl("https://github.com/mirkomilmukhtorov/xmum-attendance/releases/download/v1.7.0/XMUM-Attendance-Scriptable.js"), true);
+    assert.strictEqual(mod.isAllowedUpdateUrl("http://github.com/evil.js"), false);
+    assert.strictEqual(mod.isAllowedUpdateUrl("https://evil.example.com/XMUM-Attendance-Scriptable.js"), false);
+
+    let meta = {};
+    let written = "";
+    const fakeCode = "// Variables used by Scriptable.\n" + "const SCRIPT_VERSION = '1.7.0';\nfunction executeAttendanceFlow(){}\nfunction encryptCasPassword(){}\n" + "a".repeat(6000);
+
+    // Rejects untrusted download host
+    const uBadHost = await mod.checkAndApplySelfUpdate({
+      currentVersion: "1.6.6",
+      force: true,
+      nowMs: () => 1000,
+      loadMeta: () => meta,
+      saveMeta: (m) => { meta = m; },
+      fetchRelease: async () => ({
+        tag_name: "v1.7.0",
+        assets: [{ name: "XMUM-Attendance-Scriptable.js", browser_download_url: "https://evil.example.com/x.js" }],
+      }),
+      downloadScript: async () => fakeCode,
+      writeSelfScript: (c) => { written = c; return true; },
+    });
+    assert.strictEqual(uBadHost.updated, false);
+    assert.strictEqual(uBadHost.reason, "missing_or_untrusted_asset");
+    assert.strictEqual(written, "");
+
+    // Rejects corrupted HTML payload
+    const uBadBody = await mod.checkAndApplySelfUpdate({
+      currentVersion: "1.6.6",
+      force: true,
+      nowMs: () => 2000,
+      loadMeta: () => meta,
+      saveMeta: (m) => { meta = m; },
+      fetchRelease: async () => ({
+        tag_name: "v1.7.0",
+        assets: [{ name: "XMUM-Attendance-Scriptable.js", browser_download_url: "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/download/v1.7.0/XMUM-Attendance-Scriptable.js" }],
+      }),
+      downloadScript: async () => "<html>502 Bad Gateway</html>",
+      writeSelfScript: (c) => { written = c; return true; },
+    });
+    assert.strictEqual(uBadBody.updated, false);
+    assert.strictEqual(uBadBody.reason, "invalid_payload");
+    assert.strictEqual(written, "");
+
+    // Throttled within 24h unless force=true
+    const uThrot = await mod.checkAndApplySelfUpdate({
+      currentVersion: "1.6.6",
+      force: false,
+      nowMs: () => 3000,
+      loadMeta: () => meta,
+      saveMeta: (m) => { meta = m; },
+      fetchRelease: async () => { throw new Error("should not fetch when throttled"); },
+    });
+    assert.strictEqual(uThrot.updated, false);
+    assert.strictEqual(uThrot.reason, "throttled");
+
+    // Valid newer release updates script cleanly
+    const uOk = await mod.checkAndApplySelfUpdate({
+      currentVersion: "1.6.6",
+      force: true,
+      nowMs: () => 4000,
+      loadMeta: () => meta,
+      saveMeta: (m) => { meta = m; },
+      fetchRelease: async () => ({
+        tag_name: "v1.7.0",
+        assets: [{ name: "XMUM-Attendance-Scriptable.js", browser_download_url: "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/download/v1.7.0/XMUM-Attendance-Scriptable.js" }],
+      }),
+      downloadScript: async () => fakeCode,
+      writeSelfScript: (c) => { written = c; return true; },
+    });
+    assert.strictEqual(uOk.updated, true);
+    assert.strictEqual(uOk.version, "1.7.0");
+    assert.strictEqual(written, fakeCode);
+    assert.strictEqual(meta.lastUpdatedTo, "1.7.0");
+  }
+
+  // 4t. iOS anonymous 24h heartbeat: sends UUID+platform+version once per 24h, re-sends on version bump, respects syncAp=false
+  {
+    let meta = {};
+    const beats = [];
+    const hOff = await mod.sendActiveHeartbeat({
+      syncAp: false,
+      loadMeta: () => meta,
+      saveMeta: (m) => { meta = m; },
+      postHeartbeat: async (p) => { beats.push(p); return { ok: true }; },
+    });
+    assert.strictEqual(hOff.sent, false);
+    assert.strictEqual(beats.length, 0);
+
+    const h1 = await mod.sendActiveHeartbeat({
+      syncAp: true,
+      currentVersion: "1.6.6",
+      nowMs: () => 10_000,
+      loadMeta: () => meta,
+      saveMeta: (m) => { meta = m; },
+      postHeartbeat: async (p) => { beats.push(p); return { ok: true }; },
+    });
+    assert.strictEqual(h1.sent, true);
+    assert.strictEqual(beats.length, 1);
+    assert.strictEqual(beats[0].platform, "ios");
+    assert.strictEqual(beats[0].appVersion, "1.6.6");
+    assert.ok(/^[0-9a-f-]{36}$/.test(beats[0].installId));
+
+    const h2 = await mod.sendActiveHeartbeat({
+      syncAp: true,
+      currentVersion: "1.6.6",
+      nowMs: () => 20_000,
+      loadMeta: () => meta,
+      saveMeta: (m) => { meta = m; },
+      postHeartbeat: async (p) => { beats.push(p); return { ok: true }; },
+    });
+    assert.strictEqual(h2.sent, false);
+    assert.strictEqual(h2.reason, "throttled");
+    assert.strictEqual(beats.length, 1);
+
+    // Version bump sends immediately with same persistent installId
+    const h3 = await mod.sendActiveHeartbeat({
+      syncAp: true,
+      currentVersion: "1.7.0",
+      nowMs: () => 25_000,
+      loadMeta: () => meta,
+      saveMeta: (m) => { meta = m; },
+      postHeartbeat: async (p) => { beats.push(p); return { ok: true }; },
+    });
+    assert.strictEqual(h3.sent, true);
+    assert.strictEqual(beats.length, 2);
+    assert.strictEqual(beats[1].installId, beats[0].installId);
+    assert.strictEqual(beats[1].appVersion, "1.7.0");
+  }
+
   console.log("IOS_SMART_TESTS_OK");
 })().catch((err) => {
   console.error(err);
   process.exit(1);
 });
 """
+        from xmum_attendance import __version__ as app_ver
         proc = subprocess.run(
-            ["node", "-e", js_test, str(ios_js), expected_rsa],
+            ["node", "-e", js_test, str(ios_js), expected_rsa, app_ver],
             capture_output=True,
             text=True,
             check=False,
@@ -2499,6 +2638,103 @@ const expectedRsa = process.argv[2];
             )
             self.assertEqual(snap_off["kind"], "danger")
             self.assertIn("OFF CAMPUS", snap_off["headline"])
+
+    def test_active_install_heartbeat_server_and_client_throttling(self):
+        import datetime as _dt
+        from xmum_attendance import __version__ as app_ver
+        from xmum_attendance.room_ap import send_active_heartbeat
+
+        # Verify Android script version matches package __version__
+        android_src = (Path(__file__).resolve().parent.parent / "mobile" / "android" / "android_checkin.py").read_text(encoding="utf-8")
+        self.assertIn(f'APP_VERSION = "{app_ver}"', android_src)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "rooms.db"
+            state_path = Path(tmp) / "install.json"
+
+            srv = create_server(host="127.0.0.1", port=0, db_path=db_path)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            base_url = f"http://127.0.0.1:{port}"
+            try:
+                # 1. Seed older records directly via store to verify 24h / 7d / 30d windows
+                now_utc = _dt.datetime.now(_dt.timezone.utc)
+                srv.store.heartbeat("11111111-1111-4111-8111-111111111111", "ios", "1.6.6", now=now_utc - _dt.timedelta(days=3))
+                srv.store.heartbeat("22222222-2222-4222-8222-222222222222", "windows", "1.6.5", now=now_utc - _dt.timedelta(days=15))
+                srv.store.heartbeat("33333333-3333-4333-8333-333333333333", "android", "1.6.2", now=now_utc - _dt.timedelta(days=45))
+
+                # 2. Live HTTP POST via Desktop client (sends once, throttles repeat, re-sends on version bump)
+                r_off = send_active_heartbeat(sync_enabled=False, registry_url=base_url, state_path=state_path, platform="darwin")
+                self.assertFalse(r_off["sent"])
+
+                clock = {"t": 1_700_000_000.0}
+                r1 = send_active_heartbeat(
+                    sync_enabled=True,
+                    app_version="1.6.6",
+                    registry_url=base_url,
+                    state_path=state_path,
+                    platform="darwin",
+                    now_fn=lambda: clock["t"],
+                )
+                self.assertTrue(r1["sent"])
+                self.assertEqual(r1["platform"], "macos")
+
+                clock["t"] += 3600.0
+                r2 = send_active_heartbeat(
+                    sync_enabled=True,
+                    app_version="1.6.6",
+                    registry_url=base_url,
+                    state_path=state_path,
+                    platform="darwin",
+                    now_fn=lambda: clock["t"],
+                )
+                self.assertFalse(r2["sent"])
+                self.assertEqual(r2["reason"], "throttled")
+
+                r3 = send_active_heartbeat(
+                    sync_enabled=True,
+                    app_version="1.7.0",
+                    registry_url=base_url,
+                    state_path=state_path,
+                    platform="darwin",
+                    now_fn=lambda: clock["t"],
+                )
+                self.assertTrue(r3["sent"])
+                self.assertEqual(r3["installId"], r1["installId"])
+
+                # 3. Server strictly rejects Student IDs or invalid platforms (HTTP 400)
+                for bad_payload in (
+                    {"installId": "CST2309001", "platform": "macos", "appVersion": "1.6.6"},
+                    {"installId": "44444444-4444-4444-8444-444444444444", "platform": "fridge", "appVersion": "1.6.6"},
+                ):
+                    req = urllib.request.Request(
+                        f"{base_url}/api/v1/heartbeat",
+                        data=json.dumps(bad_payload).encode(),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(req)
+                    self.assertEqual(ctx.exception.code, 400)
+                    ctx.exception.close()
+
+                # 4. GET /api/v1/stats reports accurate DAU/WAU/MAU + platform & version breakdown
+                with urllib.request.urlopen(f"{base_url}/api/v1/stats") as resp:
+                    st = json.loads(resp.read().decode())
+                self.assertTrue(st["ok"])
+                u = st["users"]
+                self.assertEqual(u["total"], 4)
+                self.assertEqual(u["active24h"], 1)
+                self.assertEqual(u["active7d"], 2)
+                self.assertEqual(u["active30d"], 3)
+                self.assertEqual(u["byPlatform"], {"android": 1, "ios": 1, "macos": 1, "windows": 1})
+                self.assertEqual(u["active7dByPlatform"], {"ios": 1, "macos": 1})
+                self.assertEqual(u["byVersion"]["1.7.0"], 1)
+            finally:
+                srv.shutdown()
+                srv.store.close()
+                srv.server_close()
 
 
 if __name__ == "__main__":

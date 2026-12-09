@@ -56,6 +56,7 @@ Or download `XMUM-Attendance-macOS.dmg` from [**Releases**](https://github.com/m
 2. Download [`XMUM-Attendance-Scriptable.js`](https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/mobile/ios/XMUM-Attendance-Scriptable.js) (or copy-paste it into a new Scriptable script named **`XMUM Attendance`**), then tap **▶** once in Scriptable to save your XMUM ID & CAS password in **iOS Keychain**.
 3. On your iPhone in Safari, download [**`XMUM-Attendance.shortcut`**](https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/mobile/ios/XMUM-Attendance.shortcut) (Apple-signed, ready to import) → tap **Add Shortcut** → tap **⋯ → Add to Home Screen** *(optional: use [`assets/icon.png`](assets/icon.png) as the icon)*.
    - **How it works:** Automatically checks if you're already on the classroom's Wi-Fi AP (0 Wi-Fi toggles when matched). If you're on a sticky corridor AP or off Campus Wi-Fi, it cycles Wi-Fi, waits for `Student`, **rechecks the Room AP** (up to 3 passes so a sticky AP reconnect gets retried automatically), signs in, verifies, and syncs the room AP.
+   - **Auto-Updates:** Checks GitHub Releases once per day after check-in (or anytime by passing `"update"`) and updates the Scriptable script automatically while keeping your iOS Keychain login preserved.
    - *Tip:* Add a **Shortcuts Automation → Wi-Fi → When I join `Student`** → **Run Shortcut (`XMUM Attendance`)** to auto-run when you walk into class!
    - *Simple fallback:* Running `XMUM Attendance` directly in Scriptable (with no Shortcut parameter) still works anytime without Wi-Fi auto-refresh.
 
@@ -112,7 +113,8 @@ python3 app_entry.py --cli --reset            # Clear saved credentials
   - **Windows:** Password encrypted per-user with Windows DPAPI (`CryptProtectData`).
   - **macOS / iOS:** Stored locally in Apple **Keychain** (`xmum-attendance` on macOS; iOS Keychain on iPhone).
   - **Android / Linux:** Stored locally in `~/.xmum-attendance.env` with `chmod 600`.
-- **Optional Community Room-AP Registry (`https://xmum-ap.149-118-48-80.sslip.io`):**
+- **Optional Community Room-AP Registry & Anonymous Usage Counter (`https://xmum-ap.149-118-48-80.sslip.io`):**
   - After a verified classroom sign-in, Room-AP sync is enabled by default in the app (disable via `--no-ap-sync` in CLI or `syncAp: false` on iOS) and shares **only** the anonymous classroom name, Wi-Fi AP BSSID, SSID/band, and signal % (`{roomName, bssid, ssid, band, signalPct}`) — **never** your Student ID, password, or identity.
+  - Once per 24 hours (unless `--no-ap-sync` / `syncAp: false` is set), the app sends an anonymous active-install heartbeat (`{installId, platform, appVersion}` using a random local UUID — **never** your Student ID, password, or IP) so aggregate active install counts can be seen at `/api/v1/stats`.
   - Before check-in (Desktop & iOS Smart Shortcut), it checks whether your device is already on the classroom's mapped AP or needs a Wi-Fi AP refresh once seated. *(Note: macOS Sonoma/Sequoia hides BSSIDs unless Location Services access is granted, so Windows 10/11 and iOS 17+ contribute most room APs.)*
 - Pure Python standard library + zero third-party runtime packages — every line is auditable in [`xmum_attendance/`](xmum_attendance/) and [`server/`](server/).

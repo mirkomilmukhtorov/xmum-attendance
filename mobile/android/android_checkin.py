@@ -11,11 +11,17 @@ import shutil
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
+
+APP_VERSION = "1.6.6"
+AP_REGISTRY_URL = "https://xmum-ap.149-118-48-80.sslip.io"
+INSTALL_STATE_PATH = Path.home() / ".xmum-attendance-install.json"
 
 PUBLIC_EXPONENT = 0x010001
 MODULUS = int(
@@ -152,15 +158,60 @@ def _is_class_active_now(cls: dict, now_hhmm: str) -> bool:
     return (start_m - 5) <= now_m <= (end_m + 5)
 
 
+def send_active_heartbeat(sync_enabled: bool = True) -> None:
+    if not sync_enabled:
+        return
+    try:
+        state = {}
+        if INSTALL_STATE_PATH.is_file():
+            try:
+                raw = json.loads(INSTALL_STATE_PATH.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    state = raw
+            except Exception:
+                state = {}
+        install_id = str(state.get("installId") or "").strip().lower()
+        if len(install_id) != 36 or install_id.count("-") != 4:
+            install_id = str(uuid.uuid4())
+            state["installId"] = install_id
+        now_ts = time.time()
+        last_ts = float(state.get("lastHeartbeatAt") or 0.0)
+        if last_ts > 0 and (now_ts - last_ts) < 86400.0 and state.get("lastHeartbeatVersion") == APP_VERSION:
+            return
+        base = str(os.environ.get("XMUM_AP_REGISTRY_URL") or AP_REGISTRY_URL).strip().rstrip("/")
+        payload = json.dumps({"installId": install_id, "platform": "android", "appVersion": APP_VERSION}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{base}/api/v1/heartbeat",
+            data=payload,
+            method="POST",
+            headers={"Content-Type": "application/json", "User-Agent": f"xmum-attendance-android/{APP_VERSION}"},
+        )
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            if getattr(resp, "status", 200) == 200:
+                state["lastHeartbeatAt"] = now_ts
+                state["lastHeartbeatVersion"] = APP_VERSION
+                INSTALL_STATE_PATH.write_text(json.dumps(state, indent=2), encoding="utf-8")
+                try:
+                    os.chmod(INSTALL_STATE_PATH, 0o600)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
 def main() -> int:
     args = sys.argv[1:]
     reset = "--reset" in args
+    no_ap_sync = "--no-ap-sync" in args
     pin = ""
     for i, a in enumerate(args):
         if a in ("--code", "-c") and i + 1 < len(args):
             pin = args[i + 1].strip()
         elif not a.startswith("-") and not pin:
             pin = a.strip()
+
+    if not no_ap_sync:
+        threading.Thread(target=send_active_heartbeat, args=(True,), daemon=True).start()
 
     if reset and CRED_PATH.exists():
         CRED_PATH.unlink()

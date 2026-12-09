@@ -6,12 +6,25 @@
 // Runs directly on your iPhone over Campus Wi-Fi (Student / Student-5G) with iOS Keychain credentials.
 // Supports Smart Wi-Fi AP Refresh + post-refresh Room-AP Recheck via Apple Shortcuts.
 
+const SCRIPT_VERSION = "1.6.6";
+const REPO_SLUG = "mirkomilmukhtorov/xmum-attendance";
+const RELEASES_API_URL = `https://api.github.com/repos/${REPO_SLUG}/releases/latest`;
 const CAS_BASE = "https://cas.xmu.edu.my/lyuapServer";
 const ACAD_BASE = "https://acad.xmu.edu.my";
 const SHIRO_CAS_URL = `${ACAD_BASE}/pc/shiro-cas`;
 const TRY_LOGIN_URL = `${ACAD_BASE}/pc/tryLoginUserInfo`;
 const AP_REGISTRY_URL = "https://xmum-ap.149-118-48-80.sslip.io";
 const AP_CACHE_FILENAME = "xmum-attendance-room-aps.json";
+const META_FILENAME = "xmum-attendance-meta.json";
+const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const HEARTBEAT_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const ALLOWED_UPDATE_HOSTS = new Set([
+  "github.com",
+  "api.github.com",
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+  "raw.githubusercontent.com",
+]);
 const MIN_REPORT_SIGNAL_PCT = 55;
 const REFRESH_WIFI_TOKEN = "REFRESH_WIFI";
 const CAMPUS_SSIDS = new Set(["student", "student-5g", "student 5g"]);
@@ -605,6 +618,8 @@ function parseShortcutParam(raw) {
       } else if (lower === "hud" || lower === "radar") {
         base.mode = "hud";
         base.showAp = true;
+      } else if (lower === "update" || lower === "self-update") {
+        base.mode = "update";
       } else if (lower === "smart" || lower === "loop") {
         base.mode = "smart";
         base.maxAttempts = 2;
@@ -659,6 +674,8 @@ function parseShortcutParam(raw) {
   if (modeRaw === "hud" || modeRaw === "radar") {
     base.mode = "hud";
     base.showAp = true;
+  } else if (modeRaw === "update" || modeRaw === "self-update") {
+    base.mode = "update";
   } else if (modeRaw === "smart" || modeRaw === "check" || modeRaw === "loop") {
     base.mode = "smart";
   } else if (modeRaw === "checkin" || modeRaw === "refresh_done") {
@@ -691,6 +708,160 @@ function formatApHudSummary(apMatch, wifi, roomLabel = "") {
   if (wifi && wifi.band) parts.push(wifi.band);
   if (wifi && wifi.bssid) parts.push(`AP ${wifi.bssid}`);
   return parts.join(" · ");
+}
+
+function parseVersion(tag) {
+  const clean = String(tag || "").trim().replace(/^[vV]/, "");
+  if (!clean) return [0];
+  const parts = [];
+  for (const seg of clean.split(".")) {
+    const m = /^\d+/.exec(seg);
+    if (!m) break;
+    parts.push(Number(m[0]));
+  }
+  return parts.length > 0 ? parts : [0];
+}
+
+function isNewerVersion(latest, current) {
+  const a = parseVersion(latest);
+  const b = parseVersion(current);
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    const av = a[i] || 0;
+    const bv = b[i] || 0;
+    if (av !== bv) return av > bv;
+  }
+  return false;
+}
+
+function isAllowedUpdateUrl(url) {
+  const s = String(url || "").trim();
+  const m = /^https:\/\/([^/:?#]+)(?::\d+)?(?:[/?#]|$)/i.exec(s);
+  if (!m) return false;
+  const host = m[1].toLowerCase().replace(/\.$/, "");
+  return ALLOWED_UPDATE_HOSTS.has(host) || host.endsWith(".githubusercontent.com");
+}
+
+function isValidScriptPayload(code) {
+  const text = String(code || "");
+  if (text.length < 5000 || text.length > 500000) return false;
+  return (
+    text.startsWith("// Variables used by Scriptable.") &&
+    text.includes("SCRIPT_VERSION") &&
+    text.includes("executeAttendanceFlow") &&
+    text.includes("encryptCasPassword")
+  );
+}
+
+function generateUuidV4() {
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = Math.floor(Math.random() * 16);
+    const v = c === "x" ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
+function ensureInstallId(meta) {
+  const existing = String((meta && meta.installId) || "").trim().toLowerCase();
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(existing)) {
+    return existing;
+  }
+  const id = generateUuidV4();
+  if (meta && typeof meta === "object") meta.installId = id;
+  return id;
+}
+
+async function checkAndApplySelfUpdate(deps = {}) {
+  const currentVersion = String(deps.currentVersion || SCRIPT_VERSION);
+  const force = Boolean(deps.force);
+  const nowMs = typeof deps.nowMs === "function" ? deps.nowMs() : Date.now();
+  const loadMeta = deps.loadMeta || (() => ({}));
+  const saveMeta = deps.saveMeta || (() => {});
+  const fetchRelease = deps.fetchRelease || fetchLatestReleaseScriptable;
+  const downloadScript = deps.downloadScript || downloadTextScriptable;
+  const writeSelfScript = deps.writeSelfScript || writeSelfScriptScriptable;
+
+  const meta = { ...(loadMeta() || {}) };
+  const lastCheck = Number(meta.lastUpdateCheckMs) || 0;
+  if (!force && lastCheck > 0 && nowMs - lastCheck < UPDATE_CHECK_INTERVAL_MS) {
+    return { updated: false, reason: "throttled", currentVersion };
+  }
+  meta.lastUpdateCheckMs = nowMs;
+  saveMeta(meta);
+
+  let rel = null;
+  try {
+    rel = await fetchRelease(RELEASES_API_URL);
+  } catch {
+    return { updated: false, reason: "network_error", currentVersion };
+  }
+  const tag = String((rel && rel.tag_name) || "").trim();
+  if (!tag || !isNewerVersion(tag, currentVersion)) {
+    return { updated: false, reason: "up_to_date", currentVersion, latestTag: tag || `v${currentVersion}` };
+  }
+
+  const assets = Array.isArray(rel && rel.assets) ? rel.assets : [];
+  const jsAsset = assets.find((a) => a && a.name === "XMUM-Attendance-Scriptable.js");
+  const downloadUrl = String((jsAsset && jsAsset.browser_download_url) || "").trim();
+  if (!downloadUrl || !isAllowedUpdateUrl(downloadUrl)) {
+    return { updated: false, reason: "missing_or_untrusted_asset", currentVersion, latestTag: tag };
+  }
+
+  let code = "";
+  try {
+    code = await downloadScript(downloadUrl);
+  } catch {
+    return { updated: false, reason: "download_error", currentVersion, latestTag: tag };
+  }
+  if (!isValidScriptPayload(code)) {
+    return { updated: false, reason: "invalid_payload", currentVersion, latestTag: tag };
+  }
+
+  const wrote = await writeSelfScript(code);
+  if (!wrote) {
+    return { updated: false, reason: "write_failed", currentVersion, latestTag: tag };
+  }
+
+  const newVer = tag.replace(/^[vV]/, "");
+  meta.lastUpdatedTo = newVer;
+  meta.lastUpdatedAtMs = nowMs;
+  saveMeta(meta);
+  return { updated: true, version: newVer, tag, previousVersion: currentVersion };
+}
+
+async function sendActiveHeartbeat(deps = {}) {
+  if (deps.syncAp === false) {
+    return { sent: false, reason: "disabled" };
+  }
+  const currentVersion = String(deps.currentVersion || SCRIPT_VERSION);
+  const force = Boolean(deps.force);
+  const nowMs = typeof deps.nowMs === "function" ? deps.nowMs() : Date.now();
+  const loadMeta = deps.loadMeta || (() => ({}));
+  const saveMeta = deps.saveMeta || (() => {});
+  const postHeartbeat = deps.postHeartbeat || postHeartbeatScriptable;
+  const registryUrl = deps.registryUrl || AP_REGISTRY_URL;
+
+  const meta = { ...(loadMeta() || {}) };
+  const installId = ensureInstallId(meta);
+  const lastMs = Number(meta.lastHeartbeatMs) || 0;
+  const lastVer = String(meta.lastHeartbeatVersion || "");
+  if (!force && lastMs > 0 && nowMs - lastMs < HEARTBEAT_INTERVAL_MS && lastVer === currentVersion) {
+    return { sent: false, reason: "throttled", installId };
+  }
+
+  const payload = { installId, platform: "ios", appVersion: currentVersion };
+  try {
+    const res = await postHeartbeat(payload, registryUrl);
+    if (res && res.ok) {
+      meta.installId = installId;
+      meta.lastHeartbeatMs = nowMs;
+      meta.lastHeartbeatVersion = currentVersion;
+      saveMeta(meta);
+      return { sent: true, installId };
+    }
+  } catch {}
+  saveMeta(meta);
+  return { sent: false, installId };
 }
 
 function sleepMs(ms) {
@@ -912,28 +1083,100 @@ async function reportVerifiedRoomAp(roomName, wifi, deps = {}) {
 }
 
 // ---- Scriptable HTTP & UI runtime ----
-function createScriptableApCache() {
+function createScriptableJsonStore(filename) {
   return {
     load() {
       try {
         if (typeof FileManager === "undefined") return {};
         const fm = FileManager.local();
-        const filePath = fm.joinPath(fm.documentsDirectory(), AP_CACHE_FILENAME);
+        const filePath = fm.joinPath(fm.documentsDirectory(), filename);
         if (!fm.fileExists(filePath)) return {};
         const parsed = JSON.parse(fm.readString(filePath));
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
       } catch {}
       return {};
     },
-    save(cache) {
+    save(data) {
       try {
         if (typeof FileManager === "undefined") return;
         const fm = FileManager.local();
-        const filePath = fm.joinPath(fm.documentsDirectory(), AP_CACHE_FILENAME);
-        fm.writeString(filePath, JSON.stringify(cache, null, 2));
+        const filePath = fm.joinPath(fm.documentsDirectory(), filename);
+        fm.writeString(filePath, JSON.stringify(data, null, 2));
       } catch {}
     },
   };
+}
+
+function createScriptableApCache() {
+  return createScriptableJsonStore(AP_CACHE_FILENAME);
+}
+
+async function fetchLatestReleaseScriptable(url = RELEASES_API_URL) {
+  if (!isAllowedUpdateUrl(url)) return null;
+  const req = new Request(url);
+  req.method = "GET";
+  req.timeoutInterval = 4;
+  req.headers = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": `xmum-attendance-ios/${SCRIPT_VERSION}`,
+  };
+  const data = await req.loadJSON();
+  const status = (req.response && req.response.statusCode) || 0;
+  return status === 200 ? data : null;
+}
+
+async function downloadTextScriptable(url) {
+  if (!isAllowedUpdateUrl(url)) throw new Error("Untrusted update URL");
+  const req = new Request(url);
+  req.method = "GET";
+  req.timeoutInterval = 12;
+  req.headers = { "User-Agent": `xmum-attendance-ios/${SCRIPT_VERSION}` };
+  const text = await req.loadString();
+  const status = (req.response && req.response.statusCode) || 0;
+  const finalUrl = (req.response && req.response.url) || url;
+  if (status !== 200 || !isAllowedUpdateUrl(finalUrl)) {
+    throw new Error(`Update download failed (HTTP ${status})`);
+  }
+  return text;
+}
+
+function writeSelfScriptScriptable(code) {
+  try {
+    if (typeof FileManager === "undefined" || typeof module === "undefined" || !module.filename) {
+      return false;
+    }
+    const targetPath = module.filename;
+    let fm = FileManager.local();
+    try {
+      const fmCloud = FileManager.iCloud();
+      if (fmCloud && typeof fmCloud.isFileStoredIniCloud === "function" && fmCloud.isFileStoredIniCloud(targetPath)) {
+        fm = fmCloud;
+      }
+    } catch {}
+    fm.writeString(targetPath, code);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function postHeartbeatScriptable(payload, registryUrl = AP_REGISTRY_URL) {
+  try {
+    const req = new Request(`${registryUrl}/api/v1/heartbeat`);
+    req.method = "POST";
+    req.timeoutInterval = 3;
+    req.headers = {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "User-Agent": `xmum-attendance-ios/${SCRIPT_VERSION}`,
+    };
+    req.body = JSON.stringify(payload);
+    const data = await req.loadJSON();
+    const status = (req.response && req.response.statusCode) || 0;
+    return status === 200 ? { ok: true, data } : { ok: false };
+  } catch {
+    return { ok: false };
+  }
 }
 
 async function fetchRoomApsScriptable(roomName, registryUrl = AP_REGISTRY_URL) {
@@ -1463,6 +1706,29 @@ async function runScriptable() {
     return;
   }
 
+  const metaStore = createScriptableJsonStore(META_FILENAME);
+
+  if (opts.mode === "update") {
+    const upd = await checkAndApplySelfUpdate({
+      force: true,
+      loadMeta: () => metaStore.load(),
+      saveMeta: (d) => metaStore.save(d),
+    });
+    if (upd.updated) {
+      await notifyAndOutput(
+        "XMUM Attendance Updated",
+        `Updated to v${upd.version}. Keychain login preserved — run again to use the new version.`,
+        interactive
+      );
+    } else if (upd.reason === "up_to_date") {
+      await notifyAndOutput("XMUM Attendance", `Already up to date (v${SCRIPT_VERSION}).`, interactive);
+    } else {
+      await notifyAndOutput("XMUM Attendance", `Could not update right now (${upd.reason}).`, interactive);
+    }
+    Script.complete();
+    return;
+  }
+
   const hudEnabled = Keychain.contains(KEY_AP_HUD) && Keychain.get(KEY_AP_HUD) === "1";
 
   const creds = await ensureCredentials(opts.reset);
@@ -1474,7 +1740,7 @@ async function runScriptable() {
   }
 
   const apCache = createScriptableApCache();
-  await executeAttendanceFlow(opts, {
+  const flowResult = await executeAttendanceFlow(opts, {
     creds,
     interactive,
     hudEnabled,
@@ -1510,6 +1776,28 @@ async function runScriptable() {
     fetchRoomAps: fetchRoomApsScriptable,
     postRoomAp: postRoomApScriptable,
   });
+
+  // Never slow down or interfere with intermediate REFRESH_WIFI passes
+  if (!flowResult || flowResult.outcome !== "refresh_wifi") {
+    await sendActiveHeartbeat({
+      syncAp: opts.syncAp,
+      registryUrl: opts.registryUrl,
+      loadMeta: () => metaStore.load(),
+      saveMeta: (d) => metaStore.save(d),
+    }).catch(() => {});
+
+    const upd = await checkAndApplySelfUpdate({
+      force: false,
+      loadMeta: () => metaStore.load(),
+      saveMeta: (d) => metaStore.save(d),
+    }).catch(() => null);
+    if (upd && upd.updated) {
+      const n = new Notification();
+      n.title = "XMUM Attendance Updated";
+      n.body = `Auto-updated to v${upd.version} (Keychain login preserved).`;
+      await n.schedule().catch(() => {});
+    }
+  }
   Script.complete();
 }
 
@@ -1519,6 +1807,7 @@ if (typeof Request !== "undefined" && typeof Keychain !== "undefined") {
 
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
+    SCRIPT_VERSION,
     AP_REGISTRY_URL,
     REFRESH_WIFI_TOKEN,
     encryptCasPassword,
@@ -1533,6 +1822,12 @@ if (typeof module !== "undefined" && module.exports) {
     inferWifiBand,
     parseShortcutParam,
     formatApHudSummary,
+    parseVersion,
+    isNewerVersion,
+    isAllowedUpdateUrl,
+    isValidScriptPayload,
+    checkAndApplySelfUpdate,
+    sendActiveHeartbeat,
     isRetryableNetworkError,
     withNetworkRetry,
     recordLocalRoomApInCache,

@@ -17,6 +17,9 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
 _ROOM_RE = re.compile(r"^[A-Z0-9#._/\- ]{2,40}$")
 _HEX_MAC_RE = re.compile(r"^[0-9a-f]{12}$")
 _FORBIDDEN_MACS = {"00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"}
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_VERSION_RE = re.compile(r"^[0-9A-Za-z._-]{1,24}$")
+_ALLOWED_PLATFORMS = {"macos", "windows", "ios", "android", "linux"}
 
 MAX_BODY_BYTES = 4096
 RATE_WINDOW_SEC = 600.0
@@ -24,8 +27,36 @@ POST_LIMIT_PER_WINDOW = 30
 GET_LIMIT_PER_WINDOW = 120
 
 
-def utc_now_iso() -> str:
-    return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def utc_now_iso(now: Optional[_dt.datetime] = None) -> str:
+    dt = now or _dt.datetime.now(_dt.timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_dt.timezone.utc)
+    else:
+        dt = dt.astimezone(_dt.timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def normalize_install_id(raw: Any) -> str:
+    val = str(raw or "").strip().lower()
+    if not _UUID_RE.match(val):
+        raise ValueError("Invalid installId (expected anonymous UUID)")
+    return val
+
+
+def normalize_platform(raw: Any) -> str:
+    val = str(raw or "").strip().lower()
+    if val not in _ALLOWED_PLATFORMS:
+        raise ValueError("Invalid platform (expected macos, windows, ios, android, or linux)")
+    return val
+
+
+def normalize_app_version(raw: Any) -> str:
+    val = str(raw or "").strip().lstrip("vV")
+    if not val:
+        return ""
+    if not _VERSION_RE.match(val):
+        raise ValueError("Invalid appVersion")
+    return val
 
 
 def normalize_room_name(raw: Any) -> str:
@@ -91,6 +122,19 @@ class RoomAPStore:
                 """
             )
             self._conn.execute("CREATE INDEX IF NOT EXISTS idx_room_aps_bssid ON room_aps(bssid)")
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS active_installs (
+                    install_id TEXT PRIMARY KEY,
+                    platform TEXT NOT NULL,
+                    app_version TEXT NOT NULL DEFAULT '',
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    seen_count INTEGER NOT NULL DEFAULT 1
+                )
+                """
+            )
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_active_installs_last_seen ON active_installs(last_seen_at)")
             self._conn.commit()
 
     def close(self) -> None:
@@ -116,6 +160,113 @@ class RoomAPStore:
                 "SELECT COUNT(DISTINCT room_name) AS rooms, COUNT(*) AS aps FROM room_aps"
             ).fetchone()
         return {"ok": True, "rooms": int(row["rooms"] or 0), "aps": int(row["aps"] or 0)}
+
+    def heartbeat(
+        self,
+        install_id: Any,
+        platform: Any,
+        app_version: Any = "",
+        *,
+        now: Optional[_dt.datetime] = None,
+    ) -> Dict[str, Any]:
+        norm_id = normalize_install_id(install_id)
+        norm_plat = normalize_platform(platform)
+        norm_ver = normalize_app_version(app_version)
+        now_iso = utc_now_iso(now)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO active_installs (install_id, platform, app_version, first_seen_at, last_seen_at, seen_count)
+                VALUES (?, ?, ?, ?, ?, 1)
+                ON CONFLICT(install_id) DO UPDATE SET
+                    platform = excluded.platform,
+                    app_version = CASE WHEN excluded.app_version != '' THEN excluded.app_version ELSE active_installs.app_version END,
+                    last_seen_at = excluded.last_seen_at,
+                    seen_count = active_installs.seen_count + 1
+                """,
+                (norm_id, norm_plat, norm_ver, now_iso, now_iso),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT seen_count FROM active_installs WHERE install_id = ?",
+                (norm_id,),
+            ).fetchone()
+        return {
+            "ok": True,
+            "platform": norm_plat,
+            "appVersion": norm_ver,
+            "seenCount": int(row["seen_count"]),
+        }
+
+    def usage_stats(self, *, now: Optional[_dt.datetime] = None) -> Dict[str, Any]:
+        base = now or _dt.datetime.now(_dt.timezone.utc)
+        if base.tzinfo is None:
+            base = base.replace(tzinfo=_dt.timezone.utc)
+        else:
+            base = base.astimezone(_dt.timezone.utc)
+        cut_24h = utc_now_iso(base - _dt.timedelta(hours=24))
+        cut_7d = utc_now_iso(base - _dt.timedelta(days=7))
+        cut_30d = utc_now_iso(base - _dt.timedelta(days=30))
+
+        with self._lock:
+            ap_row = self._conn.execute(
+                "SELECT COUNT(DISTINCT room_name) AS rooms, COUNT(*) AS aps FROM room_aps"
+            ).fetchone()
+            counts = self._conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN last_seen_at >= ? THEN 1 ELSE 0 END) AS active_24h,
+                    SUM(CASE WHEN last_seen_at >= ? THEN 1 ELSE 0 END) AS active_7d,
+                    SUM(CASE WHEN last_seen_at >= ? THEN 1 ELSE 0 END) AS active_30d
+                FROM active_installs
+                """,
+                (cut_24h, cut_7d, cut_30d),
+            ).fetchone()
+            plat_rows = self._conn.execute(
+                """
+                SELECT
+                    platform,
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN last_seen_at >= ? THEN 1 ELSE 0 END) AS active_7d
+                FROM active_installs
+                GROUP BY platform
+                ORDER BY total DESC, platform ASC
+                """,
+                (cut_7d,),
+            ).fetchall()
+            ver_rows = self._conn.execute(
+                """
+                SELECT app_version, COUNT(*) AS cnt
+                FROM active_installs
+                WHERE app_version != ''
+                GROUP BY app_version
+                ORDER BY cnt DESC, app_version DESC
+                """
+            ).fetchall()
+
+        by_platform = {str(r["platform"]): int(r["total"] or 0) for r in plat_rows}
+        active7d_by_platform = {
+            str(r["platform"]): int(r["active_7d"] or 0)
+            for r in plat_rows
+            if int(r["active_7d"] or 0) > 0
+        }
+        by_version = {str(r["app_version"]): int(r["cnt"] or 0) for r in ver_rows}
+
+        return {
+            "ok": True,
+            "rooms": int(ap_row["rooms"] or 0),
+            "aps": int(ap_row["aps"] or 0),
+            "users": {
+                "total": int(counts["total"] or 0),
+                "active24h": int(counts["active_24h"] or 0),
+                "active7d": int(counts["active_7d"] or 0),
+                "active30d": int(counts["active_30d"] or 0),
+                "byPlatform": by_platform,
+                "active7dByPlatform": active7d_by_platform,
+                "byVersion": by_version,
+            },
+        }
 
     def report(
         self,
@@ -257,6 +408,10 @@ class RoomAPRequestHandler(BaseHTTPRequestHandler):
             self._send_json(429, {"error": "Too many requests"})
             return
 
+        if path == "/api/v1/stats":
+            self._send_json(200, srv.store.usage_stats())
+            return
+
         if path == "/api/v1/rooms":
             self._send_json(200, srv.store.list_rooms())
             return
@@ -283,7 +438,7 @@ class RoomAPRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         srv: _RegistryServer = self.server  # type: ignore[assignment]
         parsed = urllib.parse.urlsplit(self.path)
-        if parsed.path != "/api/v1/rooms/report":
+        if parsed.path not in ("/api/v1/rooms/report", "/api/v1/heartbeat"):
             self._send_json(404, {"error": "Not found"})
             return
 
@@ -313,13 +468,20 @@ class RoomAPRequestHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            res = srv.store.report(
-                room_name=data.get("roomName"),
-                bssid=data.get("bssid"),
-                ssid=data.get("ssid", ""),
-                band=data.get("band", ""),
-                signal_pct=data.get("signalPct"),
-            )
+            if parsed.path == "/api/v1/heartbeat":
+                res = srv.store.heartbeat(
+                    install_id=data.get("installId"),
+                    platform=data.get("platform"),
+                    app_version=data.get("appVersion", ""),
+                )
+            else:
+                res = srv.store.report(
+                    room_name=data.get("roomName"),
+                    bssid=data.get("bssid"),
+                    ssid=data.get("ssid", ""),
+                    band=data.get("band", ""),
+                    signal_pct=data.get("signalPct"),
+                )
             self._send_json(200, res)
         except ValueError as exc:
             self._send_json(400, {"error": str(exc)})

@@ -47,6 +47,7 @@ from .room_ap import (
     is_ap_hud_enabled,
     report_verified_room_ap,
     request_macos_location_access,
+    send_active_heartbeat,
 )
 from .tray_macos import MacStatusTray
 from .updater import apply_update, check_for_update
@@ -472,6 +473,12 @@ def run_cli(args: argparse.Namespace) -> int:
             return 1
         save_credentials(username, password)
         _safe_print("Credentials saved locally.\n")
+
+    if not args.no_ap_sync:
+        threading.Thread(
+            target=lambda: send_active_heartbeat(sync_enabled=True),
+            daemon=True,
+        ).start()
 
     if args.watch:
         if not acquire_watch_lock():
@@ -2246,13 +2253,18 @@ def run_gui(args: argparse.Namespace) -> int:
         else:
             ent_user.entry.focus_set()
 
-    # Non-blocking background update check
+    # Non-blocking background update check + daily anonymous install heartbeat
     def check_updates_bg() -> None:
         info = check_for_update(current_version=__version__)
         if info and root.winfo_exists():
             root.after(0, lambda i=info: show_update_banner(i))
 
     threading.Thread(target=check_updates_bg, daemon=True).start()
+    if not args.no_ap_sync:
+        threading.Thread(
+            target=lambda: send_active_heartbeat(sync_enabled=True),
+            daemon=True,
+        ).start()
     if hud_enabled:
         schedule_hud_poll()
 
