@@ -518,6 +518,74 @@ def report_verified_room_ap(
     return {"recorded_local": True, "synced": False, "roomName": norm_room, "bssid": norm_bssid}
 
 
+def _sort_room_ap_entries(entries: List[Dict[str, Any]]) -> List[str]:
+    """Return deduplicated normalized BSSIDs ordered by highest seenCount then maxSignalPct."""
+    best: Dict[str, tuple[int, int]] = {}
+    for item in entries or []:
+        mac = normalize_bssid(item.get("bssid"))
+        if not mac:
+            continue
+        seen = int(item.get("seenCount") or 1)
+        sig_raw = item.get("maxSignalPct")
+        sig = int(sig_raw) if isinstance(sig_raw, (int, float)) else 0
+        prev = best.get(mac)
+        if prev is None or (seen, sig) > prev:
+            best[mac] = (seen, sig)
+    return [mac for mac, _ in sorted(best.items(), key=lambda kv: (-kv[1][0], -kv[1][1], kv[0]))]
+
+
+def get_known_room_bssids(
+    room_name: str,
+    *,
+    sync_enabled: bool = True,
+    registry_url: Optional[str] = None,
+    cache_path: Optional[Path] = None,
+    platform: Optional[str] = None,
+    fetch_fn: Optional[Callable[[str, float], Any]] = None,
+    force_remote: bool = False,
+) -> List[str]:
+    """Return known normalized classroom AP BSSIDs from local cache (and VPS registry when enabled)."""
+    norm_room = normalize_room_name(room_name)
+    if not norm_room:
+        return []
+
+    local_cache = load_local_ap_cache(cache_path=cache_path, platform=platform)
+    entries = list(local_cache.get(norm_room, []))
+
+    if sync_enabled and (force_remote or not entries):
+        remote_aps = fetch_room_aps(norm_room, registry_url=registry_url, fetch_fn=fetch_fn)
+        cache_dirty = False
+        existing_by_mac = {
+            normalize_bssid(e.get("bssid")): e
+            for e in entries
+            if normalize_bssid(e.get("bssid"))
+        }
+        for item in remote_aps:
+            mac = normalize_bssid(item.get("bssid"))
+            if not mac:
+                continue
+            if mac not in existing_by_mac:
+                new_entry = {
+                    "roomName": norm_room,
+                    "bssid": mac,
+                    "ssid": str(item.get("ssid") or "").strip(),
+                    "band": str(item.get("band") or "").strip(),
+                    "maxSignalPct": item.get("maxSignalPct"),
+                    "seenCount": int(item.get("seenCount") or 1),
+                }
+                entries.append(new_entry)
+                existing_by_mac[mac] = new_entry
+                cache_dirty = True
+        if cache_dirty:
+            local_cache[norm_room] = entries
+            try:
+                save_local_ap_cache(local_cache, cache_path=cache_path, platform=platform)
+            except Exception:
+                pass
+
+    return _sort_room_ap_entries(entries)
+
+
 def check_room_ap_match(
     room_name: str,
     wifi_info: Optional[Dict[str, Any]] = None,
@@ -555,6 +623,7 @@ def check_room_ap_match(
         return {
             "status": "matched",
             "bssid": current_bssid,
+            "known_bssids": _sort_room_ap_entries(local_cache.get(norm_room, [])),
             "message": f"Classroom AP matched ({norm_room})",
         }
 
@@ -590,20 +659,28 @@ def check_room_ap_match(
             except Exception:
                 pass
 
+    known_sorted = _sort_room_ap_entries(local_cache.get(norm_room, []))
     if not known:
         label = norm_room or "this room"
-        return {"status": "unknown", "bssid": current_bssid, "message": f"No AP mapped for {label} yet"}
+        return {
+            "status": "unknown",
+            "bssid": current_bssid,
+            "known_bssids": known_sorted,
+            "message": f"No AP mapped for {label} yet",
+        }
 
     if current_bssid in known:
         return {
             "status": "matched",
             "bssid": current_bssid,
+            "known_bssids": known_sorted,
             "message": f"Classroom AP matched ({norm_room})",
         }
 
     return {
         "status": "different_ap",
         "bssid": current_bssid,
+        "known_bssids": known_sorted,
         "message": "Different AP detected — refresh Wi-Fi once seated",
     }
 

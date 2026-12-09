@@ -2984,6 +2984,347 @@ const expectedRsa = process.argv[2];
             self.assertEqual(ok_upd["version"], "1.7.0")
             self.assertEqual(fake_script.read_text(encoding="utf-8"), good_payload)
 
+    def test_targeted_room_bssid_windows_macos_and_checkin_loop(self):
+        import ctypes
+        from xmum_attendance.app import _run_checkin_with_ap_refresh
+        from xmum_attendance.room_ap import get_known_room_bssids, record_local_room_ap
+        from xmum_attendance.wifi import (
+            _connect_windows_bssid,
+            build_windows_bssid_list,
+            normalize_bssid_str,
+            parse_bssid_bytes,
+            parse_windows_bssid_scan,
+            select_best_visible_room_ap,
+        )
+
+        # 1. BSSID byte parsing & normalization
+        self.assertEqual(parse_bssid_bytes("AA-BB-CC-DD-EE-11"), bytes.fromhex("aabbccddee11"))
+        self.assertEqual(normalize_bssid_str("AA:BB:CC:DD:EE:11"), "aa:bb:cc:dd:ee:11")
+        self.assertIsNone(parse_bssid_bytes("00:00:00:00:00:00"))
+        self.assertIsNone(parse_bssid_bytes("ff:ff:ff:ff:ff:ff"))
+        self.assertIsNone(parse_bssid_bytes("<redacted>"))
+        self.assertIsNone(parse_bssid_bytes("invalid"))
+
+        # 2. Locale-agnostic Windows BSSID scan parsing (English + Chinese)
+        win_scan_out = (
+            "Interface name : Wi-Fi\n"
+            "There are 3 networks currently visible.\n\n"
+            "SSID 1 : Student-5G\n"
+            "    Network type            : Infrastructure\n"
+            "    BSSID 1                 : aa:bb:cc:dd:ee:99\n"
+            "         Signal             : 95%\n"
+            "         Channel            : 36\n"
+            "    BSSID 2                 : AA:BB:CC:DD:EE:11\n"
+            "         信号               : 58%\n"
+            "         Channel            : 149\n\n"
+            "SSID 2 : Student\n"
+            "    BSSID 1                 : aa:bb:cc:dd:ee:12\n"
+            "         Signal             : 76%\n\n"
+            "SSID 3 : Student@APU\n"
+            "    BSSID 1                 : aa:bb:cc:dd:ee:11\n"
+            "         Signal             : 99%\n"
+        )
+        parsed = parse_windows_bssid_scan(win_scan_out)
+        self.assertEqual(len(parsed), 3)
+        self.assertEqual(parsed[0], {"ssid": "Student-5G", "bssid": "aa:bb:cc:dd:ee:99", "signal_pct": 95})
+        self.assertEqual(parsed[1], {"ssid": "Student-5G", "bssid": "aa:bb:cc:dd:ee:11", "signal_pct": 58})
+        self.assertEqual(parsed[2], {"ssid": "Student", "bssid": "aa:bb:cc:dd:ee:12", "signal_pct": 76})
+
+        # 3. Classroom AP selection: ignores stronger corridor AP, prefers stronger wall penetration, enforces floor
+        picked = select_best_visible_room_ap(parsed, ["aa:bb:cc:dd:ee:11", "aa:bb:cc:dd:ee:12"])
+        self.assertEqual([p["bssid"] for p in picked], ["aa:bb:cc:dd:ee:12", "aa:bb:cc:dd:ee:11"])
+
+        # Near-tie prefers 5 GHz (Student-5G +3 dB tie-break)
+        near_tie = select_best_visible_room_ap(
+            [
+                {"ssid": "Student", "bssid": "aa:bb:cc:dd:ee:12", "rssi_dbm": -66},
+                {"ssid": "Student-5G", "bssid": "aa:bb:cc:dd:ee:11", "rssi_dbm": -68},
+                {"ssid": "Student-5G", "bssid": "aa:bb:cc:dd:ee:13", "rssi_dbm": -90},  # below -85 floor
+            ],
+            ["aa:bb:cc:dd:ee:11", "aa:bb:cc:dd:ee:12", "aa:bb:cc:dd:ee:13"],
+        )
+        self.assertEqual([p["bssid"] for p in near_tie], ["aa:bb:cc:dd:ee:11", "aa:bb:cc:dd:ee:12"])
+
+        # 4. Win32 DOT11_BSSID_LIST binary layout verification (cross-platform)
+        b_one = build_windows_bssid_list(["aa:bb:cc:dd:ee:11"])
+        self.assertIsNotNone(b_one)
+        self.assertEqual(b_one.Header.Type, 0x80)
+        self.assertEqual(b_one.Header.Revision, 1)
+        self.assertEqual(b_one.Header.Size, ctypes.sizeof(b_one))
+        self.assertEqual(ctypes.sizeof(b_one), 20)
+        self.assertEqual(b_one.uNumOfEntries, 1)
+        self.assertEqual(b_one.uTotalNumOfEntries, 1)
+        self.assertEqual(bytes(b_one.BSSIDs[0]), bytes.fromhex("aabbccddee11"))
+
+        b_two = build_windows_bssid_list(["aa:bb:cc:dd:ee:11", "aa:bb:cc:dd:ee:12"])
+        self.assertIsNotNone(b_two)
+        self.assertEqual(ctypes.sizeof(b_two), 24)
+        self.assertEqual(b_two.Header.Size, 24)
+        self.assertEqual(b_two.uNumOfEntries, 2)
+        self.assertEqual(bytes(b_two.BSSIDs[1]), bytes.fromhex("aabbccddee12"))
+        self.assertIsNone(build_windows_bssid_list(["00:00:00:00:00:00"]))
+
+        # 5. _connect_windows_bssid locks directly onto classroom BSSID despite stronger corridor AP
+        wlan_calls = []
+        win_targeted = _connect_windows_bssid(
+            target_bssids=["aa:bb:cc:dd:ee:11"],
+            saved_profiles=["HomeWiFi", "Student-5G", "Student"],
+            candidates=["Student-5G", "Student"],
+            timeout=5.0,
+            lookup_fn=lambda _: "10.68.102.2",
+            run_fn=lambda cmd: (0, win_scan_out, ""),
+            sleep_fn=lambda _: None,
+            wlan_connect_fn=lambda prof, mac, sleep_fn=None: (wlan_calls.append((prof, mac)) or (True, "")),
+        )
+        self.assertTrue(win_targeted["targeted"])
+        self.assertTrue(win_targeted["on_campus"])
+        self.assertEqual(win_targeted["targeted_bssid"], "aa:bb:cc:dd:ee:11")
+        self.assertEqual(win_targeted["ssid"], "Student-5G")
+        self.assertEqual(wlan_calls, [("Student-5G", "aa:bb:cc:dd:ee:11")])
+
+        # When classroom BSSID is out of scan radius, does not invoke wlanapi at all
+        wlan_calls_miss = []
+        win_miss = _connect_windows_bssid(
+            target_bssids=["aa:bb:cc:dd:ee:77"],
+            saved_profiles=["Student-5G"],
+            candidates=["Student-5G", "Student"],
+            timeout=5.0,
+            lookup_fn=lambda _: "10.68.102.2",
+            run_fn=lambda cmd: (0, win_scan_out, ""),
+            sleep_fn=lambda _: None,
+            wlan_connect_fn=lambda prof, mac, sleep_fn=None: (wlan_calls_miss.append((prof, mac)) or (True, "")),
+        )
+        self.assertFalse(win_miss["targeted"])
+        self.assertEqual(win_miss["reason"], "no_room_ap_visible")
+        self.assertEqual(wlan_calls_miss, [])
+
+        # Stale Windows scan cache triggers active WlanScan and finds classroom AP on second read
+        scan_reads = iter([
+            "SSID 1 : Student-5G\n    BSSID 1 : aa:bb:cc:dd:ee:99\n         Signal : 95%\n",
+            win_scan_out,
+        ])
+        rescan_triggered = []
+        wlan_calls_rescan = []
+        win_rescanned = _connect_windows_bssid(
+            target_bssids=["aa:bb:cc:dd:ee:11"],
+            saved_profiles=["Student-5G"],
+            candidates=["Student-5G", "Student"],
+            timeout=5.0,
+            lookup_fn=lambda _: "10.68.102.2",
+            run_fn=lambda cmd: (0, next(scan_reads), ""),
+            sleep_fn=lambda _: None,
+            wlan_scan_fn=lambda sleep_fn=None: (rescan_triggered.append(1) or True),
+            wlan_connect_fn=lambda prof, mac, sleep_fn=None: (wlan_calls_rescan.append((prof, mac)) or (True, "")),
+        )
+        self.assertTrue(win_rescanned["targeted"])
+        self.assertEqual(rescan_triggered, [1])
+        self.assertEqual(wlan_calls_rescan, [("Student-5G", "aa:bb:cc:dd:ee:11")])
+
+        # 6. ensure_campus_wifi uses targeted BSSID first & falls back cleanly on Windows & macOS
+        win_cmds = []
+        res_win_ok = ensure_campus_wifi(
+            lookup_fn=lambda _: "10.68.102.2",
+            run_fn=lambda cmd: (win_cmds.append(cmd) or (0, "    All User Profile     : Student-5G\n", "")),
+            sleep_fn=lambda _: None,
+            platform="win32",
+            force_refresh=True,
+            target_bssids=["aa:bb:cc:dd:ee:11"],
+            targeted_connect_fn=lambda **kw: {
+                "targeted": True,
+                "switched": True,
+                "refreshed": True,
+                "targeted_bssid": kw["target_bssids"][0],
+                "ssid": "Student-5G",
+                "on_campus": True,
+                "address": "10.68.102.2",
+            },
+        )
+        self.assertTrue(res_win_ok["on_campus"])
+        self.assertEqual(res_win_ok["targeted_bssid"], "aa:bb:cc:dd:ee:11")
+        self.assertNotIn(["netsh", "wlan", "disconnect"], win_cmds)
+
+        # Windows fallback when targeted connect fails
+        win_fb_cmds = []
+        res_win_fb = ensure_campus_wifi(
+            lookup_fn=lambda _: "10.68.102.2",
+            run_fn=lambda cmd: (win_fb_cmds.append(cmd) or (0, "    All User Profile     : Student-5G\n", "")),
+            sleep_fn=lambda _: None,
+            platform="win32",
+            force_refresh=True,
+            target_bssids=["aa:bb:cc:dd:ee:11"],
+            targeted_connect_fn=lambda **kw: {"targeted": False, "reason": "no_room_ap_visible"},
+        )
+        self.assertTrue(res_win_fb["on_campus"])
+        self.assertNotIn("targeted_bssid", res_win_fb)
+        self.assertIn(["netsh", "wlan", "disconnect"], win_fb_cmds)
+        self.assertIn(["netsh", "wlan", "connect", "name=Student-5G"], win_fb_cmds)
+
+        # macOS targeted success skips blind power-cycle and receives credentials
+        mac_cmds = []
+        mac_target_kwargs = {}
+
+        def fake_mac_run(cmd):
+            mac_cmds.append(cmd)
+            if cmd == ["networksetup", "-listallhardwareports"]:
+                return 0, "Hardware Port: Wi-Fi\nDevice: en0\n", ""
+            if cmd == ["networksetup", "-listpreferredwirelessnetworks", "en0"]:
+                return 0, "Preferred networks on en0:\n\tStudent-5G\n", ""
+            return 0, "", ""
+
+        res_mac_ok = ensure_campus_wifi(
+            lookup_fn=lambda _: "10.68.102.2",
+            run_fn=fake_mac_run,
+            sleep_fn=lambda _: None,
+            platform="darwin",
+            force_refresh=True,
+            target_bssids=["aa:bb:cc:dd:ee:11"],
+            wifi_username="CST2309001",
+            wifi_password="pw",
+            targeted_connect_fn=lambda **kw: (
+                mac_target_kwargs.update(kw)
+                or {
+                    "targeted": True,
+                    "switched": True,
+                    "refreshed": True,
+                    "targeted_bssid": "aa:bb:cc:dd:ee:11",
+                    "ssid": "Student-5G",
+                    "on_campus": True,
+                    "address": "10.68.102.2",
+                }
+            ),
+        )
+        self.assertTrue(res_mac_ok["on_campus"])
+        self.assertEqual(res_mac_ok["targeted_bssid"], "aa:bb:cc:dd:ee:11")
+        self.assertEqual(mac_target_kwargs["wifi_username"], "CST2309001")
+        self.assertEqual(mac_target_kwargs["wifi_password"], "pw")
+        self.assertNotIn(["networksetup", "-setairportpower", "en0", "off"], mac_cmds)
+
+        # macOS fallback to power-cycle when BSSIDs are redacted or associate fails
+        mac_fb_cmds = []
+        res_mac_fb = ensure_campus_wifi(
+            lookup_fn=lambda _: "10.68.102.2",
+            run_fn=lambda cmd: (mac_fb_cmds.append(cmd) or fake_mac_run(cmd)),
+            sleep_fn=lambda _: None,
+            platform="darwin",
+            force_refresh=True,
+            target_bssids=["aa:bb:cc:dd:ee:11"],
+            wifi_username="CST2309001",
+            wifi_password="pw",
+            targeted_connect_fn=lambda **kw: {"targeted": False, "reason": "bssid_redacted"},
+        )
+        self.assertTrue(res_mac_fb["on_campus"])
+        self.assertIn(["networksetup", "-setairportpower", "en0", "off"], mac_fb_cmds)
+        self.assertIn(["networksetup", "-setairportpower", "en0", "on"], mac_fb_cmds)
+
+        # 7. get_known_room_bssids merges local + remote and check_room_ap_match exposes known_bssids
+        with tempfile.TemporaryDirectory() as tmp:
+            cp = Path(tmp) / "aps.json"
+            fetched = get_known_room_bssids(
+                "A2#G11",
+                sync_enabled=True,
+                cache_path=cp,
+                platform="darwin",
+                fetch_fn=lambda u, t: (
+                    200,
+                    json.dumps(
+                        {
+                            "aps": [
+                                {"bssid": "aa:bb:cc:dd:ee:12", "seenCount": 2, "maxSignalPct": 70},
+                                {"bssid": "aa:bb:cc:dd:ee:11", "seenCount": 9, "maxSignalPct": 88},
+                            ]
+                        }
+                    ).encode(),
+                ),
+            )
+            self.assertEqual(fetched, ["aa:bb:cc:dd:ee:11", "aa:bb:cc:dd:ee:12"])
+            record_local_room_ap("A2#G11", "aa:bb:cc:dd:ee:11", signal_pct=92, cache_path=cp, platform="darwin")
+            ap_check = check_room_ap_match(
+                "A2#G11",
+                {"bssid": "aa:bb:cc:dd:ee:99", "redacted": False},
+                sync_enabled=False,
+                cache_path=cp,
+                platform="darwin",
+            )
+            self.assertEqual(ap_check["status"], "different_ap")
+            self.assertEqual(ap_check["known_bssids"], ["aa:bb:cc:dd:ee:11", "aa:bb:cc:dd:ee:12"])
+
+        # 8. End-to-end _run_checkin_with_ap_refresh: targets classroom BSSID & excludes rejected AP on retry
+        open_cls = [{
+            "courseCode": "MAT315",
+            "courseName": "Time Series",
+            "roomName": "A2#G11",
+            "roomNumber": "211",
+            "startClassTime": "10:00",
+            "endClassTime": "12:00",
+            "settingId": "s1",
+            "attendanceStatus": "0",
+        }]
+        signed_cls = [dict(open_cls[0], attendanceStatus="1")]
+
+        seen_targets = []
+        details = []
+        submits = []
+
+        def fake_wifi_targeted(force_refresh=False, target_bssids=None, wifi_username="", wifi_password=""):
+            if not force_refresh:
+                return {"already_on_campus": True, "on_campus": True}
+            seen_targets.append((list(target_bssids or []), wifi_username, wifi_password))
+            chosen = target_bssids[0] if target_bssids else ""
+            res = {"switched": True, "refreshed": True, "ssid": "Student-5G", "on_campus": True}
+            if chosen:
+                res["targeted_bssid"] = chosen
+            return res
+
+        def fake_ap_hint(room, sync_enabled=True):
+            if not seen_targets:
+                return {
+                    "status": "different_ap",
+                    "bssid": "aa:bb:cc:dd:ee:99",
+                    "known_bssids": ["aa:bb:cc:dd:ee:11", "aa:bb:cc:dd:ee:12"],
+                }
+            return {
+                "status": "matched",
+                "bssid": seen_targets[-1][0][0],
+                "known_bssids": ["aa:bb:cc:dd:ee:11", "aa:bb:cc:dd:ee:12"],
+            }
+
+        def fake_checkin_reject_first(**kw):
+            if kw.get("status_only"):
+                return {"status": "status_only", "classes": open_cls, "session": {"t": 1}, "semester_id": "2026/09"}
+            submits.append(len(seen_targets))
+            if len(submits) == 1:
+                return {"status": "failed", "message": "Not in classroom range", "classes": open_cls, "session": {"t": 1}, "semester_id": "2026/09"}
+            return {"status": "signed_in", "results": signed_cls, "classes": signed_cls, "session": {"t": 1}, "semester_id": "2026/09"}
+
+        with (
+            mock.patch("xmum_attendance.app.ensure_campus_wifi", side_effect=fake_wifi_targeted),
+            mock.patch("xmum_attendance.app.should_skip_wifi_refresh", side_effect=lambda cls, sync_enabled=True, check_ap_fn=None: (check_ap_fn(cls[0]["roomName"], sync_enabled=sync_enabled)["status"] == "matched", "")),
+            mock.patch("xmum_attendance.app.check_room_ap_match", side_effect=fake_ap_hint),
+            mock.patch("xmum_attendance.app._checkin_with_retry", side_effect=fake_checkin_reject_first),
+        ):
+            outcome, final_wifi = _run_checkin_with_ap_refresh(
+                "CST2309001",
+                "secret-pw",
+                do_refresh=True,
+                sync_on=True,
+                max_refresh_attempts=3,
+                retry_pause_sec=0.0,
+                on_detail=details.append,
+            )
+
+        self.assertEqual(outcome["status"], "signed_in")
+        self.assertEqual(final_wifi["targeted_bssid"], "aa:bb:cc:dd:ee:12")
+        # Pass 1 targeted both BSSIDs; after Pass 1 rejected ee:11, Pass 2 excluded ee:11 and targeted ee:12!
+        self.assertEqual(
+            seen_targets,
+            [
+                (["aa:bb:cc:dd:ee:11", "aa:bb:cc:dd:ee:12"], "CST2309001", "secret-pw"),
+                (["aa:bb:cc:dd:ee:12"], "CST2309001", "secret-pw"),
+            ],
+        )
+        self.assertTrue(any("Locked onto classroom AP (aa:bb:cc:dd:ee:11)" in d for d in details))
+        self.assertTrue(any("Locked onto classroom AP (aa:bb:cc:dd:ee:12)" in d for d in details))
+
 
 if __name__ == "__main__":
     unittest.main()

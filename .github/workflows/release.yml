@@ -87,7 +87,7 @@ jobs:
             /usr/libexec/PlistBuddy -c "Set :$K $V" "$PLIST" 2>/dev/null || \
               /usr/libexec/PlistBuddy -c "Add :$K string $V" "$PLIST"
           done
-          LOC_DESC="Used locally to check which classroom Wi-Fi AP (BSSID) your Mac is connected to before check-in."
+          LOC_DESC="Used locally to detect and connect to your classroom Wi-Fi access point (BSSID) before attendance check-in."
           /usr/libexec/PlistBuddy -c "Set :NSLocationWhenInUseUsageDescription $LOC_DESC" "$PLIST" 2>/dev/null || \
             /usr/libexec/PlistBuddy -c "Add :NSLocationWhenInUseUsageDescription string $LOC_DESC" "$PLIST"
           codesign --force --deep --sign - "dist/Attendance.app"

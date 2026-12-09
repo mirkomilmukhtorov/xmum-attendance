@@ -44,6 +44,7 @@ from .notifier import AttendanceWatcher, send_notification
 from .room_ap import (
     check_room_ap_match,
     get_current_wifi_info,
+    get_known_room_bssids,
     get_live_wifi_telemetry,
     is_ap_hud_enabled,
     report_verified_room_ap,
@@ -53,6 +54,10 @@ from .room_ap import (
 from .tray_macos import MacStatusTray
 from .updater import apply_update, check_for_update
 from .wifi import ensure_campus_wifi, should_skip_wifi_refresh
+
+_REAL_ENSURE_CAMPUS_WIFI = ensure_campus_wifi
+_REAL_CHECK_ROOM_AP_MATCH = check_room_ap_match
+_REAL_GET_KNOWN_ROOM_BSSIDS = get_known_room_bssids
 
 # Explicit Apple Craft light palette matching xmum-att.vercel.app (all pairs verified >= 4.5:1 WCAG AA).
 PALETTE = {
@@ -189,6 +194,63 @@ def _open_room_names(classes: Optional[List[Dict[str, Any]]]) -> List[str]:
     return rooms
 
 
+def _resolve_target_room_bssids(
+    room_name: str,
+    *,
+    sync_on: bool,
+    ap_hint: Optional[Dict[str, Any]] = None,
+    excluded: Optional[set[str]] = None,
+) -> List[str]:
+    """Return known classroom AP BSSIDs to target, omitting any rejected on earlier passes."""
+    raw: List[str] = []
+    if isinstance(ap_hint, dict) and isinstance(ap_hint.get("known_bssids"), list):
+        raw.extend(str(b) for b in ap_hint["known_bssids"] if b)
+    if not raw and (
+        get_known_room_bssids is not _REAL_GET_KNOWN_ROOM_BSSIDS
+        or check_room_ap_match is _REAL_CHECK_ROOM_AP_MATCH
+    ):
+        try:
+            raw.extend(get_known_room_bssids(room_name, sync_enabled=sync_on))
+        except Exception:
+            pass
+    excl = {str(b).strip().lower() for b in (excluded or set()) if b}
+    seen: set[str] = set()
+    out: List[str] = []
+    for item in raw:
+        mac = str(item or "").strip().lower()
+        if mac and mac not in excl and mac not in seen:
+            seen.add(mac)
+            out.append(mac)
+    return out
+
+
+def _call_ensure_campus_wifi(
+    *,
+    force_refresh: bool,
+    target_bssids: Optional[List[str]] = None,
+    wifi_username: str = "",
+    wifi_password: str = "",
+) -> Dict[str, Any]:
+    if target_bssids:
+        if ensure_campus_wifi is _REAL_ENSURE_CAMPUS_WIFI:
+            return ensure_campus_wifi(
+                force_refresh=force_refresh,
+                target_bssids=target_bssids,
+                wifi_username=wifi_username,
+                wifi_password=wifi_password,
+            )
+        try:
+            return ensure_campus_wifi(
+                force_refresh=force_refresh,
+                target_bssids=target_bssids,
+                wifi_username=wifi_username,
+                wifi_password=wifi_password,
+            )
+        except TypeError:
+            pass
+    return ensure_campus_wifi(force_refresh=force_refresh)
+
+
 def _run_checkin_with_ap_refresh(
     username: str,
     password: str,
@@ -209,7 +271,7 @@ def _run_checkin_with_ap_refresh(
     on_retry: Optional[Callable[[int], None]] = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
-    """Run check-in with smart AP skip and up to N Wi-Fi refreshes + Room-AP rechecks."""
+    """Run check-in with smart AP skip, targeted classroom BSSID locking, and multi-pass fallback."""
     if status_only or no_wifi_switch:
         if on_status:
             on_status(f"Signing in as {username}...")
@@ -230,6 +292,14 @@ def _run_checkin_with_ap_refresh(
     cur_session = session
     cur_sem = semester_id
     known_classes: List[Dict[str, Any]] = []
+    room_ap_hints: Dict[str, Dict[str, Any]] = {}
+    rejected_bssids: set[str] = set()
+
+    def _check_room_ap_tracked(room: str, sync_enabled: bool = True) -> Dict[str, Any]:
+        res = check_room_ap_match(room, sync_enabled=sync_enabled)
+        if isinstance(res, dict) and room:
+            room_ap_hints[room] = res
+        return res
 
     if wifi.get("already_on_campus") and not do_refresh:
         if on_detail:
@@ -268,7 +338,7 @@ def _run_checkin_with_ap_refresh(
             skip, reason = should_skip_wifi_refresh(
                 known_classes,
                 sync_enabled=sync_on,
-                check_ap_fn=check_room_ap_match,
+                check_ap_fn=_check_room_ap_tracked,
             )
             if skip:
                 if on_detail and reason:
@@ -296,6 +366,10 @@ def _run_checkin_with_ap_refresh(
                 still_open = bool(_open_room_names(known_classes))
                 if outcome["status"] != "failed" or _is_pin_error(outcome.get("message") or "") or not still_open:
                     return outcome, wifi
+                for rname in _open_room_names(known_classes):
+                    hint_bssid = str((room_ap_hints.get(rname) or {}).get("bssid") or "").strip().lower()
+                    if hint_bssid:
+                        rejected_bssids.add(hint_bssid)
                 if on_detail:
                     on_detail("Cached AP rejected — refreshing campus Wi-Fi...")
         except AuthError:
@@ -307,8 +381,29 @@ def _run_checkin_with_ap_refresh(
     for refresh_idx in range(1, max_passes + 1):
         if is_cancelled and is_cancelled():
             return None, wifi
+
+        open_rooms = _open_room_names(known_classes)
+        active_room = open_rooms[0] if open_rooms else ""
+        target_bssids = (
+            _resolve_target_room_bssids(
+                active_room,
+                sync_on=sync_on,
+                ap_hint=room_ap_hints.get(active_room),
+                excluded=rejected_bssids,
+            )
+            if (do_refresh and active_room)
+            else []
+        )
+
         if on_status:
-            if do_refresh:
+            if do_refresh and target_bssids:
+                msg = (
+                    f"Locking onto {active_room} Wi-Fi AP ({refresh_idx}/{max_passes})..."
+                    if refresh_idx > 1
+                    else f"Locking onto {active_room} Wi-Fi AP..."
+                )
+                on_status(msg)
+            elif do_refresh:
                 msg = (
                     f"Refreshing campus Wi-Fi AP ({refresh_idx}/{max_passes})..."
                     if refresh_idx > 1
@@ -318,9 +413,16 @@ def _run_checkin_with_ap_refresh(
             else:
                 on_status("Switching to campus Wi-Fi...")
 
-        wifi = ensure_campus_wifi(force_refresh=do_refresh)
+        wifi = _call_ensure_campus_wifi(
+            force_refresh=do_refresh,
+            target_bssids=target_bssids,
+            wifi_username=username,
+            wifi_password=password,
+        )
         if on_detail:
-            if wifi.get("switched") and wifi.get("on_campus"):
+            if wifi.get("targeted_bssid") and wifi.get("on_campus"):
+                on_detail(f"Locked onto classroom AP ({wifi['targeted_bssid']}) on {wifi.get('ssid')}")
+            elif wifi.get("switched") and wifi.get("on_campus"):
                 verb = "Refreshed Wi-Fi AP on" if wifi.get("refreshed") else "Switched Wi-Fi to"
                 on_detail(f"{verb} {wifi.get('ssid')}")
             elif not wifi.get("skipped") and not wifi.get("on_campus"):
@@ -336,7 +438,7 @@ def _run_checkin_with_ap_refresh(
             open_rooms = _open_room_names(known_classes)
             if open_rooms:
                 try:
-                    ap_res = check_room_ap_match(open_rooms[0], sync_enabled=sync_on)
+                    ap_res = _check_room_ap_tracked(open_rooms[0], sync_enabled=sync_on)
                 except Exception:
                     ap_res = {}
                 ap_status = ap_res.get("status")
@@ -379,6 +481,9 @@ def _run_checkin_with_ap_refresh(
         if _is_pin_error(fail_msg):
             return outcome, wifi
 
+        if wifi.get("targeted_bssid"):
+            rejected_bssids.add(str(wifi["targeted_bssid"]).strip().lower())
+
         still_open = bool(_open_room_names(outcome.get("classes") or known_classes)) or not (
             outcome.get("classes") or known_classes
         )
@@ -392,7 +497,7 @@ def _run_checkin_with_ap_refresh(
         open_rooms = _open_room_names(outcome.get("classes") or known_classes)
         if open_rooms:
             try:
-                ap_res = check_room_ap_match(open_rooms[0], sync_enabled=sync_on)
+                ap_res = _check_room_ap_tracked(open_rooms[0], sync_enabled=sync_on)
             except Exception:
                 ap_res = {}
             if ap_res.get("status") == "different_ap" and ap_res.get("bssid"):
@@ -739,6 +844,8 @@ def run_gui(args: argparse.Namespace) -> int:
 
     for delay_ms in (40, 180, 500):
         root.after(delay_ms, apply_native_chrome)
+    if sys.platform == "darwin" and getattr(sys, "frozen", False):
+        root.after(600, request_macos_location_access)
 
     def _rounded_rect_points(x1: float, y1: float, x2: float, y2: float, radius: float, steps: int = 16) -> List[float]:
         r = max(0.0, min(radius, (x2 - x1) / 2.0, (y2 - y1) / 2.0))
