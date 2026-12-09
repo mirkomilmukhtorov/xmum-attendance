@@ -322,20 +322,23 @@ def build_shortcut_dict(
     }
 
 
+CHECKIN_SHORTCUT_URL = "https://xmum-att.vercel.app/dl/XMUM%20Attendance.shortcut"
+
+
 def build_setup_shortcut_dict(
     *,
     script_name: str = SCRIPT_NAME,
     script_url: str = RAW_SCRIPT_URL,
+    checkin_shortcut_url: str = CHECKIN_SHORTCUT_URL,
 ) -> Dict[str, Any]:
-    """Return a 1-tap Apple Shortcut that installs XMUM Attendance.js into Scriptable with zero copy-paste."""
-    encoded_name = script_name.replace(" ", "%20")
+    """Return a 1-tap Apple Shortcut that installs XMUM Attendance.js, saves Keychain login, and opens the check-in Shortcut."""
     inline_js = (
         f'const url = "{script_url}";\n'
         "const req = new Request(url);\n"
         "req.timeoutInterval = 15;\n"
         "const code = await req.loadString();\n"
         'if (!code || !code.startsWith("// Variables used by Scriptable.")) {\n'
-        '  throw new Error("Could not download XMUM Attendance script. Check internet connection.");\n'
+        '  throw new Error("Could not download XMUM Attendance. Check internet connection.");\n'
         "}\n"
         "let fm;\n"
         "try {\n"
@@ -346,7 +349,24 @@ def build_setup_shortcut_dict(
         "}\n"
         f'const target = fm.joinPath(fm.documentsDirectory(), "{script_name}.js");\n'
         "fm.writeString(target, code);\n"
-        f'Safari.open("scriptable:///run/{encoded_name}");\n'
+        'if (!Keychain.contains("xmum_att_user") || !Keychain.contains("xmum_att_pass")) {\n'
+        "  const a = new Alert();\n"
+        '  a.title = "XMUM Attendance";\n'
+        '  a.message = "Saved locally in iOS Keychain.";\n'
+        '  a.addTextField("Student ID (e.g. CST2309001)", Keychain.contains("xmum_att_user") ? Keychain.get("xmum_att_user") : "");\n'
+        '  a.addSecureTextField("CAS Password", "");\n'
+        '  a.addAction("Save & Continue");\n'
+        '  a.addCancelAction("Skip");\n'
+        "  if ((await a.presentAlert()) === 0) {\n"
+        '    const u = (a.textFieldValue(0) || "").trim().toUpperCase();\n'
+        '    const p = a.textFieldValue(1) || "";\n'
+        "    if (u && p) {\n"
+        '      Keychain.set("xmum_att_user", u);\n'
+        '      Keychain.set("xmum_att_pass", p);\n'
+        "    }\n"
+        "  }\n"
+        "}\n"
+        f'Safari.open("{checkin_shortcut_url}");\n'
         "Script.complete();\n"
     )
     return {

@@ -957,6 +957,156 @@
       cursor: pointer;
     }
 
+    /* Guided iPhone AppleOptionStack (from TezDori AppleOptionStack) */
+    .setup-progress {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 2px;
+    }
+
+    .setup-track {
+      flex: 1 1 auto;
+      height: 4px;
+      border-radius: 999px;
+      background: var(--apple-platter);
+      overflow: hidden;
+    }
+
+    .setup-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      background: var(--action);
+      transition: width 320ms var(--ease-apple-out);
+    }
+
+    .setup-count {
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: var(--apple-muted);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .option-stack {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .option-card {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      width: 100%;
+      min-height: 62px;
+      padding: 12px 15px;
+      border-radius: 14px;
+      background: var(--apple-white);
+      color: var(--apple-ink);
+      text-decoration: none;
+      box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.13);
+      transition: background-color 150ms ease, box-shadow 180ms var(--ease-apple-out), transform 90ms ease-out;
+    }
+
+    .option-card:hover {
+      background: var(--apple-band);
+      box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.24);
+    }
+
+    .option-card:active {
+      transform: scale(0.985);
+    }
+
+    .option-card.is-current {
+      box-shadow: inset 0 0 0 2px var(--action);
+    }
+
+    .option-card.is-current:hover {
+      background: var(--apple-white);
+      box-shadow: inset 0 0 0 2px var(--action-hover);
+    }
+
+    .option-card.is-done {
+      background: var(--apple-band);
+      box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.08);
+    }
+
+    .option-copy {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    .option-title {
+      font-family: var(--font-display);
+      font-size: 0.9375rem;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      color: var(--apple-ink);
+    }
+
+    .option-sub {
+      margin-top: 2px;
+      font-size: 0.8rem;
+      color: var(--apple-muted);
+    }
+
+    .option-trail {
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .option-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 28px;
+      padding: 0 11px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      background: var(--apple-platter);
+      color: var(--apple-ink);
+    }
+
+    .option-card.is-current .option-badge {
+      background: var(--action);
+      color: var(--action-ink);
+    }
+
+    .option-card.is-done .option-badge {
+      background: var(--action-tint);
+      color: var(--action);
+    }
+
+    .sheet-subfoot {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding-top: 4px;
+      font-size: 0.8125rem;
+    }
+
+    .sheet-subfoot a {
+      color: var(--action);
+      font-weight: 500;
+      text-decoration: none;
+    }
+
+    .sheet-subfoot a:hover {
+      text-decoration: underline;
+    }
+
     @media (max-width: 780px) {
       .step-grid,
       .bento-grid {
@@ -1062,15 +1212,11 @@
 
           <div class="hero-actions">
             <div class="action-group" data-actions="ios">
-              <a class="apple-pill" href="https://xmum-att.vercel.app/dl/Install%20XMUM%20Attendance.shortcut">Install Script</a>
-              <a class="apple-link" href="https://xmum-att.vercel.app/dl/XMUM%20Attendance.shortcut">
-                <span>Add Shortcut</span>
+              <button class="apple-pill" type="button" data-open-sheet="ios-setup">Set Up iPhone</button>
+              <button class="apple-link" type="button" data-open-sheet="ios">
+                <span>Wi-Fi automation</span>
                 <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
-              </a>
-              <a class="apple-link" href="https://xmum-att.vercel.app/dl/XMUM%20Attendance.mobileconfig">
-                <span>Add Home Icon</span>
-                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
-              </a>
+              </button>
             </div>
 
             <div class="action-group" data-actions="android">
@@ -1129,11 +1275,15 @@
         <div class="step-panel" data-steps="ios">
           <h2 class="band-heading">Set up on iPhone.</h2>
           <ol class="step-grid">
-            <li><p class="step-title">Install Script</p><p class="step-line">Get <a href="https://apps.apple.com/app/scriptable/id1405459188" target="_blank" rel="noopener" style="color:var(--action);font-weight:500">Scriptable</a> first, then tap Install Script and run once.</p></li>
-            <li><p class="step-title">Add Shortcut</p><p class="step-line">Tap Add Shortcut to save XMUM Attendance.</p></li>
-            <li><p class="step-title">Add Home Icon</p><p class="step-line">Tap Add Home Icon, then Settings → Profile Downloaded → Install.</p></li>
+            <li><p class="step-title">Get Scriptable</p><p class="step-line">Install free from the App Store and open once.</p></li>
+            <li><p class="step-title">Run Installer</p><p class="step-line">Saves login and opens Add Shortcut automatically.</p></li>
+            <li><p class="step-title">Add Home Icon</p><p class="step-line">Settings → Profile Downloaded → Install.</p></li>
           </ol>
           <div class="steps-foot">
+            <button class="apple-link" type="button" data-open-sheet="ios-setup">
+              <span>Open guided setup</span>
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
+            </button>
             <button class="apple-link" type="button" data-open-sheet="ios">
               <span>Auto-run on campus Wi-Fi</span>
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
@@ -1432,6 +1582,10 @@
       var prevFocus = null;
 
       var sheetContent = {
+        "ios-setup": {
+          title: "Set up iPhone",
+          render: renderIosSetupSheet
+        },
         macos: {
           title: "Mac Terminal installer",
           html:
@@ -1440,10 +1594,10 @@
             '<div>For the DMG download, open <strong>System Settings → Privacy &amp; Security → Open Anyway</strong> on first launch.</div>'
         },
         ios: {
-          title: "iPhone tips",
+          title: "Auto-run on campus Wi-Fi",
           html:
-            '<div><strong>Auto-run on campus Wi-Fi:</strong> Open <strong>Shortcuts → Automation → Wi-Fi</strong>, pick <strong>Student</strong>, and choose <strong>Run Shortcut: XMUM Attendance</strong>.</div>' +
-            '<div><strong>Home Screen icon:</strong> Tapping <strong>Add Home Icon</strong> installs an Apple Web Clip profile with the XMUM logo (Settings → Profile Downloaded → Install). Apple blocks websites from placing Home Screen icons silently.</div>'
+            '<div>Open <strong>Shortcuts → Automation → Wi-Fi</strong>, pick <strong>Student</strong>, and choose <strong>Run Shortcut: XMUM Attendance</strong>.</div>' +
+            '<div>Script updates download automatically once a day while keeping your iOS Keychain login saved.</div>'
         },
         android: {
           title: "Android options",
@@ -1459,13 +1613,115 @@
         }
       };
 
+      var iosSteps = [
+        {
+          id: "scriptable",
+          title: "1. Get Scriptable",
+          sub: "Free on App Store · open once",
+          action: "Get",
+          href: "https://apps.apple.com/app/scriptable/id1405459188",
+          external: true
+        },
+        {
+          id: "installer",
+          title: "2. Run Installer",
+          sub: "Saves login and adds XMUM Attendance",
+          action: "Install",
+          href: "https://xmum-att.vercel.app/dl/Install%20XMUM%20Attendance.shortcut",
+          external: false
+        },
+        {
+          id: "homeicon",
+          title: "3. Add Home Icon",
+          sub: "Settings → Profile Downloaded → Install",
+          action: "Add",
+          href: "https://xmum-att.vercel.app/dl/XMUM%20Attendance.mobileconfig",
+          external: false
+        }
+      ];
+
+      function loadIosDone() {
+        try {
+          var raw = sessionStorage.getItem("xmum_ios_setup_done");
+          var parsed = raw ? JSON.parse(raw) : [];
+          return Array.isArray(parsed) ? parsed : [];
+        } catch (e) {
+          return [];
+        }
+      }
+
+      function saveIosDone(arr) {
+        try { sessionStorage.setItem("xmum_ios_setup_done", JSON.stringify(arr)); } catch (e) {}
+      }
+
+      function renderIosSetupSheet() {
+        var done = loadIosDone();
+        var nextIdx = iosSteps.findIndex(function (s) { return done.indexOf(s.id) < 0; });
+        var pct = Math.round((done.length / iosSteps.length) * 100);
+        var html =
+          '<div class="setup-progress">' +
+            '<div class="setup-track"><div class="setup-fill" style="width:' + pct + '%"></div></div>' +
+            '<span class="setup-count">' + done.length + ' of ' + iosSteps.length + '</span>' +
+          '</div>' +
+          '<ul class="option-stack">';
+
+        iosSteps.forEach(function (step, idx) {
+          var isDone = done.indexOf(step.id) >= 0;
+          var isCurrent = idx === nextIdx;
+          var cls = "option-card" + (isDone ? " is-done" : isCurrent ? " is-current" : "");
+          var badge = isDone ? "Done" : step.action;
+          var targetAttr = step.external ? ' target="_blank" rel="noopener"' : "";
+          html +=
+            '<li>' +
+              '<a class="' + cls + '" href="' + step.href + '"' + targetAttr + ' data-ios-step="' + step.id + '">' +
+                '<span class="option-copy">' +
+                  '<span class="option-title">' + step.title + '</span>' +
+                  '<span class="option-sub">' + step.sub + '</span>' +
+                '</span>' +
+                '<span class="option-trail"><span class="option-badge">' + badge + '</span></span>' +
+              '</a>' +
+            '</li>';
+        });
+
+        html +=
+          '</ul>' +
+          '<div class="sheet-subfoot">' +
+            '<a href="https://xmum-att.vercel.app/dl/XMUM%20Attendance.shortcut">Re-add check-in Shortcut only ›</a>' +
+            (done.length > 0 ? '<button type="button" class="sheet-copy" id="ios-reset-steps">Reset</button>' : '') +
+          '</div>';
+
+        sheetBody.innerHTML = html;
+        sheetBody.querySelectorAll("[data-ios-step]").forEach(function (link) {
+          link.addEventListener("click", function () {
+            var id = link.getAttribute("data-ios-step");
+            var cur = loadIosDone();
+            if (cur.indexOf(id) < 0) {
+              cur.push(id);
+              saveIosDone(cur);
+            }
+            setTimeout(renderIosSetupSheet, 120);
+          });
+        });
+        var resetBtn = document.getElementById("ios-reset-steps");
+        if (resetBtn) {
+          resetBtn.addEventListener("click", function () {
+            saveIosDone([]);
+            renderIosSetupSheet();
+          });
+        }
+      }
+
       function openSheet(kind) {
-        var key = kind === "current" ? currentPlatform : kind;
+        var key = kind === "current" ? (currentPlatform === "ios" ? "ios-setup" : currentPlatform) : kind;
         var data = sheetContent[key] || sheetContent.macos;
         prevFocus = document.activeElement;
         sheetTitle.textContent = data.title;
-        sheetBody.innerHTML = data.html;
-        sheetBody.querySelectorAll("[data-copy]").forEach(bindCopy);
+        if (typeof data.render === "function") {
+          data.render();
+        } else {
+          sheetBody.innerHTML = data.html;
+          sheetBody.querySelectorAll("[data-copy]").forEach(bindCopy);
+        }
         sheet.hidden = false;
         document.documentElement.setAttribute("data-sheet-open", "");
         requestAnimationFrame(function () {

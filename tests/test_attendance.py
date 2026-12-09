@@ -2423,7 +2423,8 @@ const expectedRsa = process.argv[2];
             setup_params = setup_acts[0]["WFWorkflowActionParameters"]
             self.assertTrue(setup_params["runInApp"])
             self.assertIn("XMUM Attendance.js", setup_params["script"])
-            self.assertIn("scriptable:///run/XMUM%20Attendance", setup_params["script"])
+            self.assertIn("xmum_att_user", setup_params["script"])
+            self.assertIn("https://xmum-att.vercel.app/dl/XMUM%20Attendance.shortcut", setup_params["script"])
 
             out_setup = Path(tmp) / "test-setup.shortcut"
             mod.write_shortcut(out_setup, sign=False, workflow_dict=setup_wf)
