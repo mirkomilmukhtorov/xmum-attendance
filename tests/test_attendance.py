@@ -1647,6 +1647,41 @@ class TestAttendance(unittest.TestCase):
             delays_in.append(w_in._next_error_delay())
         self.assertEqual(delays_in, [20.0, 60.0, 60.0])
 
+        # Transient empty query/opt response mid-day preserves _last_classes and raises PortalError instead of 3h sleep
+        class_list = [{"courseCode": "CST401*", "courseName": "SE", "roomName": "A1#213", "startClassTime": "10:00", "endClassTime": "12:00", "settingId": None, "attendanceStatus": ""}]
+        state = {"empty": False}
+        w_glitch = AttendanceWatcher(
+            "CST2309001",
+            "ok",
+            check_fn=lambda *_a, **_kw: {"status": "status_only", "date_iso": "2026-12-09", "classes": [] if state["empty"] else class_list},
+            now_fn=lambda: ("2026-12-09", "10:03", 2026, 12),
+        )
+        w_glitch._session = {"tok": 1}
+        w_glitch.poll_once()
+        self.assertEqual(w_glitch._last_delay, 8.0)
+        state["empty"] = True
+        with self.assertRaises(PortalError):
+            w_glitch.poll_once()
+        self.assertEqual(w_glitch._last_classes, class_list)
+        self.assertIsNone(w_glitch._session)
+
+        # fetch_daily_classes rejects HTTP 200 meta.success=false or non-dict data
+        from xmum_attendance.client import fetch_daily_classes
+        bad_session_meta = {
+            "auth_token": "jwt",
+            "extra_headers": {},
+            "transport": FakeTransport(lambda *_a, **_kw: (200, {}, json.dumps({"meta": {"success": False, "statusCode": 200, "message": "expired"}, "data": False}).encode())),
+        }
+        with self.assertRaises(PortalError):
+            fetch_daily_classes(bad_session_meta, date_iso="2026-12-09", semester_id="2026/09")
+        bad_session_data = {
+            "auth_token": "jwt",
+            "extra_headers": {},
+            "transport": FakeTransport(lambda *_a, **_kw: (200, {}, json.dumps({"meta": {"success": True, "statusCode": 200}, "data": None}).encode())),
+        }
+        with self.assertRaises(PortalError):
+            fetch_daily_classes(bad_session_data, date_iso="2026-12-09", semester_id="2026/09")
+
     def test_ios_smart_wifi_refresh_and_ap_sync(self):
         if not shutil.which("node"):
             self.skipTest("node is not installed")

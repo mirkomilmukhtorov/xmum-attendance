@@ -378,10 +378,18 @@ def fetch_daily_classes(
             },
         },
     )
-    data = res.get("data") or {}
+    meta = res.get("meta") if isinstance(res.get("meta"), dict) else {}
+    if meta.get("success") is False:
+        raise PortalError(str(meta.get("message") or "Academic API returned success=false"))
+    status_code = meta.get("statusCode")
+    if status_code not in (None, "", 200, "200"):
+        raise PortalError(str(meta.get("message") or f"Academic API statusCode {status_code}"))
+    data = res.get("data")
+    if not isinstance(data, dict):
+        raise PortalError("Academic API returned invalid data payload on attendance query/opt")
     records = data.get("records") or data.get("list") or data.get("rows") or []
     if not isinstance(records, list):
-        return []
+        raise PortalError("Academic API returned non-list records on attendance query/opt")
     normalized = []
     for raw in records:
         normalized.append(

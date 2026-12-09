@@ -10,6 +10,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .client import (
     AuthError,
+    PortalError,
     fetch_classes_for_date,
     get_kl_now,
     get_status_code,
@@ -210,8 +211,10 @@ class AttendanceWatcher:
     def poll_once(self) -> Tuple[Dict[str, Any], List[Dict[str, Any]], bool]:
         """Run one read-only schedule check. Never auto-submits attendance."""
         date_now, now_hhmm, _, _ = self.now_fn()
+        prev_same_day_classes = list(self._last_classes) if self._last_date == date_now else []
         if self._last_date and date_now != self._last_date:
             self.notified_keys.clear()
+            self._last_classes = []
         self._last_date = date_now
 
         if self.check_fn is not None:
@@ -228,6 +231,10 @@ class AttendanceWatcher:
             self._semester_id = outcome.get("semester_id")
 
         classes: List[Dict[str, Any]] = list(outcome.get("classes") or [])
+        if not classes and prev_same_day_classes:
+            self._session = None
+            self._last_classes = prev_same_day_classes
+            raise PortalError("Transient empty schedule response while classes are scheduled today")
         self._last_classes = classes
         date_iso = str(outcome.get("date_iso") or date_now)
 
