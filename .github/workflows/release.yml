@@ -101,9 +101,43 @@ jobs:
           name: XMUM-Attendance-macOS
           path: dist/XMUM-Attendance-macOS.dmg
 
+  build-android:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Decode optional Android release keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.XMUM_ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > /tmp/xmum-release.jks
+            echo "XMUM_ANDROID_KEYSTORE_PATH=/tmp/xmum-release.jks" >> "$GITHUB_ENV"
+          fi
+      - name: Run Android unit tests & build APK
+        working-directory: mobile/android/xmum-app
+        env:
+          XMUM_ANDROID_KEYSTORE_PASS: ${{ secrets.XMUM_ANDROID_KEYSTORE_PASS }}
+          XMUM_ANDROID_KEY_ALIAS: ${{ secrets.XMUM_ANDROID_KEY_ALIAS }}
+          XMUM_ANDROID_KEY_PASS: ${{ secrets.XMUM_ANDROID_KEY_PASS }}
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon testDebugUnitTest assembleRelease
+          cp app/build/outputs/apk/release/app-release.apk ../../XMUM-Attendance-Android.apk
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: XMUM-Attendance-Android
+          path: mobile/XMUM-Attendance-Android.apk
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-windows, build-macos]
+    needs: [build-windows, build-macos, build-android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -117,7 +151,8 @@ jobs:
           files: |
             release-assets/XMUM-Attendance-Windows/XMUM-Attendance-Windows.exe
             release-assets/XMUM-Attendance-macOS/XMUM-Attendance-macOS.dmg
+            release-assets/XMUM-Attendance-Android/XMUM-Attendance-Android.apk
             mobile/ios/XMUM-Attendance-Scriptable.js
+            mobile/ios/XMUM-Attendance-Setup.shortcut
             mobile/ios/XMUM-Attendance.shortcut
-            mobile/android/android_checkin.py
             mobile/android/android_checkin.py

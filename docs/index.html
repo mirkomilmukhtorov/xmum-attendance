@@ -1,0 +1,565 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>XMUM Attendance — 1-Tap Classroom Check-In</title>
+  <meta name="description" content="1-tap local XMUM classroom attendance check-in for Windows, Mac, iPhone, and Android. Zero browser issues, 100% local credentials." />
+  <link rel="icon" type="image/png" href="icon.png" />
+  <style>
+    :root {
+      --bg: #f3f6f4;
+      --surface: #ffffff;
+      --surface-alt: #f7faf8;
+      --border: #dce4df;
+      --primary: #164630;
+      --primary-hover: #0f3523;
+      --hero: #143e2b;
+      --hero-accent: #2b7a54;
+      --hero-sub: #b8dbc9;
+      --text: #111827;
+      --muted: #52605a;
+      --subtle: #73827b;
+      --success-bg: #e8f5ee;
+      --success-fg: #14532d;
+      --warn-bg: #fef3c7;
+      --warn-fg: #92400e;
+      --sec-bg: #edf1ee;
+      --sec-hover: #e0e7e2;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    header {
+      background: var(--hero);
+      color: #fff;
+      border-bottom: 4px solid var(--hero-accent);
+      padding: 36px 20px 32px;
+      text-align: center;
+    }
+
+    .hero-inner {
+      max-width: 680px;
+      margin: 0 auto;
+    }
+
+    .logo {
+      width: 72px;
+      height: 72px;
+      border-radius: 16px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+      margin-bottom: 14px;
+    }
+
+    header h1 {
+      font-size: clamp(1.65rem, 4vw, 2.2rem);
+      font-weight: 800;
+      letter-spacing: -0.02em;
+    }
+
+    header p {
+      color: var(--hero-sub);
+      margin-top: 8px;
+      font-size: 1rem;
+    }
+
+    .ver-pill {
+      display: inline-block;
+      margin-top: 12px;
+      background: rgba(255, 255, 255, 0.12);
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      color: #e6f4ec;
+      font-size: 0.8rem;
+      font-weight: 600;
+      padding: 4px 12px;
+      border-radius: 999px;
+    }
+
+    main {
+      max-width: 720px;
+      margin: 24px auto 48px;
+      padding: 0 16px;
+    }
+
+    .tabs {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+      margin-bottom: 16px;
+    }
+
+    .tab-btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+      font-size: 0.92rem;
+      font-weight: 700;
+      padding: 11px 8px;
+      border-radius: 12px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 2px;
+    }
+
+    .tab-btn:hover { background: var(--surface-alt); color: var(--text); }
+
+    .tab-btn.active {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #fff;
+      box-shadow: 0 4px 12px rgba(22, 70, 48, 0.22);
+    }
+
+    .tab-tag {
+      font-size: 0.68rem;
+      font-weight: 600;
+      opacity: 0.85;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 24px 22px;
+      box-shadow: 0 2px 10px rgba(17, 24, 39, 0.04);
+      margin-bottom: 16px;
+    }
+
+    .panel { display: none; }
+    .panel.active { display: block; }
+
+    .detected-badge {
+      display: inline-block;
+      background: var(--success-bg);
+      color: var(--success-fg);
+      font-size: 0.78rem;
+      font-weight: 700;
+      padding: 4px 10px;
+      border-radius: 999px;
+      margin-bottom: 10px;
+    }
+
+    .panel h2 {
+      font-size: 1.35rem;
+      margin-bottom: 6px;
+    }
+
+    .panel .lead {
+      color: var(--muted);
+      font-size: 0.95rem;
+      margin-bottom: 18px;
+    }
+
+    .cta-group {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      margin-bottom: 20px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      text-decoration: none;
+      font-weight: 700;
+      font-size: 0.98rem;
+      padding: 13px 18px;
+      border-radius: 12px;
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: background 0.15s ease, transform 0.08s ease;
+      text-align: center;
+    }
+
+    .btn:active { transform: scale(0.99); }
+
+    .btn-primary {
+      background: var(--primary);
+      color: #fff;
+    }
+
+    .btn-primary:hover { background: var(--primary-hover); }
+
+    .btn-secondary {
+      background: var(--sec-bg);
+      color: var(--text);
+      border-color: var(--border);
+    }
+
+    .btn-secondary:hover { background: var(--sec-hover); }
+
+    .steps {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .steps li {
+      display: flex;
+      gap: 12px;
+      align-items: flex-start;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+      font-size: 0.92rem;
+    }
+
+    .step-num {
+      flex-shrink: 0;
+      width: 24px;
+      height: 24px;
+      border-radius: 999px;
+      background: var(--primary);
+      color: #fff;
+      font-weight: 800;
+      font-size: 0.8rem;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin-top: 1px;
+    }
+
+    .code-box {
+      background: #111827;
+      color: #e5f4ec;
+      border-radius: 10px;
+      padding: 11px 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.78rem;
+      overflow-x: auto;
+      margin-top: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .copy-mini {
+      flex-shrink: 0;
+      background: #2b7a54;
+      color: #fff;
+      border: none;
+      border-radius: 7px;
+      padding: 6px 10px;
+      font-size: 0.75rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .note {
+      background: var(--warn-bg);
+      color: var(--warn-fg);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 0.84rem;
+      margin-top: 14px;
+    }
+
+    details {
+      margin-top: 14px;
+      font-size: 0.86rem;
+      color: var(--muted);
+    }
+
+    details summary {
+      cursor: pointer;
+      font-weight: 700;
+      color: var(--primary);
+    }
+
+    .trust-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 10px;
+    }
+
+    .trust-item {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+    }
+
+    .trust-item h3 {
+      font-size: 0.92rem;
+      color: var(--primary);
+      margin-bottom: 4px;
+    }
+
+    .trust-item p {
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+
+    footer {
+      text-align: center;
+      color: var(--subtle);
+      font-size: 0.82rem;
+      margin-top: 24px;
+    }
+
+    footer a { color: var(--primary); text-decoration: none; font-weight: 600; }
+
+    @media (max-width: 520px) {
+      .tabs { grid-template-columns: repeat(2, 1fr); }
+      .card { padding: 18px 16px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="hero-inner">
+      <img src="icon.png" alt="XMUM Attendance" class="logo" />
+      <h1>XMUM Attendance</h1>
+      <p>1-tap classroom check-in for Windows, Mac, iPhone &amp; Android.</p>
+      <div class="ver-pill" id="version-pill">Free &amp; Open Source · Auto-Updates Built In</div>
+    </div>
+  </header>
+
+  <main>
+    <div class="tabs" role="tablist" aria-label="Choose your device">
+      <button class="tab-btn" data-platform="ios" role="tab">
+        <span>iPhone</span>
+        <span class="tab-tag">iOS 17+</span>
+      </button>
+      <button class="tab-btn" data-platform="android" role="tab">
+        <span>Android</span>
+        <span class="tab-tag">1-Tap APK</span>
+      </button>
+      <button class="tab-btn" data-platform="macos" role="tab">
+        <span>Mac</span>
+        <span class="tab-tag">macOS 12+</span>
+      </button>
+      <button class="tab-btn" data-platform="windows" role="tab">
+        <span>Windows</span>
+        <span class="tab-tag">Win 10/11</span>
+      </button>
+    </div>
+
+    <div class="card">
+      <!-- iPHONE -->
+      <section class="panel" id="panel-ios">
+        <div class="detected-badge" data-detected="ios" style="display:none">Detected: iPhone</div>
+        <h2>iPhone Setup (3 Quick Taps)</h2>
+        <p class="lead">No GitHub, no copy-pasting code. Auto-updates silently after setup.</p>
+        <div class="cta-group">
+          <a class="btn btn-secondary" href="https://apps.apple.com/app/scriptable/id1405459188" target="_blank" rel="noopener">
+            1. Get Scriptable (Free on App Store)
+          </a>
+          <a class="btn btn-primary" href="https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/mobile/ios/XMUM-Attendance-Setup.shortcut">
+            2. Auto-Install Script (1-Tap Setup Shortcut)
+          </a>
+          <a class="btn btn-primary" href="https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/mobile/ios/XMUM-Attendance.shortcut">
+            3. Add 1-Tap Check-In Shortcut
+          </a>
+        </div>
+        <ol class="steps">
+          <li>
+            <span class="step-num">1</span>
+            <div>Install <strong>Scriptable</strong> from the App Store and open it once.</div>
+          </li>
+          <li>
+            <span class="step-num">2</span>
+            <div>Tap <strong>Auto-Install Script</strong> above → tap <strong>Add Shortcut</strong> → run it once. It automatically installs the script into Scriptable and asks for your XMUM Student ID &amp; CAS password (saved in iOS Keychain).</div>
+          </li>
+          <li>
+            <span class="step-num">3</span>
+            <div>Tap <strong>Add 1-Tap Check-In Shortcut</strong> → <strong>Add Shortcut</strong> → tap <strong>⋯ → Add to Home Screen</strong>. Tap it in class to check in!</div>
+          </li>
+        </ol>
+        <div class="note">
+          <strong>Tip:</strong> In Apple Shortcuts → <strong>Automation → Wi-Fi → When I join <code>Student</code></strong> → run <strong>XMUM Attendance</strong> to auto-check-in when you enter class.
+        </div>
+      </section>
+
+      <!-- ANDROID -->
+      <section class="panel" id="panel-android">
+        <div class="detected-badge" data-detected="android" style="display:none">Detected: Android</div>
+        <h2>Android Setup (1-Tap App)</h2>
+        <p class="lead">Standalone app with Android Keystore security, Home Screen widget, and built-in update alerts.</p>
+        <div class="cta-group">
+          <a class="btn btn-primary" href="https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest/download/XMUM-Attendance-Android.apk">
+            Download XMUM Attendance (.apk)
+          </a>
+        </div>
+        <ol class="steps">
+          <li>
+            <span class="step-num">1</span>
+            <div>Tap <strong>Download XMUM Attendance (.apk)</strong> and open the downloaded file.</div>
+          </li>
+          <li>
+            <span class="step-num">2</span>
+            <div>If Android asks, enable <strong>Install unknown apps</strong> for your browser once, then tap <strong>Install</strong>.</div>
+          </li>
+          <li>
+            <span class="step-num">3</span>
+            <div>Open <strong>XMUM Attendance</strong>, enter your Student ID &amp; CAS password once, and optionally add the <strong>XMUM Check In</strong> widget to your Home Screen.</div>
+          </li>
+        </ol>
+        <details>
+          <summary>Prefer Termux CLI instead?</summary>
+          <div class="code-box">
+            <code>curl -fsSL https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/mobile/android/install-termux.sh | bash</code>
+            <button class="copy-mini" data-copy="curl -fsSL https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/mobile/android/install-termux.sh | bash">Copy</button>
+          </div>
+        </details>
+      </section>
+
+      <!-- MACOS -->
+      <section class="panel" id="panel-macos">
+        <div class="detected-badge" data-detected="macos" style="display:none">Detected: Mac</div>
+        <h2>Mac Setup (Apple Silicon &amp; Intel)</h2>
+        <p class="lead">Auto-refreshes Campus Wi-Fi, shows Yesterday/Today/Tomorrow, and alerts you when attendance opens.</p>
+        <div class="cta-group">
+          <a class="btn btn-primary" href="https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest/download/XMUM-Attendance-macOS.dmg">
+            Download for Mac (.dmg)
+          </a>
+          <button class="btn btn-secondary" data-copy="curl -fsSL https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/installers/install-mac.sh | bash">
+            Copy Zero-Warning Terminal Installer
+          </button>
+        </div>
+        <ol class="steps">
+          <li>
+            <span class="step-num">1</span>
+            <div>Open <strong>XMUM-Attendance-macOS.dmg</strong> and drag <strong>Attendance.app</strong> into <strong>Applications</strong>.</div>
+          </li>
+          <li>
+            <span class="step-num">2</span>
+            <div><strong>First open only:</strong> If macOS says <em>"Not Opened / Unverified Developer"</em> (because open-source builds aren't paid Apple notarized), open <strong>System Settings → Privacy &amp; Security → Open Anyway</strong>.</div>
+          </li>
+          <li>
+            <span class="step-num">3</span>
+            <div>Sign in once with your XMUM Student ID &amp; CAS password (saved securely in macOS Keychain, preserved across updates).</div>
+          </li>
+        </ol>
+      </section>
+
+      <!-- WINDOWS -->
+      <section class="panel" id="panel-windows">
+        <div class="detected-badge" data-detected="windows" style="display:none">Detected: Windows</div>
+        <h2>Windows 10 &amp; 11 Setup</h2>
+        <p class="lead">Single 1-click app with automatic Campus Wi-Fi AP refresh and 1-click auto-updates.</p>
+        <div class="cta-group">
+          <a class="btn btn-primary" href="https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest/download/XMUM-Attendance-Windows.exe">
+            Download for Windows (.exe)
+          </a>
+        </div>
+        <ol class="steps">
+          <li>
+            <span class="step-num">1</span>
+            <div>Download <strong>XMUM-Attendance-Windows.exe</strong> and move it to your Desktop or pin it to your Taskbar.</div>
+          </li>
+          <li>
+            <span class="step-num">2</span>
+            <div><strong>First run only:</strong> If Windows SmartScreen pops up <em>"Windows protected your PC"</em>, click <strong>More info → Run anyway</strong>.</div>
+          </li>
+          <li>
+            <span class="step-num">3</span>
+            <div>Enter your XMUM Student ID &amp; CAS password once (encrypted locally with Windows DPAPI, preserved across updates).</div>
+          </li>
+        </ol>
+      </section>
+    </div>
+
+    <div class="trust-grid">
+      <div class="trust-item">
+        <h3>100% Local Login</h3>
+        <p>Your Student ID &amp; password stay encrypted on your own device (Keychain / Keystore / DPAPI) and only talk directly to XMUM CAS.</p>
+      </div>
+      <div class="trust-item">
+        <h3>In-Class Wi-Fi Only</h3>
+        <p>Works only when you are physically in class on Campus Wi-Fi (<code>Student</code> / <code>Student-5G</code>). Never spoofs locations or IPs.</p>
+      </div>
+      <div class="trust-item">
+        <h3>Auto-Updates Included</h3>
+        <p>Install once and stay up to date automatically on Windows, Mac, iPhone, and Android without losing your saved login.</p>
+      </div>
+    </div>
+
+    <footer>
+      <p>
+        Open-source project · <a href="https://github.com/mirkomilmukhtorov/xmum-attendance" target="_blank" rel="noopener">View source on GitHub</a>
+      </p>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      function detectPlatform() {
+        var ua = navigator.userAgent || "";
+        var plat = navigator.platform || "";
+        if (/iPhone|iPad|iPod/i.test(ua) || (plat === "MacIntel" && navigator.maxTouchPoints > 1)) {
+          return "ios";
+        }
+        if (/Android/i.test(ua)) return "android";
+        if (/Win/i.test(plat) || /Windows/i.test(ua)) return "windows";
+        return "macos";
+      }
+
+      var tabs = document.querySelectorAll(".tab-btn");
+      var panels = document.querySelectorAll(".panel");
+
+      function selectPlatform(name) {
+        tabs.forEach(function (btn) {
+          var isAct = btn.getAttribute("data-platform") === name;
+          btn.classList.toggle("active", isAct);
+          btn.setAttribute("aria-selected", isAct ? "true" : "false");
+        });
+        panels.forEach(function (p) {
+          p.classList.toggle("active", p.id === "panel-" + name);
+        });
+      }
+
+      tabs.forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          selectPlatform(btn.getAttribute("data-platform"));
+        });
+      });
+
+      var detected = detectPlatform();
+      var badge = document.querySelector('[data-detected="' + detected + '"]');
+      if (badge) badge.style.display = "inline-block";
+      selectPlatform(detected);
+
+      document.querySelectorAll("[data-copy]").forEach(function (el) {
+        el.addEventListener("click", function () {
+          var txt = el.getAttribute("data-copy") || "";
+          var orig = el.textContent;
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(txt).then(function () {
+              el.textContent = "Copied! Paste in Terminal";
+              setTimeout(function () { el.textContent = orig; }, 2200);
+            });
+          }
+        });
+      });
+
+      fetch("https://api.github.com/repos/mirkomilmukhtorov/xmum-attendance/releases/latest")
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (data) {
+          if (data && data.tag_name) {
+            var pill = document.getElementById("version-pill");
+            if (pill) pill.textContent = "Latest " + data.tag_name + " · Free & Open Source";
+          }
+        })
+        .catch(function () {});
+    })();
+  </script>
+</body>
+</html>

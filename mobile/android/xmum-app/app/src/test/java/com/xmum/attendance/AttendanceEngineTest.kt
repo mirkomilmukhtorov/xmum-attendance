@@ -1,0 +1,125 @@
+package com.xmum.attendance
+
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.nio.file.Files
+
+class AttendanceEngineTest {
+
+    @Test
+    fun casRsaMatchesPythonVector() {
+        val expected =
+            "13b3d46b67b4fb725c124af09718045353b5d59fad7915334c453fed372811d47" +
+                "b4e734343e381cb4e5fb19d70c77a87d4bd2d24e7398f1fdeb4fda5c67ab345e" +
+                "0ab0aeb01afc5fd447e64b855ca44a5497251ce803a60924aab050c9452eeede" +
+                "217b5491f0bfb50ef6edc1b350f3ad1a73f6058f27b39a6317670c9c0dfc3ce"
+        assertEquals(expected, CasRsa.encrypt("SecretPassword123"))
+        assertEquals("", CasRsa.encrypt(""))
+    }
+
+    @Test
+    fun bssidRssiAndRoomHelpers() {
+        assertEquals("aa:bb:cc:dd:ee:11", RoomApManager.normalizeBssid("AA-BB-CC-DD-EE-11"))
+        assertEquals("04:18:d6:0a:00:0c", RoomApManager.normalizeBssid("4:18:d6:a:0:c"))
+        assertEquals("", RoomApManager.normalizeBssid("02:00:00:00:00:00"))
+        assertEquals("", RoomApManager.normalizeBssid("00:00:00:00:00:00"))
+        assertEquals(84, RoomApManager.rssiToSignalPct(-58))
+        assertNull(RoomApManager.rssiToSignalPct(0))
+        assertTrue(RoomApManager.isCampusSsid("Student-5G"))
+        assertFalse(RoomApManager.isCampusSsid("Student@APU"))
+        assertEquals("5 GHz", RoomApManager.frequencyToBand(5220))
+        assertEquals("2.4 GHz", RoomApManager.frequencyToBand(2437))
+    }
+
+    @Test
+    fun queryOptGuardRejectsBadPayloads() {
+        val ok = AttendanceClient.parseQueryClassesResponse(
+            JSONObject(
+                """{"meta":{"success":true,"statusCode":200},"data":{"records":[{"courseCode":"MAT315","courseName":"Time Series","roomName":"A2#G11","startClassTime":"10:00","endClassTime":"12:00","settingId":"s1","attendanceStatus":"0"}]}}"""
+            )
+        )
+        assertEquals(1, ok.size)
+        assertTrue(ok[0].isOpenForStudent)
+
+        var threw = false
+        try {
+            AttendanceClient.parseQueryClassesResponse(
+                JSONObject("""{"meta":{"success":false,"message":"expired"},"data":false}""")
+            )
+        } catch (_: PortalError) {
+            threw = true
+        }
+        assertTrue(threw)
+    }
+
+    @Test
+    fun roomApMatchReportAndHeartbeatThrottle() {
+        val dir = Files.createTempDirectory("xmum-android-test").toFile()
+        try {
+            val cache = File(dir, "room_aps.json")
+            val state = File(dir, "install.json")
+            val wifi = WifiSnapshot("Student-5G", "aa:bb:cc:dd:ee:11", "5 GHz", 86, false)
+
+            // Remote fetch caches AP and matches
+            var fetches = 0
+            val m1 = RoomApManager.checkRoomApMatch("A2#G11", wifi, cache) {
+                fetches++
+                """{"aps":[{"bssid":"aa:bb:cc:dd:ee:11","ssid":"Student-5G","band":"5 GHz"}]}"""
+            }
+            assertTrue(m1.matched)
+            assertEquals("matched", m1.status)
+            assertEquals(1, fetches)
+
+            // Local cache hit avoids second network fetch
+            val m2 = RoomApManager.checkRoomApMatch("A2#G11", wifi, cache) {
+                fetches++
+                ""
+            }
+            assertTrue(m2.matched)
+            assertEquals(1, fetches)
+
+            // Wrong AP detected
+            val mWrong = RoomApManager.checkRoomApMatch(
+                "A2#G11",
+                WifiSnapshot("Student-5G", "aa:bb:cc:dd:ee:99", "5 GHz", 70, false),
+                cache
+            ) { "" }
+            assertEquals("different_ap", mWrong.status)
+
+            // Weak signal does not report
+            val posted = ArrayList<JSONObject>()
+            val repWeak = RoomApManager.reportVerifiedRoomAp(
+                "A2#G11",
+                WifiSnapshot("Student-5G", "aa:bb:cc:dd:ee:22", "5 GHz", 40, false),
+                cache
+            ) { _, body -> posted.add(body); true }
+            assertFalse(repWeak)
+            assertTrue(posted.isEmpty())
+
+            // Heartbeat sends once, throttles repeat, re-sends on version bump
+            val beats = ArrayList<JSONObject>()
+            assertTrue(RoomApManager.sendActiveHeartbeat(state, "1.6.6", nowMs = 10_000L) { _, b -> beats.add(b); true })
+            assertFalse(RoomApManager.sendActiveHeartbeat(state, "1.6.6", nowMs = 20_000L) { _, b -> beats.add(b); true })
+            assertTrue(RoomApManager.sendActiveHeartbeat(state, "1.7.0", nowMs = 25_000L) { _, b -> beats.add(b); true })
+            assertEquals(2, beats.size)
+            assertEquals("android", beats[0].getString("platform"))
+            assertEquals(beats[0].getString("installId"), beats[1].getString("installId"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun updaterSemverAndHostAllowlist() {
+        assertTrue(UpdateChecker.isNewerVersion("v1.7.0", "1.6.6"))
+        assertFalse(UpdateChecker.isNewerVersion("v1.6.6", "1.6.6"))
+        assertTrue(UpdateChecker.isAllowedDownloadUrl("https://github.com/mirkomilmukhtorov/xmum-attendance/releases/download/v1.7.0/XMUM-Attendance-Android.apk"))
+        assertFalse(UpdateChecker.isAllowedDownloadUrl("https://evil.example.com/app.apk"))
+        assertFalse(UpdateChecker.isAllowedDownloadUrl("http://github.com/app.apk"))
+    }
+}

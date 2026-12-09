@@ -22,6 +22,11 @@ from typing import Any, Dict, List, Optional
 SCRIPT_NAME = "XMUM Attendance"
 DEFAULT_MAX_ATTEMPTS = 3
 WIFI_WAIT_POLLS = 12
+RAW_SCRIPT_URL = (
+    "https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/"
+    "main/mobile/ios/XMUM-Attendance-Scriptable.js"
+)
+_SETUP_INLINE_UUID = "7A2E0102-4B8F-4A10-9C21-000000000001"
 
 # Deterministic UUIDs keep the generated plist reproducible across runs.
 _OUTER_REPEAT_GROUP = "7A2E0101-4B8F-4A10-9C21-000000000001"
@@ -309,9 +314,70 @@ def build_shortcut_dict(
     }
 
 
-def write_shortcut(output_path: Path, *, sign: bool = False, sign_mode: str = "anyone") -> Path:
+def build_setup_shortcut_dict(
+    *,
+    script_name: str = SCRIPT_NAME,
+    script_url: str = RAW_SCRIPT_URL,
+) -> Dict[str, Any]:
+    """Return a 1-tap Apple Shortcut that installs XMUM Attendance.js into Scriptable with zero copy-paste."""
+    encoded_name = script_name.replace(" ", "%20")
+    inline_js = (
+        f'const url = "{script_url}";\n'
+        "const req = new Request(url);\n"
+        "req.timeoutInterval = 15;\n"
+        "const code = await req.loadString();\n"
+        'if (!code || !code.startsWith("// Variables used by Scriptable.")) {\n'
+        '  throw new Error("Could not download XMUM Attendance script. Check internet connection.");\n'
+        "}\n"
+        "let fm;\n"
+        "try {\n"
+        "  fm = FileManager.iCloud();\n"
+        "  fm.documentsDirectory();\n"
+        "} catch {\n"
+        "  fm = FileManager.local();\n"
+        "}\n"
+        f'const target = fm.joinPath(fm.documentsDirectory(), "{script_name}.js");\n'
+        "fm.writeString(target, code);\n"
+        f'Safari.open("scriptable:///run/{encoded_name}");\n'
+        "Script.complete();\n"
+    )
+    return {
+        "WFWorkflowActions": [
+            {
+                "WFWorkflowActionIdentifier": "dk.simonbs.Scriptable.RunScriptInlineIntent",
+                "WFWorkflowActionParameters": {
+                    "UUID": _SETUP_INLINE_UUID,
+                    "ShowWhenRun": False,
+                    "runInApp": True,
+                    "script": inline_js,
+                },
+            }
+        ],
+        "WFWorkflowClientVersion": "2605.0.5",
+        "WFWorkflowHasOutputFallback": False,
+        "WFWorkflowHasShortcutInputVariables": False,
+        "WFWorkflowIcon": {
+            "WFWorkflowIconGlyphNumber": 59511,
+            "WFWorkflowIconStartColor": 4292093695,
+        },
+        "WFWorkflowImportQuestions": [],
+        "WFWorkflowInputContentItemClasses": ["WFStringContentItem", "WFURLContentItem"],
+        "WFWorkflowMinimumClientVersion": 900,
+        "WFWorkflowMinimumClientVersionString": "900",
+        "WFWorkflowOutputContentItemClasses": [],
+        "WFWorkflowTypes": ["NCWidget", "WatchKit"],
+    }
+
+
+def write_shortcut(
+    output_path: Path,
+    *,
+    sign: bool = False,
+    sign_mode: str = "anyone",
+    workflow_dict: Optional[Dict[str, Any]] = None,
+) -> Path:
     """Write the binary plist shortcut, optionally signing it with macOS `shortcuts sign`."""
-    data = build_shortcut_dict()
+    data = workflow_dict if workflow_dict is not None else build_shortcut_dict()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if not sign:
         with open(output_path, "wb") as fh:
@@ -341,13 +407,29 @@ def write_shortcut(output_path: Path, *, sign: bool = False, sign_mode: str = "a
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    default_out = Path(__file__).resolve().parent / "XMUM-Attendance.shortcut"
-    parser = argparse.ArgumentParser(description="Build (and sign on macOS) XMUM-Attendance.shortcut")
+    ios_dir = Path(__file__).resolve().parent
+    default_out = ios_dir / "XMUM-Attendance.shortcut"
+    parser = argparse.ArgumentParser(description="Build (and sign on macOS) XMUM Attendance iOS Shortcuts")
     parser.add_argument("--output", "-o", type=Path, default=default_out, help="Output .shortcut path")
+    parser.add_argument("--setup", action="store_true", help="Build the 1-tap Scriptable installer Shortcut")
+    parser.add_argument("--all", action="store_true", help="Build both check-in and 1-tap installer Shortcuts")
     parser.add_argument("--unsigned", action="store_true", help="Write unsigned binary plist instead of signing")
     parser.add_argument("--mode", default="anyone", choices=("anyone", "people-who-know-me"), help="macOS signing mode")
     args = parser.parse_args(argv)
-    out = write_shortcut(args.output, sign=not args.unsigned, sign_mode=args.mode)
+    if args.all:
+        out_main = write_shortcut(ios_dir / "XMUM-Attendance.shortcut", sign=not args.unsigned, sign_mode=args.mode)
+        out_setup = write_shortcut(
+            ios_dir / "XMUM-Attendance-Setup.shortcut",
+            sign=not args.unsigned,
+            sign_mode=args.mode,
+            workflow_dict=build_setup_shortcut_dict(),
+        )
+        print(f"Wrote {out_main} ({out_main.stat().st_size} bytes)")
+        print(f"Wrote {out_setup} ({out_setup.stat().st_size} bytes)")
+        return 0
+    wf = build_setup_shortcut_dict() if args.setup else build_shortcut_dict()
+    target = (ios_dir / "XMUM-Attendance-Setup.shortcut") if (args.setup and args.output == default_out) else args.output
+    out = write_shortcut(target, sign=not args.unsigned, sign_mode=args.mode, workflow_dict=wf)
     print(f"Wrote {out} ({out.stat().st_size} bytes)")
     return 0
 

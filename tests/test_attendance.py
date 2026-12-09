@@ -2409,6 +2409,51 @@ const expectedRsa = process.argv[2];
             loaded = plistlib.loads(out_p.read_bytes())
             self.assertEqual(len(loaded["WFWorkflowActions"]), len(actions))
 
+            # Verify 1-tap Setup Shortcut (signed artifact + inline Scriptable installer)
+            setup_signed_path = root / "mobile" / "ios" / "XMUM-Attendance-Setup.shortcut"
+            self.assertTrue(setup_signed_path.is_file())
+            setup_bytes = setup_signed_path.read_bytes()
+            self.assertTrue(setup_bytes.startswith(b"AEA1"), "XMUM-Attendance-Setup.shortcut must be signed with `shortcuts sign`")
+            self.assertGreater(len(setup_bytes), 2048)
+
+            setup_wf = mod.build_setup_shortcut_dict()
+            setup_acts = setup_wf["WFWorkflowActions"]
+            self.assertEqual(len(setup_acts), 1)
+            self.assertEqual(setup_acts[0]["WFWorkflowActionIdentifier"], "dk.simonbs.Scriptable.RunScriptInlineIntent")
+            setup_params = setup_acts[0]["WFWorkflowActionParameters"]
+            self.assertTrue(setup_params["runInApp"])
+            self.assertIn("XMUM Attendance.js", setup_params["script"])
+            self.assertIn("scriptable:///run/XMUM%20Attendance", setup_params["script"])
+
+            out_setup = Path(tmp) / "test-setup.shortcut"
+            mod.write_shortcut(out_setup, sign=False, workflow_dict=setup_wf)
+            loaded_setup = plistlib.loads(out_setup.read_bytes())
+            self.assertEqual(len(loaded_setup["WFWorkflowActions"]), 1)
+
+    def test_download_site_and_native_android_version_parity(self):
+        from xmum_attendance import __version__ as app_ver
+
+        root = Path(__file__).resolve().parent.parent
+        html_path = root / "docs" / "index.html"
+        icon_path = root / "docs" / "icon.png"
+        self.assertTrue(html_path.is_file())
+        self.assertTrue(icon_path.is_file())
+
+        html = html_path.read_text(encoding="utf-8")
+        for expected_asset in (
+            "XMUM-Attendance-Windows.exe",
+            "XMUM-Attendance-macOS.dmg",
+            "XMUM-Attendance-Android.apk",
+            "XMUM-Attendance-Setup.shortcut",
+            "XMUM-Attendance.shortcut",
+        ):
+            self.assertIn(expected_asset, html)
+
+        gradle_path = root / "mobile" / "android" / "xmum-app" / "app" / "build.gradle.kts"
+        self.assertTrue(gradle_path.is_file())
+        gradle_text = gradle_path.read_text(encoding="utf-8")
+        self.assertIn(f'val appVersionName = "{app_ver}"', gradle_text)
+
     def test_desktop_multipass_wifi_refresh_and_ap_recheck(self):
         from xmum_attendance.app import _run_checkin_with_ap_refresh
         from xmum_attendance.room_ap import load_local_ap_cache

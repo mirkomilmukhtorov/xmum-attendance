@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">XMUM Attendance</string>
+    <string name="widget_title">XMUM Check In</string>
+    <string name="widget_subtitle">Tap in class</string>
+</resources>

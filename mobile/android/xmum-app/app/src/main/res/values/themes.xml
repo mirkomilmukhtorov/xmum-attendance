@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.XmumAttendance" parent="Theme.MaterialComponents.Light.NoActionBar">
+        <item name="colorPrimary">#164630</item>
+        <item name="colorPrimaryVariant">#143E2B</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="android:statusBarColor">#143E2B</item>
+    </style>
+</resources>

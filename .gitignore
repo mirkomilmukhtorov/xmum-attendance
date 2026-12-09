@@ -13,6 +13,16 @@ dist/
 env
 credentials.json
 
+# Android / Gradle
+.gradle/
+local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+mobile/android/xmum-app/build/
+mobile/android/xmum-app/app/build/
+
 # OS
 .DS_Store
 Thumbs.db
