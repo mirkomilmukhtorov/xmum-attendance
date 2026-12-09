@@ -4,6 +4,7 @@ set -euo pipefail
 echo "Installing XMUM Attendance for Android Termux..."
 pkg update -y >/dev/null 2>&1 || true
 pkg install -y python curl >/dev/null
+pkg install -y termux-api >/dev/null 2>&1 || true
 
 mkdir -p "$HOME/xmum-attendance" "$HOME/.shortcuts"
 

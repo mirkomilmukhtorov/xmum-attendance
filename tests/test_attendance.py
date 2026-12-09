@@ -2736,6 +2736,132 @@ const expectedRsa = process.argv[2];
                 srv.store.close()
                 srv.server_close()
 
+    def test_android_ap_sync_query_guard_and_self_updater(self):
+        import importlib.util
+
+        root = Path(__file__).resolve().parent.parent
+        android_path = root / "mobile" / "android" / "android_checkin.py"
+        spec = importlib.util.spec_from_file_location("xmum_android_checkin", android_path)
+        amod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(amod)
+
+        # 1. Termux Wi-Fi JSON parsing (normal 5GHz, 2.4GHz, redacted 02:00:00:00:00:00)
+        w5 = amod.parse_termux_wifi_info(json.dumps({
+            "ssid": '"Student-5G"',
+            "bssid": "AA:BB:CC:DD:EE:11",
+            "rssi": -58,
+            "frequency_mhz": 5220,
+        }))
+        self.assertEqual(w5["ssid"], "Student-5G")
+        self.assertEqual(w5["bssid"], "aa:bb:cc:dd:ee:11")
+        self.assertEqual(w5["band"], "5 GHz")
+        self.assertEqual(w5["signal_pct"], 84)
+        self.assertFalse(w5["redacted"])
+
+        w_red = amod.parse_termux_wifi_info(json.dumps({
+            "ssid": "<unknown ssid>",
+            "bssid": "02:00:00:00:00:00",
+            "rssi": -60,
+            "frequency_mhz": 2437,
+        }))
+        self.assertEqual(w_red["ssid"], "")
+        self.assertEqual(w_red["bssid"], "")
+        self.assertEqual(w_red["band"], "2.4 GHz")
+        self.assertTrue(w_red["redacted"])
+
+        # 2. query/opt bad-payload guard
+        self.assertEqual(amod.parse_query_classes_response({"meta": {"success": True, "statusCode": 200}, "data": {"records": [{"a": 1}]}}), [{"a": 1}])
+        with self.assertRaises(RuntimeError):
+            amod.parse_query_classes_response({"meta": {"success": False, "message": "expired"}, "data": False})
+        with self.assertRaises(RuntimeError):
+            amod.parse_query_classes_response({"meta": {"success": True}, "data": None})
+
+        # 3. Live VPS Room-AP sync + matching + self-updater
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "rooms.db"
+            ap_cache = Path(tmp) / "aps.json"
+            state_path = Path(tmp) / "install.json"
+            fake_script = Path(tmp) / "android_checkin.py"
+            fake_script.write_text("#!/usr/bin/env python3\n# old\n", encoding="utf-8")
+
+            srv = create_server(host="127.0.0.1", port=0, db_path=db_path)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            base_url = f"http://127.0.0.1:{port}"
+            try:
+                # Weak signal ignored
+                weak = amod.report_verified_room_ap("A2#G11", {"ssid": "Student-5G", "bssid": "aa:bb:cc:dd:ee:77", "signal_pct": 40}, registry_url=base_url, cache_path=ap_cache)
+                self.assertFalse(weak["recorded_local"])
+                self.assertEqual(weak["reason"], "weak_signal")
+
+                # Strong signal syncs to live VPS and caches locally
+                rep = amod.report_verified_room_ap("A2#G11", w5, registry_url=base_url, cache_path=ap_cache)
+                self.assertTrue(rep["recorded_local"])
+                self.assertTrue(rep["synced"])
+
+                # Matching vs different AP vs off-campus
+                m_ok = amod.check_room_ap_match("A2#G11", w5, registry_url=base_url, cache_path=ap_cache)
+                self.assertEqual(m_ok["status"], "matched")
+                m_diff = amod.check_room_ap_match("A2#G11", {"ssid": "Student-5G", "bssid": "aa:bb:cc:dd:ee:99"}, registry_url=base_url, cache_path=ap_cache)
+                self.assertEqual(m_diff["status"], "different_ap")
+                m_off = amod.check_room_ap_match("A2#G11", {"ssid": "HomeWiFi", "bssid": "aa:bb:cc:dd:ee:11"}, registry_url=base_url, cache_path=ap_cache)
+                self.assertEqual(m_off["status"], "off_campus")
+            finally:
+                srv.shutdown()
+                srv.store.close()
+                srv.server_close()
+
+            # Self-updater: rejects untrusted host, rejects corrupt body, throttles 24h, updates atomically
+            good_payload = "#!/usr/bin/env python3\nAPP_VERSION = '1.7.0'\ndef encrypt_cas_password(p): return p\ndef main(): return 0\n" + ("#x\n" * 1500)
+
+            bad_host = amod.check_and_apply_self_update(
+                current_version="1.6.6",
+                force=True,
+                state_path=state_path,
+                script_path=fake_script,
+                fetch_release_fn=lambda _u, _t: (200, json.dumps({"tag_name": "v1.7.0", "assets": [{"name": "android_checkin.py", "browser_download_url": "https://evil.example.com/a.py"}]}).encode()),
+                download_fn=lambda _u, _t: good_payload,
+                now_fn=lambda: 1000.0,
+            )
+            self.assertFalse(bad_host["updated"])
+            self.assertEqual(bad_host["reason"], "missing_or_untrusted_asset")
+
+            bad_body = amod.check_and_apply_self_update(
+                current_version="1.6.6",
+                force=True,
+                state_path=state_path,
+                script_path=fake_script,
+                fetch_release_fn=lambda _u, _t: (200, json.dumps({"tag_name": "v1.7.0", "assets": [{"name": "android_checkin.py", "browser_download_url": "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/download/v1.7.0/android_checkin.py"}]}).encode()),
+                download_fn=lambda _u, _t: "<html>502</html>",
+                now_fn=lambda: 1100.0,
+            )
+            self.assertFalse(bad_body["updated"])
+            self.assertEqual(bad_body["reason"], "invalid_payload")
+
+            throt = amod.check_and_apply_self_update(
+                current_version="1.6.6",
+                force=False,
+                state_path=state_path,
+                script_path=fake_script,
+                fetch_release_fn=lambda _u, _t: (_ for _ in ()).throw(AssertionError("should be throttled")),
+                now_fn=lambda: 1200.0,
+            )
+            self.assertEqual(throt["reason"], "throttled")
+
+            ok_upd = amod.check_and_apply_self_update(
+                current_version="1.6.6",
+                force=True,
+                state_path=state_path,
+                script_path=fake_script,
+                fetch_release_fn=lambda _u, _t: (200, json.dumps({"tag_name": "v1.7.0", "assets": [{"name": "android_checkin.py", "browser_download_url": "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/download/v1.7.0/android_checkin.py"}]}).encode()),
+                download_fn=lambda _u, _t: good_payload,
+                now_fn=lambda: 1300.0,
+            )
+            self.assertTrue(ok_upd["updated"])
+            self.assertEqual(ok_upd["version"], "1.7.0")
+            self.assertEqual(fake_script.read_text(encoding="utf-8"), good_payload)
+
 
 if __name__ == "__main__":
     unittest.main()

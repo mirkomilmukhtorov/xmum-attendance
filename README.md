@@ -83,12 +83,12 @@ Or download `XMUM-Attendance-macOS.dmg` from [**Releases**](https://github.com/m
 
 ### Android (Termux + Termux:Widget)
 
-1. Install **Termux** & **Termux:Widget** (from F-Droid or GitHub Releases).
+1. Install **Termux** & **Termux:Widget** (from F-Droid or GitHub Releases; optional: install **Termux:API** for classroom Wi-Fi AP matching & sync).
 2. Open Termux and run:
    ```bash
    curl -fsSL https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/mobile/android/install-termux.sh | bash
    ```
-3. Add the **Termux:Widget** shortcut to your Android Home Screen and tap **XMUM Attendance** in class.
+3. Add the **Termux:Widget** shortcut to your Android Home Screen and tap **XMUM Attendance** in class. Includes built-in **daily auto-updates** (or run with `--update` anytime; credentials stay preserved).
 
 ---
 

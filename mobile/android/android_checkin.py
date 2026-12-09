@@ -7,10 +7,12 @@ import getpass
 import http.cookiejar
 import json
 import os
+import re
 import shutil
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -18,10 +20,29 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 APP_VERSION = "1.6.6"
+REPO_SLUG = "mirkomilmukhtorov/xmum-attendance"
+RELEASES_API_URL = f"https://api.github.com/repos/{REPO_SLUG}/releases/latest"
 AP_REGISTRY_URL = "https://xmum-ap.149-118-48-80.sslip.io"
 INSTALL_STATE_PATH = Path.home() / ".xmum-attendance-install.json"
+AP_CACHE_PATH = Path.home() / ".xmum-attendance-room-aps.json"
+MIN_REPORT_SIGNAL_PCT = 55
+UPDATE_CHECK_INTERVAL_SEC = 86400.0
+ALLOWED_UPDATE_HOSTS = {
+    "github.com",
+    "api.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "raw.githubusercontent.com",
+}
+CAMPUS_SSIDS = {"student", "student-5g", "student 5g"}
+_ROOM_RE = re.compile(r"^[A-Z0-9#._/\- ]{2,40}$")
+_HEX_MAC_RE = re.compile(r"^[0-9a-f]{12}$")
+# 02:00:00:00:00:00 is Android's redacted placeholder MAC when Location permission isn't granted
+_FORBIDDEN_MACS = {"00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff", "02:00:00:00:00:00"}
+_PIN_KEYWORDS = ("code", "pin", "验证码", "签到码", "口令")
 
 PUBLIC_EXPONENT = 0x010001
 MODULUS = int(
@@ -158,6 +179,427 @@ def _is_class_active_now(cls: dict, now_hhmm: str) -> bool:
     return (start_m - 5) <= now_m <= (end_m + 5)
 
 
+def normalize_room_name(raw: Any) -> str:
+    cleaned = re.sub(r"\s+", " ", str(raw or "").strip().upper())
+    return cleaned if _ROOM_RE.match(cleaned) else ""
+
+
+def normalize_bssid(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if not text or "redacted" in text.lower() or "unknown" in text.lower():
+        return ""
+    if ":" in text or "-" in text:
+        parts = [p for p in re.split(r"[:\-]", text) if p]
+        if len(parts) == 6 and all(re.match(r"^[0-9a-fA-F]{1,2}$", p) for p in parts):
+            hex_only = "".join(p.zfill(2).lower() for p in parts)
+        else:
+            hex_only = re.sub(r"[^0-9a-fA-F]", "", text).lower()
+    else:
+        hex_only = re.sub(r"[^0-9a-fA-F]", "", text).lower()
+    if not _HEX_MAC_RE.match(hex_only):
+        return ""
+    mac = ":".join(hex_only[i : i + 2] for i in range(0, 12, 2))
+    return "" if mac in _FORBIDDEN_MACS else mac
+
+
+def is_campus_ssid(ssid: Any) -> bool:
+    return str(ssid or "").strip().lower() in CAMPUS_SSIDS
+
+
+def rssi_to_signal_pct(rssi: Any) -> Optional[int]:
+    if rssi is None or str(rssi).strip() == "":
+        return None
+    try:
+        dbm = float(rssi)
+    except (TypeError, ValueError):
+        return None
+    if dbm >= 0 or dbm < -120:
+        return None
+    return max(0, min(100, int(round(2.0 * (dbm + 100.0)))))
+
+
+def parse_termux_wifi_info(raw_text: str) -> Dict[str, Any]:
+    """Parse `termux-wifi-connectioninfo` JSON into normalized SSID/BSSID/band/signal."""
+    try:
+        data = json.loads(str(raw_text or "{}"))
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    raw_ssid = str(data.get("ssid") or "").strip().strip('"')
+    if raw_ssid.lower() in ("<unknown ssid>", "unknown", "none"):
+        raw_ssid = ""
+    raw_bssid = str(data.get("bssid") or "").strip()
+    bssid = normalize_bssid(raw_bssid)
+    redacted = (not bssid) and (raw_bssid.lower() == "02:00:00:00:00:00" or "unknown" in raw_bssid.lower())
+    sig_pct = rssi_to_signal_pct(data.get("rssi"))
+    band = ""
+    try:
+        freq = int(data.get("frequency_mhz") or 0)
+        if freq >= 5900:
+            band = "6 GHz"
+        elif freq >= 4900:
+            band = "5 GHz"
+        elif 2400 <= freq <= 2500:
+            band = "2.4 GHz"
+    except (TypeError, ValueError):
+        pass
+    if not band and "5g" in raw_ssid.lower():
+        band = "5 GHz"
+    return {
+        "ssid": raw_ssid[:64],
+        "bssid": bssid,
+        "band": band,
+        "signal_pct": sig_pct,
+        "redacted": redacted,
+    }
+
+
+def get_termux_wifi_info(
+    run_fn: Optional[Callable[[List[str]], Tuple[int, str, str]]] = None,
+) -> Dict[str, Any]:
+    """Read Android Wi-Fi details via Termux:API when installed (graceful no-op otherwise)."""
+    if run_fn is None and not shutil.which("termux-wifi-connectioninfo"):
+        return {}
+    try:
+        if run_fn is not None:
+            rc, out, _ = run_fn(["termux-wifi-connectioninfo"])
+        else:
+            proc = subprocess.run(["termux-wifi-connectioninfo"], capture_output=True, text=True, timeout=4, check=False)
+            rc, out = proc.returncode, proc.stdout or ""
+        if rc == 0 and out.strip():
+            return parse_termux_wifi_info(out)
+    except Exception:
+        pass
+    return {}
+
+
+def _load_json_file(path: Path) -> Dict[str, Any]:
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return raw
+        except Exception:
+            pass
+    return {}
+
+
+def _save_json_file(path: Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    try:
+        os.chmod(path, 0o600)
+    except Exception:
+        pass
+
+
+def _registry_base(override: Optional[str] = None) -> str:
+    raw = str(override or os.environ.get("XMUM_AP_REGISTRY_URL") or AP_REGISTRY_URL).strip().rstrip("/")
+    return raw or AP_REGISTRY_URL
+
+
+def _http_get_json(url: str, timeout: float = 3.5) -> Tuple[int, bytes]:
+    req = urllib.request.Request(
+        url,
+        headers={"Accept": "application/json", "User-Agent": f"xmum-attendance-android/{APP_VERSION}"},
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return int(getattr(resp, "status", 200)), resp.read()
+
+
+def _http_post_json(url: str, payload: Dict[str, Any], timeout: float = 3.5) -> Tuple[int, bytes]:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": f"xmum-attendance-android/{APP_VERSION}",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return int(getattr(resp, "status", 200)), resp.read()
+
+
+def check_room_ap_match(
+    room_name: str,
+    wifi_info: Dict[str, Any],
+    *,
+    sync_enabled: bool = True,
+    registry_url: Optional[str] = None,
+    cache_path: Path = AP_CACHE_PATH,
+    fetch_fn: Optional[Callable[[str, float], Tuple[int, bytes]]] = None,
+) -> Dict[str, Any]:
+    norm_room = normalize_room_name(room_name)
+    ssid = str((wifi_info or {}).get("ssid") or "").strip()
+    bssid = normalize_bssid((wifi_info or {}).get("bssid"))
+    if ssid and not is_campus_ssid(ssid):
+        return {"status": "off_campus", "matched": False, "bssid": bssid, "roomName": norm_room}
+    if not bssid:
+        return {"status": "unavailable", "matched": False, "bssid": "", "roomName": norm_room}
+    if not norm_room:
+        return {"status": "unknown", "matched": False, "bssid": bssid, "roomName": ""}
+
+    cache = _load_json_file(cache_path)
+    entries = cache.setdefault(norm_room, []) if isinstance(cache.get(norm_room), list) else []
+    cache[norm_room] = entries
+    known = {normalize_bssid(item.get("bssid")) for item in entries if isinstance(item, dict)} - {""}
+    if bssid in known:
+        return {"status": "matched", "matched": True, "bssid": bssid, "roomName": norm_room}
+
+    if sync_enabled:
+        getter = fetch_fn or _http_get_json
+        try:
+            url = f"{_registry_base(registry_url)}/api/v1/rooms/{urllib.parse.quote(norm_room, safe='')}"
+            status, raw = getter(url, 3.5)
+            if int(status) == 200:
+                aps = json.loads(raw.decode("utf-8")).get("aps") or []
+                dirty = False
+                for item in aps:
+                    mac = normalize_bssid(item.get("bssid")) if isinstance(item, dict) else ""
+                    if mac and mac not in known:
+                        known.add(mac)
+                        entries.append(
+                            {
+                                "roomName": norm_room,
+                                "bssid": mac,
+                                "ssid": str(item.get("ssid") or "").strip(),
+                                "band": str(item.get("band") or "").strip(),
+                                "maxSignalPct": item.get("maxSignalPct"),
+                                "seenCount": int(item.get("seenCount") or 1),
+                            }
+                        )
+                        dirty = True
+                if dirty:
+                    _save_json_file(cache_path, cache)
+        except Exception:
+            pass
+
+    if not known:
+        return {"status": "unknown", "matched": False, "bssid": bssid, "roomName": norm_room}
+    if bssid in known:
+        return {"status": "matched", "matched": True, "bssid": bssid, "roomName": norm_room}
+    return {"status": "different_ap", "matched": False, "bssid": bssid, "roomName": norm_room}
+
+
+def report_verified_room_ap(
+    room_name: str,
+    wifi_info: Dict[str, Any],
+    *,
+    sync_enabled: bool = True,
+    min_signal_pct: int = MIN_REPORT_SIGNAL_PCT,
+    registry_url: Optional[str] = None,
+    cache_path: Path = AP_CACHE_PATH,
+    post_fn: Optional[Callable[[str, Dict[str, Any], float], Tuple[int, bytes]]] = None,
+) -> Dict[str, Any]:
+    norm_room = normalize_room_name(room_name)
+    norm_bssid = normalize_bssid((wifi_info or {}).get("bssid"))
+    ssid = str((wifi_info or {}).get("ssid") or "").strip()
+    if not norm_room or not norm_bssid:
+        return {"recorded_local": False, "synced": False, "reason": "missing_room_or_bssid"}
+    if ssid and not is_campus_ssid(ssid):
+        return {"recorded_local": False, "synced": False, "reason": "off_campus_ssid"}
+    sig = (wifi_info or {}).get("signal_pct")
+    if isinstance(sig, int) and sig < min_signal_pct:
+        return {"recorded_local": False, "synced": False, "reason": "weak_signal"}
+
+    band = str((wifi_info or {}).get("band") or "").strip()
+    cache = _load_json_file(cache_path)
+    entries = cache.setdefault(norm_room, []) if isinstance(cache.get(norm_room), list) else []
+    cache[norm_room] = entries
+    matched_entry = next((e for e in entries if isinstance(e, dict) and normalize_bssid(e.get("bssid")) == norm_bssid), None)
+    if matched_entry is not None:
+        if ssid:
+            matched_entry["ssid"] = ssid
+        if band:
+            matched_entry["band"] = band
+        if isinstance(sig, int):
+            prev = matched_entry.get("maxSignalPct")
+            matched_entry["maxSignalPct"] = max(prev, sig) if isinstance(prev, int) else sig
+        matched_entry["seenCount"] = int(matched_entry.get("seenCount") or 1) + 1
+    else:
+        entries.append({"roomName": norm_room, "bssid": norm_bssid, "ssid": ssid, "band": band, "maxSignalPct": sig, "seenCount": 1})
+    _save_json_file(cache_path, cache)
+
+    if not sync_enabled:
+        return {"recorded_local": True, "synced": False, "roomName": norm_room, "bssid": norm_bssid}
+
+    payload: Dict[str, Any] = {"roomName": norm_room, "bssid": norm_bssid, "ssid": ssid, "band": band}
+    if sig is not None:
+        payload["signalPct"] = sig
+    poster = post_fn or _http_post_json
+    try:
+        status, _ = poster(f"{_registry_base(registry_url)}/api/v1/rooms/report", payload, 3.5)
+        return {"recorded_local": True, "synced": int(status) == 200, "roomName": norm_room, "bssid": norm_bssid}
+    except Exception:
+        return {"recorded_local": True, "synced": False, "roomName": norm_room, "bssid": norm_bssid}
+
+
+def parse_version(tag: str) -> Tuple[int, ...]:
+    clean = str(tag or "").strip().lstrip("vV")
+    parts: List[int] = []
+    for seg in clean.split("."):
+        m = re.match(r"(\d+)", seg)
+        if not m:
+            break
+        parts.append(int(m.group(1)))
+    return tuple(parts) if parts else (0,)
+
+
+def is_newer_version(latest: str, current: str) -> bool:
+    a, b = parse_version(latest), parse_version(current)
+    n = max(len(a), len(b))
+    return (a + (0,) * (n - len(a))) > (b + (0,) * (n - len(b)))
+
+
+def is_allowed_update_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlsplit(str(url or "").strip())
+    except Exception:
+        return False
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower().rstrip(".")
+    return host in ALLOWED_UPDATE_HOSTS or host.endswith(".githubusercontent.com")
+
+
+def is_valid_android_script_payload(code: str) -> bool:
+    text = str(code or "")
+    if len(text) < 4000 or len(text) > 500000:
+        return False
+    return (
+        text.startswith("#!/usr/bin/env python3")
+        and "APP_VERSION" in text
+        and "def encrypt_cas_password(" in text
+        and "def main(" in text
+    )
+
+
+class _AllowedUpdateRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if not is_allowed_update_url(resolved):
+            raise ValueError(f"Blocked redirect to untrusted host: {resolved}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _download_update_text(url: str, timeout: float = 12.0) -> str:
+    if not is_allowed_update_url(url):
+        raise ValueError("Untrusted update URL")
+    req = urllib.request.Request(url, headers={"User-Agent": f"xmum-attendance-android/{APP_VERSION}"}, method="GET")
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+        _AllowedUpdateRedirect(),
+    )
+    with opener.open(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8")
+
+
+def check_and_apply_self_update(
+    *,
+    current_version: str = APP_VERSION,
+    force: bool = False,
+    state_path: Path = INSTALL_STATE_PATH,
+    script_path: Optional[Path] = None,
+    fetch_release_fn: Optional[Callable[[str, float], Tuple[int, bytes]]] = None,
+    download_fn: Optional[Callable[[str, float], str]] = None,
+    now_fn: Callable[[], float] = time.time,
+) -> Dict[str, Any]:
+    """Check GitHub Releases (at most once per 24h unless force=True) and atomically update android_checkin.py."""
+    state = _load_json_file(state_path)
+    now_ts = float(now_fn())
+    last_check = float(state.get("lastUpdateCheckAt") or 0.0)
+    if not force and last_check > 0 and (now_ts - last_check) < UPDATE_CHECK_INTERVAL_SEC:
+        return {"updated": False, "reason": "throttled", "current_version": current_version}
+
+    state["lastUpdateCheckAt"] = now_ts
+    try:
+        _save_json_file(state_path, state)
+    except Exception:
+        pass
+
+    fetcher = fetch_release_fn or _http_get_json
+    try:
+        status, raw = fetcher(RELEASES_API_URL, 4.0)
+        if int(status) != 200:
+            return {"updated": False, "reason": f"http_{status}", "current_version": current_version}
+        rel = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return {"updated": False, "reason": "network_error", "current_version": current_version}
+
+    tag = str(rel.get("tag_name") or "").strip()
+    if not tag or not is_newer_version(tag, current_version):
+        return {"updated": False, "reason": "up_to_date", "current_version": current_version, "latest_tag": tag}
+
+    asset_url = ""
+    for asset in rel.get("assets") or []:
+        if isinstance(asset, dict) and asset.get("name") == "android_checkin.py":
+            cand = str(asset.get("browser_download_url") or "").strip()
+            if is_allowed_update_url(cand):
+                asset_url = cand
+            break
+    if not asset_url:
+        return {"updated": False, "reason": "missing_or_untrusted_asset", "current_version": current_version, "latest_tag": tag}
+
+    downloader = download_fn or _download_update_text
+    try:
+        code = downloader(asset_url, 12.0)
+    except Exception:
+        return {"updated": False, "reason": "download_error", "current_version": current_version, "latest_tag": tag}
+
+    if not is_valid_android_script_payload(code):
+        return {"updated": False, "reason": "invalid_payload", "current_version": current_version, "latest_tag": tag}
+
+    target = script_path or Path(__file__).resolve()
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".xmum-upd-", dir=str(target.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(code)
+            os.chmod(tmp_name, 0o755)
+            os.replace(tmp_name, target)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except Exception:
+                pass
+            raise
+    except Exception:
+        return {"updated": False, "reason": "write_failed", "current_version": current_version, "latest_tag": tag}
+
+    new_ver = tag.lstrip("vV")
+    state["lastUpdatedTo"] = new_ver
+    state["lastUpdatedAt"] = now_ts
+    try:
+        _save_json_file(state_path, state)
+    except Exception:
+        pass
+    return {"updated": True, "version": new_ver, "tag": tag, "previous_version": current_version}
+
+
+def parse_query_classes_response(payload: Any) -> List[Dict[str, Any]]:
+    """Validate attendance query/opt response so transient portal errors never look like an empty schedule."""
+    if not isinstance(payload, dict):
+        raise RuntimeError("Academic API returned invalid response on attendance query/opt")
+    meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
+    if meta.get("success") is False:
+        raise RuntimeError(str(meta.get("message") or "Academic API returned success=false"))
+    status_code = meta.get("statusCode")
+    if status_code not in (None, "", 200, "200"):
+        raise RuntimeError(str(meta.get("message") or f"Academic API statusCode {status_code}"))
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise RuntimeError("Academic API returned invalid data payload on attendance query/opt")
+    records = data.get("records") or data.get("list") or data.get("rows") or []
+    if not isinstance(records, list):
+        raise RuntimeError("Academic API returned non-list records on attendance query/opt")
+    return records
+
+
 def send_active_heartbeat(sync_enabled: bool = True) -> None:
     if not sync_enabled:
         return
@@ -203,12 +645,25 @@ def main() -> int:
     args = sys.argv[1:]
     reset = "--reset" in args
     no_ap_sync = "--no-ap-sync" in args
+    force_update = "--update" in args
     pin = ""
     for i, a in enumerate(args):
         if a in ("--code", "-c") and i + 1 < len(args):
             pin = args[i + 1].strip()
         elif not a.startswith("-") and not pin:
             pin = a.strip()
+
+    if force_update:
+        upd = check_and_apply_self_update(force=True)
+        if upd.get("updated"):
+            msg = f"Updated to v{upd['version']} (credentials preserved)."
+        elif upd.get("reason") == "up_to_date":
+            msg = f"Already up to date (v{APP_VERSION})."
+        else:
+            msg = f"Could not update right now ({upd.get('reason')})."
+        print(msg)
+        termux_notify("XMUM Attendance", msg)
+        return 0
 
     if not no_ap_sync:
         threading.Thread(target=send_active_heartbeat, args=(True,), daemon=True).start()
@@ -330,8 +785,18 @@ def main() -> int:
         def query_classes():
             payload = json.dumps({"pageNo": 1, "pageSize": 1000, "param": {"menuType": "4", "arrangeDate": date_iso, "semesterId": sem}}).encode("utf-8")
             _, r = _open_req(opener, f"{ACAD_BASE}/mobile/api/jwxt-ktkq/mobile/attendanceStudent/query/opt?_t={int(time.time()*1000)}", method="POST", headers=api_headers, data=payload)
-            return (json.loads(r.decode("utf-8")).get("data") or {}).get("records") or []
+            return parse_query_classes_response(json.loads(r.decode("utf-8")))
 
+        def maybe_bg_update():
+            try:
+                upd = check_and_apply_self_update(force=False)
+                if upd.get("updated"):
+                    print(f"Auto-updated Android script to v{upd['version']}.")
+                    termux_notify("XMUM Attendance Updated", f"Auto-updated to v{upd['version']} (credentials preserved).")
+            except Exception:
+                pass
+
+        wifi_info = get_termux_wifi_info()
         classes = query_classes()
         open_cls = [c for c in classes if c.get("settingId") and _status_code(c) not in ("1", "2")]
         if not open_cls:
@@ -339,15 +804,20 @@ def main() -> int:
             active_signed = [c for c in classes if _is_class_active_now(c, now_hhmm) and _status_code(c) == "1"]
             if active_signed:
                 c = active_signed[0]
+                report_verified_room_ap(c.get("roomName") or "", wifi_info, sync_enabled=not no_ap_sync)
                 msg = f"Already signed in: {c.get('courseCode') or ''} {c.get('courseName') or ''}".strip()
             else:
                 msg = "No open attendance slot right now."
             print(msg)
             termux_notify("XMUM Attendance", msg)
+            maybe_bg_update()
             return 0
 
         cls = open_cls[0]
         label = f"{cls.get('courseCode') or ''} {cls.get('courseName') or 'Class'}".strip()
+        room_label = cls.get("roomName") or cls.get("roomNumber") or "Campus"
+        ap_match = check_room_ap_match(cls.get("roomName") or "", wifi_info, sync_enabled=not no_ap_sync)
+
         body = {
             "menuType": "4",
             "settingId": str(cls["settingId"]),
@@ -373,12 +843,13 @@ def main() -> int:
         sub_json = submit_once()
         meta = sub_json.get("meta") or {}
         err_msg = str(meta.get("message") or "")
+        is_pin_err = any(k in err_msg.lower() for k in _PIN_KEYWORDS)
         if (
             (meta.get("success") is False or sub_json.get("data") is False)
             and not pin
             and sys.stdin
             and sys.stdin.isatty()
-            and any(k in err_msg.lower() for k in ("code", "pin", "验证码", "签到码", "口令"))
+            and is_pin_err
         ):
             pin = input(f"Enter attendance PIN/code for {label}: ").strip()
             if pin:
@@ -386,18 +857,32 @@ def main() -> int:
                 sub_json = submit_once()
                 meta = sub_json.get("meta") or {}
                 err_msg = str(meta.get("message") or "")
+                is_pin_err = any(k in err_msg.lower() for k in _PIN_KEYWORDS)
 
         refreshed = query_classes()
         verified = any(str(r.get("settingId") or "") == str(cls["settingId"]) and _status_code(r) == "1" for r in refreshed)
         if verified or meta.get("success") is True or sub_json.get("data") is True:
-            msg = f"Signed in: {label} ({cls.get('roomName') or 'Campus'})"
+            report_verified_room_ap(cls.get("roomName") or "", wifi_info, sync_enabled=not no_ap_sync)
+            msg = f"Signed in: {label} ({room_label})"
             print(msg)
             termux_notify("XMUM Attendance", msg)
+            maybe_bg_update()
             return 0
 
-        err_msg = err_msg or "Connect to Student / Student-5G Wi-Fi in the classroom."
+        if not is_pin_err and ap_match.get("status") == "different_ap":
+            bssid_str = ap_match.get("bssid") or ""
+            err_msg = (
+                f"{err_msg} (Different Wi-Fi AP {bssid_str} instead of {room_label} — toggle Wi-Fi off/on once seated.)"
+                if err_msg
+                else f"Different Wi-Fi AP ({bssid_str}) instead of {room_label} — toggle Wi-Fi off/on once seated."
+            )
+        elif not is_pin_err and ap_match.get("status") == "off_campus":
+            err_msg = err_msg or f"Not connected to Student / Student-5G Wi-Fi (currently on {wifi_info.get('ssid')})."
+        else:
+            err_msg = err_msg or "Connect to Student / Student-5G Wi-Fi in the classroom."
         print(f"Failed: {err_msg}", file=sys.stderr)
         termux_notify("XMUM Attendance Failed", err_msg)
+        maybe_bg_update()
         return 1
     except Exception as exc:
         msg = str(exc)
