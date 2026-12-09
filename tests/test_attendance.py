@@ -2365,8 +2365,21 @@ const expectedRsa = process.argv[2];
 
         wf = mod.build_shortcut_dict()
         actions = wf["WFWorkflowActions"]
-        self.assertEqual(actions[0]["WFWorkflowActionIdentifier"], "is.workflow.actions.repeat.count")
-        self.assertEqual(actions[0]["WFWorkflowActionParameters"]["WFRepeatCount"], 3)
+        # Starts with self-installing inline Scriptable bootstrap before the 3-pass check-in repeat loop
+        self.assertEqual(actions[0]["WFWorkflowActionIdentifier"], "dk.simonbs.Scriptable.RunScriptInlineIntent")
+        boot_params = actions[0]["WFWorkflowActionParameters"]
+        self.assertFalse(boot_params["runInApp"])
+        self.assertIn("XMUM Attendance.js", boot_params["script"])
+        self.assertIn("NEED_LOGIN", boot_params["script"])
+        self.assertTrue(
+            any(
+                a["WFWorkflowActionIdentifier"] == "is.workflow.actions.url"
+                and a["WFWorkflowActionParameters"].get("WFURLActionURL") == "scriptable:///run/XMUM%20Attendance"
+                for a in actions
+            )
+        )
+        outer_repeat = next(a for a in actions if a["WFWorkflowActionIdentifier"] == "is.workflow.actions.repeat.count")
+        self.assertEqual(outer_repeat["WFWorkflowActionParameters"]["WFRepeatCount"], 3)
 
         # Verify balanced control flow groups (Repeat / If)
         open_groups = []
@@ -2408,14 +2421,14 @@ const expectedRsa = process.argv[2];
             for a in actions
             if a["WFWorkflowActionIdentifier"] == "is.workflow.actions.detect.text"
         }
-        self.assertEqual(len(detect_uuids), 2)
+        self.assertEqual(len(detect_uuids), 3)
         cond_starts = [
             a["WFWorkflowActionParameters"]
             for a in actions
             if a["WFWorkflowActionIdentifier"] == "is.workflow.actions.conditional"
             and a["WFWorkflowActionParameters"].get("WFControlFlowMode") == 0
         ]
-        self.assertEqual(len(cond_starts), 2)
+        self.assertEqual(len(cond_starts), 4)
         for cp in cond_starts:
             self.assertIn(cp["WFInput"]["Variable"]["Value"]["OutputUUID"], detect_uuids)
             self.assertIn(cp["WFCondition"], (99, 999))
@@ -2472,9 +2485,9 @@ const expectedRsa = process.argv[2];
             "XMUM-Attendance-Windows.exe",
             "XMUM-Attendance-macOS.dmg",
             "XMUM-Attendance-Android.apk",
-            "Install%20XMUM%20Attendance.shortcut",
             "XMUM%20Attendance.shortcut",
             "XMUM%20Attendance.mobileconfig",
+            "xmum-att.vercel.app/run",
             "icons/apple.svg",
             "icons/ios.svg",
             "icons/android.svg",

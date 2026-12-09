@@ -1408,12 +1408,20 @@ async function fetchSemesterId(session) {
   return inferSemesterId();
 }
 
-async function fetchTodayClasses(session, semesterId) {
-  const { dateISO } = getMytParts();
+function offsetDateISO(dateISO, deltaDays) {
+  const parts = String(dateISO || "").split("-").map(Number);
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return dateISO;
+  const d = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] + deltaDays));
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+}
+
+async function fetchClassesForDate(session, semesterId, dateISO) {
+  const targetISO = dateISO || getMytParts().dateISO;
   const json = await acadApi(session, "/mobile/api/jwxt-ktkq/mobile/attendanceStudent/query/opt", "POST", {
     pageNo: 1,
     pageSize: 1000,
-    param: { menuType: "4", arrangeDate: dateISO, semesterId },
+    param: { menuType: "4", arrangeDate: targetISO, semesterId },
   });
   const meta = json && typeof json.meta === "object" ? json.meta : {};
   if (meta.success === false) {
@@ -1433,6 +1441,10 @@ async function fetchTodayClasses(session, semesterId) {
   return records;
 }
 
+async function fetchTodayClasses(session, semesterId) {
+  return fetchClassesForDate(session, semesterId, getMytParts().dateISO);
+}
+
 function sfSymbolImage(name, size = 22) {
   if (typeof SFSymbol === "undefined" || !SFSymbol.named) return null;
   try {
@@ -1445,7 +1457,18 @@ function sfSymbolImage(name, size = 22) {
   }
 }
 
-async function presentIosSheet(title, body, { classes = null, offerWifiSettings = false, onSwitchAccount = null } = {}) {
+async function presentIosSheet(
+  title,
+  body,
+  {
+    classes = null,
+    offerWifiSettings = false,
+    onSwitchAccount = null,
+    wifiSsid = "",
+    username = "",
+    loadDay = null,
+  } = {}
+) {
   if (typeof UITable === "undefined" || !Array.isArray(classes)) return false;
   const table = new UITable();
   table.showSeparators = true;
@@ -1453,91 +1476,178 @@ async function presentIosSheet(title, body, { classes = null, offerWifiSettings 
   const cleanTitle = String(title || "XMUM Attendance").replace(/\s*[✅❌⚠️]\s*/g, "").trim();
   const isOk = /✅/.test(String(title || "")) || /signed in/i.test(String(body || ""));
   const isErr = /❌/.test(String(title || "")) || /fail|error|not on/i.test(String(body || ""));
-  const accent = typeof Color !== "undefined" && Color.dynamic
-    ? Color.dynamic(new Color("#0F5C3A"), new Color("#34D399"))
-    : new Color("#0F5C3A");
-  const danger = typeof Color !== "undefined" && Color.dynamic
-    ? Color.dynamic(new Color("#C41E22"), new Color("#FF6B6B"))
-    : new Color("#C41E22");
-  const muted = typeof Color !== "undefined" && Color.dynamic
-    ? Color.dynamic(new Color("#59595E"), new Color("#A1A1AA"))
-    : new Color("#59595E");
+  const dyn = (lightHex, darkHex) =>
+    typeof Color !== "undefined" && Color.dynamic
+      ? Color.dynamic(new Color(lightHex), new Color(darkHex))
+      : new Color(lightHex);
 
-  const headerRow = new UITableRow();
-  headerRow.isHeader = true;
-  headerRow.height = 76;
-  const symImg = sfSymbolImage(isOk ? "checkmark.circle.fill" : isErr ? "exclamationmark.triangle.fill" : "clock.fill", 24);
-  if (symImg) {
-    const iconCell = headerRow.addImage(symImg);
-    iconCell.widthWeight = 14;
-  }
-  const headText = headerRow.addText(cleanTitle, String(body || ""));
-  headText.widthWeight = 86;
-  headText.titleFont = Font.boldSystemFont(18);
-  headText.subtitleFont = Font.systemFont(13);
-  headText.titleColor = isOk ? accent : isErr ? danger : undefined;
-  headText.subtitleColor = muted;
-  table.addRow(headerRow);
+  const accent = dyn("#0F5C3A", "#34D399");
+  const ink = dyn("#1D1D1F", "#F5F5F7");
+  const muted = dyn("#5A5A5F", "#A1A1A6");
+  const warn = dyn("#9A5700", "#FBBF24");
+  const danger = dyn("#B91C1C", "#F87171");
+  const okTintBg = dyn("#E8F5EE", "#123022");
+  const errTintBg = dyn("#FDECEC", "#331717");
+  const segBg = dyn("#F5F5F7", "#1C1C1E");
 
-  if (classes.length === 0) {
-    const emptyRow = new UITableRow();
-    emptyRow.height = 54;
-    const cell = emptyRow.addText("No classes scheduled today.");
-    cell.titleFont = Font.systemFont(15);
-    cell.titleColor = muted;
-    table.addRow(emptyRow);
-  } else {
-    for (const c of classes) {
-      const row = new UITableRow();
-      row.height = 60;
-      const courseTitle = `${c.courseCode || ""} ${c.courseName || "Class"}`.trim();
-      const timeRange = `${c.startClassTime || "--:--"}–${c.endClassTime || "--:--"}`;
-      const room = c.roomName || c.roomNumber || "Campus";
-      const mainCell = row.addText(courseTitle, `${timeRange} · ${room}`);
-      mainCell.widthWeight = 72;
-      mainCell.titleFont = Font.semiboldSystemFont(15);
-      mainCell.subtitleFont = Font.systemFont(12);
-      mainCell.subtitleColor = muted;
+  const dayCache = { today: classes };
+  let activeDay = "today";
 
-      const signed = isSignedIn(c);
-      const open = isOpenForStudent(c);
-      const badge = signed ? "Signed In" : open ? "Open" : getStatusCode(c) === "2" ? "N/A" : "Not Open";
-      const badgeCell = row.addText(badge);
-      badgeCell.widthWeight = 28;
-      badgeCell.rightAligned();
-      badgeCell.titleFont = Font.semiboldSystemFont(13);
-      badgeCell.titleColor = signed ? accent : open ? danger : muted;
-      table.addRow(row);
+  const rebuild = () => {
+    table.removeAllRows();
+
+    // Unified Apple Header Row (icon + title + Wi-Fi / account subtitle)
+    const headerRow = new UITableRow();
+    headerRow.isHeader = true;
+    headerRow.height = 82;
+    if (isOk) headerRow.backgroundColor = okTintBg;
+    else if (isErr) headerRow.backgroundColor = errTintBg;
+
+    const symImg = sfSymbolImage(
+      isOk ? "checkmark.circle.fill" : isErr ? "exclamationmark.triangle.fill" : "calendar.circle.fill",
+      26
+    );
+    if (symImg) {
+      const iconCell = headerRow.addImage(symImg);
+      iconCell.widthWeight = 14;
     }
-  }
+    const metaParts = [];
+    if (wifiSsid) metaParts.push(`● ${wifiSsid}`);
+    if (username) metaParts.push(username);
+    metaParts.push(`v${SCRIPT_VERSION}`);
+    const subLine = body ? `${body}\n${metaParts.join(" · ")}` : metaParts.join(" · ");
+    const headText = headerRow.addText(cleanTitle, subLine);
+    headText.widthWeight = 86;
+    headText.titleFont = Font.boldSystemFont(18);
+    headText.subtitleFont = Font.systemFont(12);
+    headText.titleColor = isOk ? accent : isErr ? danger : ink;
+    headText.subtitleColor = muted;
+    table.addRow(headerRow);
 
-  if (offerWifiSettings && typeof Safari !== "undefined" && Safari.open) {
-    const wifiRow = new UITableRow();
-    wifiRow.height = 50;
-    wifiRow.dismissOnSelect = true;
-    const wifiCell = wifiRow.addText("Open Wi-Fi Settings");
-    wifiCell.titleFont = Font.semiboldSystemFont(15);
-    wifiCell.titleColor = accent;
-    wifiRow.onSelect = () => Safari.open("App-Prefs:WIFI");
-    table.addRow(wifiRow);
-  }
+    // Apple Day Switcher Row (Yesterday · Today · Tomorrow) when date loader is available
+    if (typeof loadDay === "function") {
+      const tabRow = new UITableRow();
+      tabRow.height = 46;
+      tabRow.backgroundColor = segBg;
+      const days = [
+        ["yesterday", "Yesterday"],
+        ["today", "Today"],
+        ["tomorrow", "Tomorrow"],
+      ];
+      for (const [key, label] of days) {
+        const isSel = activeDay === key;
+        const btn = tabRow.addButton(isSel ? `● ${label}` : label);
+        btn.centerAligned();
+        btn.widthWeight = 33;
+        btn.onTap = async () => {
+          if (activeDay === key) return;
+          activeDay = key;
+          if (!dayCache[key]) {
+            try {
+              dayCache[key] = await loadDay(key);
+            } catch {
+              dayCache[key] = [];
+            }
+          }
+          rebuild();
+          table.reload();
+        };
+      }
+      table.addRow(tabRow);
+    }
 
-  if (typeof onSwitchAccount === "function") {
-    const acctRow = new UITableRow();
-    acctRow.height = 50;
-    acctRow.dismissOnSelect = true;
-    const acctCell = acctRow.addText("Switch Account");
-    acctCell.titleFont = Font.systemFont(15);
-    acctCell.titleColor = muted;
-    acctRow.onSelect = () => { onSwitchAccount(); };
-    table.addRow(acctRow);
-  }
+    const activeClasses = Array.isArray(dayCache[activeDay]) ? dayCache[activeDay] : [];
+    if (activeClasses.length === 0) {
+      const emptyRow = new UITableRow();
+      emptyRow.height = 56;
+      const label = activeDay === "today" ? "No classes scheduled today." : `No classes scheduled ${activeDay}.`;
+      const cell = emptyRow.addText(label);
+      cell.titleFont = Font.systemFont(15);
+      cell.titleColor = muted;
+      table.addRow(emptyRow);
+    } else {
+      for (const c of activeClasses) {
+        const row = new UITableRow();
+        row.height = 64;
+        const courseTitle = `${c.courseCode || ""} ${c.courseName || "Class"}`.trim();
+        const timeRange = `${c.startClassTime || "--:--"} – ${c.endClassTime || "--:--"}`;
+        const room = c.roomName || c.roomNumber || "Campus";
+        const mainCell = row.addText(courseTitle, `${timeRange}  ·  ${room}`);
+        mainCell.widthWeight = 72;
+        mainCell.titleFont = Font.semiboldSystemFont(15);
+        mainCell.subtitleFont = Font.systemFont(12);
+        mainCell.titleColor = ink;
+        mainCell.subtitleColor = muted;
 
+        const signed = isSignedIn(c);
+        const open = isOpenForStudent(c);
+        const badge = signed
+          ? "Signed In"
+          : open
+          ? "Open"
+          : getStatusCode(c) === "2"
+          ? "N/A"
+          : activeDay === "tomorrow"
+          ? "Upcoming"
+          : activeDay === "yesterday"
+          ? "Past"
+          : "Not Open";
+        const badgeCell = row.addText(badge);
+        badgeCell.widthWeight = 28;
+        badgeCell.rightAligned();
+        badgeCell.titleFont = Font.semiboldSystemFont(13);
+        badgeCell.titleColor = signed ? accent : open ? warn : muted;
+        table.addRow(row);
+      }
+    }
+
+    if (offerWifiSettings && typeof Safari !== "undefined" && Safari.open) {
+      const wifiRow = new UITableRow();
+      wifiRow.height = 52;
+      wifiRow.dismissOnSelect = true;
+      const wifiCell = wifiRow.addText("Open Wi-Fi Settings");
+      wifiCell.titleFont = Font.semiboldSystemFont(15);
+      wifiCell.titleColor = accent;
+      wifiRow.onSelect = () => Safari.open("App-Prefs:WIFI");
+      table.addRow(wifiRow);
+    }
+
+    if (typeof Safari !== "undefined" && Safari.open) {
+      const homeRow = new UITableRow();
+      homeRow.height = 52;
+      homeRow.dismissOnSelect = true;
+      const homeCell = homeRow.addText("Add Home Screen Icon", "Opens Safari → Share → Add to Home Screen");
+      homeCell.titleFont = Font.semiboldSystemFont(15);
+      homeCell.subtitleFont = Font.systemFont(12);
+      homeCell.titleColor = accent;
+      homeCell.subtitleColor = muted;
+      homeRow.onSelect = () => Safari.open("https://xmum-att.vercel.app/run");
+      table.addRow(homeRow);
+    }
+
+    if (typeof onSwitchAccount === "function") {
+      const acctRow = new UITableRow();
+      acctRow.height = 52;
+      acctRow.dismissOnSelect = true;
+      const acctCell = acctRow.addText("Switch Account");
+      acctCell.titleFont = Font.systemFont(15);
+      acctCell.titleColor = muted;
+      acctRow.onSelect = () => { onSwitchAccount(); };
+      table.addRow(acctRow);
+    }
+  };
+
+  rebuild();
   await table.present(false);
   return true;
 }
 
-async function notifyAndOutput(title, body, interactive, { offerWifiSettings = false, classes = null, onSwitchAccount = null } = {}) {
+async function notifyAndOutput(
+  title,
+  body,
+  interactive,
+  { offerWifiSettings = false, classes = null, onSwitchAccount = null, wifiSsid = "", username = "", loadDay = null } = {}
+) {
   const n = new Notification();
   n.title = title;
   n.body = body;
@@ -1547,7 +1657,14 @@ async function notifyAndOutput(title, body, interactive, { offerWifiSettings = f
     Script.setShortcutOutput(`${title}: ${body}`);
   }
   if (interactive) {
-    const shownSheet = await presentIosSheet(title, body, { classes, offerWifiSettings, onSwitchAccount }).catch(() => false);
+    const shownSheet = await presentIosSheet(title, body, {
+      classes,
+      offerWifiSettings,
+      onSwitchAccount,
+      wifiSsid,
+      username,
+      loadDay,
+    }).catch(() => false);
     if (!shownSheet) {
       const a = new Alert();
       a.title = title;
@@ -1655,6 +1772,21 @@ async function executeAttendanceFlow(opts, deps) {
       return { outcome: "hud", apMatch, output: `${title}: ${body}` };
     }
 
+    const loadDay =
+      typeof deps.fetchClassesForDate === "function"
+        ? async (dayKey) => {
+            const todayISO = getMytParts(nowDate()).dateISO;
+            const delta = dayKey === "yesterday" ? -1 : dayKey === "tomorrow" ? 1 : 0;
+            return deps.fetchClassesForDate(session, semesterId, offsetDateISO(todayISO, delta));
+          }
+        : null;
+    const sheetMeta = {
+      onSwitchAccount: deps.onSwitchAccount,
+      wifiSsid: wifi.ssid || "",
+      username: creds.username || "",
+      loadDay,
+    };
+
     if (open.length === 0) {
       const { timeHHMM } = getMytParts(nowDate());
       const activeSigned = classes.find((c) => isClassActiveNow(c, timeHHMM) && isSignedIn(c));
@@ -1663,14 +1795,14 @@ async function executeAttendanceFlow(opts, deps) {
         const hudMatch = hudEnabled && hasWifiInfo ? await checkRoomApMatch(activeSigned.roomName || "", wifi, apDeps).catch(() => null) : null;
         const label = `${activeSigned.courseCode || ""} ${activeSigned.courseName || ""}`.trim();
         const body = withHudLine(`Already signed in: ${label}`, hudMatch, activeSigned.roomName || "");
-        await notify("XMUM Attendance ✅", body, interactive, { classes, onSwitchAccount: deps.onSwitchAccount });
+        await notify("XMUM Attendance ✅", body, interactive, { classes, ...sheetMeta });
         return { outcome: "already_signed_in", classes, output: `XMUM Attendance ✅: ${body}` };
       }
       const nextCls = classes.find((c) => String(c.endClassTime || "") >= timeHHMM) || classes[0] || null;
       const nextRoom = (nextCls && nextCls.roomName) || "";
       const hudMatch = hudEnabled && hasWifiInfo ? await checkRoomApMatch(nextRoom, wifi, apDeps).catch(() => null) : null;
       const body = withHudLine("No open attendance slot right now.", hudMatch, nextRoom);
-      await notify("XMUM Attendance", body, interactive, { classes, onSwitchAccount: deps.onSwitchAccount });
+      await notify("XMUM Attendance", body, interactive, { classes, ...sheetMeta });
       return { outcome: "no_open_class", classes, output: `XMUM Attendance: ${body}` };
     }
 
@@ -1740,7 +1872,7 @@ async function executeAttendanceFlow(opts, deps) {
       const okMatch = apMatch && apMatch.matched ? apMatch : { status: "matched", matched: true, roomName: cls.roomName || "" };
       const body = withHudLine(`Signed in: ${courseLabel} (${roomLabel})`, okMatch, roomLabel);
       const finalList = refreshedList.length > 0 ? refreshedList : classes;
-      await notify("XMUM Attendance ✅", body, interactive, { classes: finalList, onSwitchAccount: deps.onSwitchAccount });
+      await notify("XMUM Attendance ✅", body, interactive, { classes: finalList, ...sheetMeta });
       return { outcome: "signed_in", apMatch, classes: finalList, output: `XMUM Attendance ✅: ${body}` };
     }
 
@@ -1859,6 +1991,7 @@ async function runScriptable() {
     loginCas: loginCasScriptable,
     fetchSemester: fetchSemesterId,
     fetchClasses: fetchTodayClasses,
+    fetchClassesForDate,
     submitAttendance: (session, payload) =>
       acadApi(session, "/mobile/api/jwxt-ktkq/mobile/attendanceStudent/updateStuAttendance", "POST", payload),
     promptPin: async (courseLabel) => {

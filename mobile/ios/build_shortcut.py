@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Generate (and optionally sign on macOS) the 1-tap XMUM Attendance Apple Shortcut.
+"""Generate (and optionally sign on macOS) the all-in-one 1-tap XMUM Attendance Apple Shortcut.
 
-The generated Shortcut runs a compact 3-pass loop:
-  1. Reads current Wi-Fi SSID, BSSID, and RSSI.
-  2. Passes {attempt, maxAttempts, ssid, bssid, rssi} to Scriptable ("XMUM Attendance").
-  3. If Scriptable returns "REFRESH_WIFI", toggles Wi-Fi Off -> On, waits for Student Wi-Fi,
+The generated Shortcut is completely self-installing (no second setup Shortcut needed):
+  1. Checks if Scriptable already has "XMUM Attendance.js" + saved iOS Keychain login.
+     - First run: downloads "XMUM Attendance.js" silently and opens it in Scriptable once
+       so the user saves their Student ID & CAS password locally in iOS Keychain.
+     - Normal runs: local check completes immediately with zero network calls.
+  2. Reads current Wi-Fi SSID, BSSID, and RSSI.
+  3. Passes {attempt, maxAttempts, ssid, bssid, rssi} to Scriptable ("XMUM Attendance").
+  4. If Scriptable returns "REFRESH_WIFI", toggles Wi-Fi Off -> On, waits for Student Wi-Fi,
      and loops back so Scriptable RECHECKS the classroom Room-AP before checking in.
-  4. Otherwise stops immediately (0 wasted loops when already matched / already signed in / no open class).
+  5. Otherwise stops immediately (0 wasted loops when already matched / already signed in / no open class).
 """
 from __future__ import annotations
 
@@ -45,6 +49,13 @@ _STUDENT_IF_GROUP = "7A2E0101-4B8F-4A10-9C21-000000000013"
 _STUDENT_IF_END = "7A2E0101-4B8F-4A10-9C21-000000000014"
 _SCRIPT_TEXT_UUID = "7A2E0101-4B8F-4A10-9C21-000000000015"
 _POLL_SSID_TEXT_UUID = "7A2E0101-4B8F-4A10-9C21-000000000016"
+_BOOTSTRAP_UUID = "7A2E0101-4B8F-4A10-9C21-000000000017"
+_BOOTSTRAP_TEXT_UUID = "7A2E0101-4B8F-4A10-9C21-000000000018"
+_SETUP_IF_GROUP = "7A2E0101-4B8F-4A10-9C21-000000000019"
+_SETUP_IF_END = "7A2E0101-4B8F-4A10-9C21-000000000020"
+_SETUP_URL_UUID = "7A2E0101-4B8F-4A10-9C21-000000000021"
+_ERR_IF_GROUP = "7A2E0101-4B8F-4A10-9C21-000000000022"
+_ERR_IF_END = "7A2E0101-4B8F-4A10-9C21-000000000023"
 
 
 def _text_token_string(text: str, attachments: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
@@ -140,7 +151,125 @@ def build_shortcut_dict(
         ),
     ]
 
+    encoded_script = script_name.replace(" ", "%20")
+    bootstrap_js = (
+        f'const url = "{RAW_SCRIPT_URL}";\n'
+        "let fm;\n"
+        "try {\n"
+        "  fm = FileManager.iCloud();\n"
+        "  fm.documentsDirectory();\n"
+        "} catch {\n"
+        "  fm = FileManager.local();\n"
+        "}\n"
+        f'const target = fm.joinPath(fm.documentsDirectory(), "{script_name}.js");\n'
+        "let installedNow = false;\n"
+        "if (!fm.fileExists(target)) {\n"
+        "  try {\n"
+        "    const req = new Request(url);\n"
+        "    req.timeoutInterval = 15;\n"
+        "    const code = await req.loadString();\n"
+        '    if (!code || !code.startsWith("// Variables used by Scriptable.")) {\n'
+        '      throw new Error("invalid");\n'
+        "    }\n"
+        "    fm.writeString(target, code);\n"
+        "    installedNow = true;\n"
+        "  } catch {\n"
+        "    const n = new Notification();\n"
+        '    n.title = "XMUM Attendance";\n'
+        '    n.body = "Could not download script. Check your internet connection and tap again.";\n'
+        "    await n.schedule().catch(() => {});\n"
+        '    Script.setShortcutOutput("ERR_NET");\n'
+        "    Script.complete();\n"
+        "    return;\n"
+        "  }\n"
+        "}\n"
+        'const hasCreds = Keychain.contains("xmum_att_user") && Keychain.contains("xmum_att_pass");\n'
+        'Script.setShortcutOutput(installedNow || !hasCreds ? "NEED_LOGIN" : "READY");\n'
+        "Script.complete();\n"
+    )
+
     actions: List[Dict[str, Any]] = [
+        # Step 0: Self-install XMUM Attendance.js on first run; instant local check on subsequent runs
+        {
+            "WFWorkflowActionIdentifier": "dk.simonbs.Scriptable.RunScriptInlineIntent",
+            "WFWorkflowActionParameters": {
+                "UUID": _BOOTSTRAP_UUID,
+                "ShowWhenRun": False,
+                "parameter": [],
+                "runInApp": False,
+                "script": bootstrap_js,
+            },
+        },
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.detect.text",
+            "WFWorkflowActionParameters": {
+                "UUID": _BOOTSTRAP_TEXT_UUID,
+                "WFInput": _action_output_attachment(_BOOTSTRAP_UUID, "Output"),
+            },
+        },
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
+            "WFWorkflowActionParameters": {
+                "GroupingIdentifier": _SETUP_IF_GROUP,
+                "WFControlFlowMode": 0,
+                "WFCondition": 99,
+                "WFConditionalActionString": "NEED_LOGIN",
+                "WFInput": {
+                    "Type": "Variable",
+                    "Variable": _action_output_attachment(_BOOTSTRAP_TEXT_UUID, "Text"),
+                },
+            },
+        },
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.url",
+            "WFWorkflowActionParameters": {
+                "UUID": _SETUP_URL_UUID,
+                "WFURLActionURL": f"scriptable:///run/{encoded_script}",
+            },
+        },
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.openurl",
+            "WFWorkflowActionParameters": {
+                "WFInput": _action_output_attachment(_SETUP_URL_UUID, "URL"),
+            },
+        },
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.exit",
+            "WFWorkflowActionParameters": {},
+        },
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
+            "WFWorkflowActionParameters": {
+                "GroupingIdentifier": _SETUP_IF_GROUP,
+                "WFControlFlowMode": 2,
+                "UUID": _SETUP_IF_END,
+            },
+        },
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
+            "WFWorkflowActionParameters": {
+                "GroupingIdentifier": _ERR_IF_GROUP,
+                "WFControlFlowMode": 0,
+                "WFCondition": 99,
+                "WFConditionalActionString": "ERR_NET",
+                "WFInput": {
+                    "Type": "Variable",
+                    "Variable": _action_output_attachment(_BOOTSTRAP_TEXT_UUID, "Text"),
+                },
+            },
+        },
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.exit",
+            "WFWorkflowActionParameters": {},
+        },
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
+            "WFWorkflowActionParameters": {
+                "GroupingIdentifier": _ERR_IF_GROUP,
+                "WFControlFlowMode": 2,
+                "UUID": _ERR_IF_END,
+            },
+        },
         # Repeat N times (Attempt 1 checks Room AP; Attempt 2+ rechecks Room AP after Wi-Fi refresh)
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.repeat.count",

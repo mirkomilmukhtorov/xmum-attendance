@@ -2480,18 +2480,19 @@ def run_gui(args: argparse.Namespace) -> int:
         else:
             ent_user.entry.focus_set()
 
-    # Native macOS keyboard shortcuts (Apple Craft macOS ergonomics)
-    if sys.platform == "darwin":
-        try:
-            root.bind("<Command-r>", lambda _e: show_status_screen())
-            root.bind("<Command-1>", lambda _e: show_schedule_date("yesterday"))
-            root.bind("<Command-2>", lambda _e: show_schedule_date("today"))
-            root.bind("<Command-3>", lambda _e: show_schedule_date("tomorrow"))
+    # Native macOS & Windows keyboard shortcuts (Apple Craft desktop ergonomics)
+    try:
+        mod = "Command" if sys.platform == "darwin" else "Control"
+        root.bind(f"<{mod}-r>", lambda _e: show_status_screen())
+        root.bind(f"<{mod}-1>", lambda _e: show_schedule_date("yesterday"))
+        root.bind(f"<{mod}-2>", lambda _e: show_schedule_date("today"))
+        root.bind(f"<{mod}-3>", lambda _e: show_schedule_date("tomorrow"))
+        root.bind(f"<{mod}-w>", lambda _e: on_quit())
+        if sys.platform == "darwin":
             root.bind("<Command-comma>", lambda _e: request_switch_account())
-            root.bind("<Command-w>", lambda _e: on_quit())
             root.bind("<Command-q>", lambda _e: on_quit())
-        except Exception:
-            pass
+    except Exception:
+        pass
 
     # Non-blocking background update check + daily anonymous install heartbeat + live header Wi-Fi chip
     def check_updates_bg() -> None:

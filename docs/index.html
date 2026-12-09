@@ -1440,8 +1440,8 @@
           <h2 class="band-heading">Set up on iPhone.</h2>
           <ol class="step-grid">
             <li><p class="step-title">Get Scriptable</p><p class="step-line">Install free from the App Store and open once.</p></li>
-            <li><p class="step-title">Run Installer</p><p class="step-line">Saves login and opens Add Shortcut automatically.</p></li>
-            <li><p class="step-title">Add Home Icon</p><p class="step-line">Settings → Profile Downloaded → Install.</p></li>
+            <li><p class="step-title">Add Shortcut</p><p class="step-line">One shortcut installs everything and saves your login.</p></li>
+            <li><p class="step-title">Add Home Icon</p><p class="step-line">Safari → Allow → Settings → Profile Downloaded.</p></li>
           </ol>
           <div class="steps-foot">
             <button class="apple-link" type="button" data-open-sheet="ios-setup">
@@ -1788,11 +1788,11 @@
           external: true
         },
         {
-          id: "installer",
-          title: "2. Run Installer",
-          sub: "Saves login and adds XMUM Attendance",
-          action: "Install",
-          href: "https://xmum-att.vercel.app/dl/Install%20XMUM%20Attendance.shortcut",
+          id: "shortcut",
+          title: "2. Add Shortcut",
+          sub: "One shortcut installs everything and checks you in",
+          action: "Add",
+          href: "https://xmum-att.vercel.app/dl/XMUM%20Attendance.shortcut",
           external: false
         },
         {
@@ -1851,7 +1851,7 @@
         html +=
           '</ul>' +
           '<div class="sheet-subfoot">' +
-            '<a href="https://xmum-att.vercel.app/dl/XMUM%20Attendance.shortcut">Re-add check-in Shortcut only ›</a>' +
+            '<a href="https://xmum-att.vercel.app/run">Or use Safari Share → Add to Home Screen ›</a>' +
             (done.length > 0 ? '<button type="button" class="sheet-copy" id="ios-reset-steps">Reset</button>' : '') +
           '</div>';
 
