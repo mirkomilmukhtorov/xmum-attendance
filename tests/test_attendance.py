@@ -2401,7 +2401,7 @@ const expectedRsa = process.argv[2];
             item["WFKey"]["Value"]["string"]
             for item in dict_act["WFWorkflowActionParameters"]["WFItems"]["Value"]["WFDictionaryFieldValueItems"]
         ]
-        self.assertEqual(keys, ["attempt", "maxAttempts", "ssid", "bssid", "rssi"])
+        self.assertEqual(keys, ["attempt", "maxAttempts", "ssid", "bssid", "rssi", "shortcutNotifies"])
 
         run_act = next(
             a for a in actions if a["WFWorkflowActionIdentifier"] == "dk.simonbs.Scriptable.ParameterizedRunScriptIntent"
@@ -2421,18 +2421,21 @@ const expectedRsa = process.argv[2];
             for a in actions
             if a["WFWorkflowActionIdentifier"] == "is.workflow.actions.detect.text"
         }
-        self.assertEqual(len(detect_uuids), 3)
+        self.assertEqual(len(detect_uuids), 4)
         cond_starts = [
             a["WFWorkflowActionParameters"]
             for a in actions
             if a["WFWorkflowActionIdentifier"] == "is.workflow.actions.conditional"
             and a["WFWorkflowActionParameters"].get("WFControlFlowMode") == 0
         ]
-        self.assertEqual(len(cond_starts), 4)
+        self.assertEqual(len(cond_starts), 5)
         for cp in cond_starts:
             self.assertIn(cp["WFInput"]["Variable"]["Value"]["OutputUUID"], detect_uuids)
             self.assertIn(cp["WFCondition"], (99, 999))
             self.assertTrue(cp["WFConditionalActionString"])
+
+        self.assertTrue(any(a["WFWorkflowActionIdentifier"] == "is.workflow.actions.notification" for a in actions))
+        self.assertTrue(any(a["WFWorkflowActionIdentifier"] == "is.workflow.actions.returntohomescreen" for a in actions))
 
         wifi_sets = [
             a["WFWorkflowActionParameters"]

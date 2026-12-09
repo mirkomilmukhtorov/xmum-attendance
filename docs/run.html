@@ -79,13 +79,13 @@
     <img src="icon.png" alt="XMUM Attendance" width="92" height="92" />
     <h1>XMUM Attendance</h1>
     <p id="msg">Opening check-in shortcut…</p>
-    <a class="cta" id="launch" href="shortcuts://run-shortcut?name=XMUM%20Attendance">Check In Now</a>
+    <a class="cta" id="launch" href="shortcuts://run-shortcut?name=XMUM%20Attendance&amp;input=text&amp;text=home">Check In Now</a>
     <a class="back" href="https://xmum-att.vercel.app/dl/XMUM%20Attendance.shortcut">Add Shortcut if missing ›</a>
     <a class="back" href="/">Setup &amp; Downloads</a>
   </main>
   <script>
     (function () {
-      var target = "shortcuts://run-shortcut?name=XMUM%20Attendance";
+      var target = "shortcuts://run-shortcut?name=XMUM%20Attendance&input=text&text=home";
       var msg = document.getElementById("msg");
       function setReady() {
         if (msg) msg.textContent = "Tap below to run check-in.";

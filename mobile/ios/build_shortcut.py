@@ -56,6 +56,9 @@ _SETUP_IF_END = "7A2E0101-4B8F-4A10-9C21-000000000020"
 _SETUP_URL_UUID = "7A2E0101-4B8F-4A10-9C21-000000000021"
 _ERR_IF_GROUP = "7A2E0101-4B8F-4A10-9C21-000000000022"
 _ERR_IF_END = "7A2E0101-4B8F-4A10-9C21-000000000023"
+_INPUT_TEXT_UUID = "7A2E0101-4B8F-4A10-9C21-000000000024"
+_HOME_IF_GROUP = "7A2E0101-4B8F-4A10-9C21-000000000025"
+_HOME_IF_END = "7A2E0101-4B8F-4A10-9C21-000000000026"
 
 
 def _text_token_string(text: str, attachments: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
@@ -149,6 +152,7 @@ def build_shortcut_dict(
                 {"{0, 1}": {"Type": "ActionOutput", "OutputName": "Network Details", "OutputUUID": _RSSI_UUID}},
             ),
         ),
+        _dict_text_item("shortcutNotifies", _text_token_string("1")),
     ]
 
     encoded_script = script_name.replace(" ", "%20")
@@ -395,12 +399,58 @@ def build_shortcut_dict(
             "WFWorkflowActionIdentifier": "is.workflow.actions.delay",
             "WFWorkflowActionParameters": {"WFDelayTime": 2},
         },
-        # Otherwise -> stop immediately (signed in / already signed in / no open class / error)
+        # Otherwise -> show guaranteed native notification, return to Home Screen if launched from Home icon, then stop
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
             "WFWorkflowActionParameters": {
                 "GroupingIdentifier": _REFRESH_IF_GROUP,
                 "WFControlFlowMode": 1,
+            },
+        },
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.notification",
+            "WFWorkflowActionParameters": {
+                "WFNotificationActionTitle": script_name,
+                "WFNotificationActionBody": _text_token_string(
+                    "\ufffc",
+                    {"{0, 1}": {"Type": "ActionOutput", "OutputName": "Text", "OutputUUID": _SCRIPT_TEXT_UUID}},
+                ),
+                "WFNotificationActionSound": False,
+            },
+        },
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.detect.text",
+            "WFWorkflowActionParameters": {
+                "UUID": _INPUT_TEXT_UUID,
+                "WFInput": {
+                    "Value": {"Type": "ExtensionInput"},
+                    "WFSerializationType": "WFTextTokenAttachment",
+                },
+            },
+        },
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
+            "WFWorkflowActionParameters": {
+                "GroupingIdentifier": _HOME_IF_GROUP,
+                "WFControlFlowMode": 0,
+                "WFCondition": 99,
+                "WFConditionalActionString": "home",
+                "WFInput": {
+                    "Type": "Variable",
+                    "Variable": _action_output_attachment(_INPUT_TEXT_UUID, "Text"),
+                },
+            },
+        },
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.returntohomescreen",
+            "WFWorkflowActionParameters": {},
+        },
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
+            "WFWorkflowActionParameters": {
+                "GroupingIdentifier": _HOME_IF_GROUP,
+                "WFControlFlowMode": 2,
+                "UUID": _HOME_IF_END,
             },
         },
         {
@@ -429,7 +479,7 @@ def build_shortcut_dict(
         "WFWorkflowActions": actions,
         "WFWorkflowClientVersion": "2605.0.5",
         "WFWorkflowHasOutputFallback": False,
-        "WFWorkflowHasShortcutInputVariables": False,
+        "WFWorkflowHasShortcutInputVariables": True,
         "WFWorkflowIcon": _workflow_icon_dict(),
         "WFWorkflowImportQuestions": [],
         "WFWorkflowInputContentItemClasses": [
@@ -522,7 +572,7 @@ def build_setup_shortcut_dict(
         ],
         "WFWorkflowClientVersion": "2605.0.5",
         "WFWorkflowHasOutputFallback": False,
-        "WFWorkflowHasShortcutInputVariables": False,
+        "WFWorkflowHasShortcutInputVariables": True,
         "WFWorkflowIcon": _workflow_icon_dict(),
         "WFWorkflowImportQuestions": [],
         "WFWorkflowInputContentItemClasses": ["WFStringContentItem", "WFURLContentItem"],

@@ -590,6 +590,7 @@ function parseShortcutParam(raw) {
     signalPct: null,
     syncAp: true,
     showAp: false,
+    shortcutNotifies: false,
     hudToggle: "",
     registryUrl: AP_REGISTRY_URL,
   };
@@ -658,6 +659,7 @@ function parseShortcutParam(raw) {
   base.band = inferWifiBand(pick("band"), pick("channel", "channelnumber", "channel number"), base.ssid);
   base.syncAp = parseBoolOption(pick("syncap", "sync_ap", "sync"), true);
   base.showAp = parseBoolOption(pick("showap", "show_ap", "hud", "aphud", "ap_hud"), false);
+  base.shortcutNotifies = parseBoolOption(pick("shortcutnotifies", "shortcut_notifies"), false);
   const customUrl = String(pick("registryurl", "registry_url") || "").trim().replace(/\/+$/, "");
   if (customUrl && /^https?:\/\//i.test(customUrl)) base.registryUrl = customUrl;
 
@@ -1646,15 +1648,25 @@ async function notifyAndOutput(
   title,
   body,
   interactive,
-  { offerWifiSettings = false, classes = null, onSwitchAccount = null, wifiSsid = "", username = "", loadDay = null } = {}
+  {
+    offerWifiSettings = false,
+    classes = null,
+    onSwitchAccount = null,
+    wifiSsid = "",
+    username = "",
+    loadDay = null,
+    skipLocalNotification = false,
+  } = {}
 ) {
-  const n = new Notification();
-  n.title = title;
-  n.body = body;
-  await n.schedule().catch(() => {});
+  if (!skipLocalNotification) {
+    const n = new Notification();
+    n.title = title;
+    n.body = body;
+    await n.schedule().catch(() => {});
+  }
 
   if (typeof Script !== "undefined" && Script.setShortcutOutput) {
-    Script.setShortcutOutput(`${title}: ${body}`);
+    Script.setShortcutOutput(skipLocalNotification ? String(body || title) : `${title}: ${body}`);
   }
   if (interactive) {
     const shownSheet = await presentIosSheet(title, body, {
@@ -2017,7 +2029,11 @@ async function runScriptable() {
     onSwitchAccount: () => {
       promptCredentials(creds.username).catch(() => {});
     },
-    notify: notifyAndOutput,
+    notify: (title, body, isInteractive, extra = {}) =>
+      notifyAndOutput(title, body, isInteractive, {
+        ...extra,
+        skipLocalNotification: !isInteractive && Boolean(opts.shortcutNotifies),
+      }),
     setShortcutOutput,
     loadCache: () => apCache.load(),
     saveCache: (data) => apCache.save(data),
