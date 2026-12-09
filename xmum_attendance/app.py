@@ -15,7 +15,7 @@ from . import __version__
 from .background import (
     acquire_watch_lock,
     disable_background_watch,
-    enable_background_watch,
+    is_background_watch_installed,
     release_watch_lock,
 )
 from .client import (
@@ -962,7 +962,7 @@ def run_gui(args: argparse.Namespace) -> int:
     schedule_cache: Dict[str, Dict[str, Any]] = {}
     last_today_result: Dict[str, Any] = {}
     active_progress: List[SmoothProgressBar] = []
-    bg_watch_ensured: List[bool] = [False]
+    bg_watch_cleaned: List[bool] = [False]
     active_req_id: List[int] = [0]
     auth_error_user_ref: List[str] = [""]
     tray_ref: List[Optional[MacStatusTray]] = [None]
@@ -981,14 +981,12 @@ def run_gui(args: argparse.Namespace) -> int:
         root.attributes("-topmost", True)
         root.after(200, lambda: root.attributes("-topmost", False) if root.winfo_exists() else None)
 
-    def ensure_background_watch_once() -> None:
-        if bg_watch_ensured[0]:
+    def cleanup_legacy_background_watch_once() -> None:
+        if bg_watch_cleaned[0]:
             return
-        u_chk, p_chk = load_credentials()
-        if not u_chk or not p_chk:
-            return
-        bg_watch_ensured[0] = True
-        threading.Thread(target=enable_background_watch, daemon=True).start()
+        bg_watch_cleaned[0] = True
+        if is_background_watch_installed():
+            threading.Thread(target=disable_background_watch, daemon=True).start()
 
     def on_quit() -> None:
         stop_inproc_watcher()
@@ -1113,16 +1111,12 @@ def run_gui(args: argparse.Namespace) -> int:
         u, p = load_credentials()
         if not u or not p:
             return
-        ensure_background_watch_once()
 
         def on_open(newly_opened: List[Dict[str, Any]], all_classes: List[Dict[str, Any]]) -> None:
             if newly_opened and root.winfo_exists():
                 root.after(0, lambda c=newly_opened[0], a=all_classes: (restore_window(), show_open_alert(c, a)))
 
-        # Avoid duplicate macOS notification banners when the LaunchAgent daemon is also running.
-        from .background import is_background_watch_installed
-        notify_handler = (lambda _t, _m: True) if is_background_watch_installed() else send_notification
-        w = AttendanceWatcher(u, p, on_open_classes=on_open, notify_fn=notify_handler)
+        w = AttendanceWatcher(u, p, on_open_classes=on_open, notify_fn=send_notification)
         watcher_ref[0] = w
         w.start()
 
@@ -1450,8 +1444,6 @@ def run_gui(args: argparse.Namespace) -> int:
                     sem_ref[0] = None
                     schedule_cache.clear()
                     last_today_result.clear()
-                    bg_watch_ensured[0] = False
-                    ensure_background_watch_once()
                     show_status_screen()
 
                 tk.Label(
@@ -1798,8 +1790,6 @@ def run_gui(args: argparse.Namespace) -> int:
                 err_var.set("Both Student ID and password are required.")
                 return
             save_credentials(u, p)
-            bg_watch_ensured[0] = False
-            ensure_background_watch_once()
             show_status_screen()
 
         ent_pass = StyledEntry(card, placeholder="Enter CAS password", is_password=True, on_submit=on_save)
@@ -1821,8 +1811,6 @@ def run_gui(args: argparse.Namespace) -> int:
 
             def use_saved(acct: str) -> None:
                 switch_saved_account(acct)
-                bg_watch_ensured[0] = False
-                ensure_background_watch_once()
                 show_status_screen()
 
             def edit_saved(acct: str) -> None:
@@ -1842,8 +1830,8 @@ def run_gui(args: argparse.Namespace) -> int:
                 remove_saved_account(acct)
                 if not list_saved_accounts():
                     stop_inproc_watcher()
-                    bg_watch_ensured[0] = False
-                    threading.Thread(target=disable_background_watch, daemon=True).start()
+                    if is_background_watch_installed():
+                        threading.Thread(target=disable_background_watch, daemon=True).start()
                 show_login_screen()
 
             for acct in saved_accounts[:3]:
@@ -1902,11 +1890,11 @@ def run_gui(args: argparse.Namespace) -> int:
 
     threading.Thread(target=check_updates_bg, daemon=True).start()
 
+    cleanup_legacy_background_watch_once()
     if args.reset:
         clear_credentials()
     u, p = load_credentials()
     if u and p:
-        ensure_background_watch_once()
         show_status_screen()
     else:
         show_login_screen()

@@ -1240,11 +1240,12 @@ class TestAttendance(unittest.TestCase):
         def styled_entries(root):
             return [w for w in walk_widgets(root) if hasattr(w, "get_value") and hasattr(w, "set_value")]
 
-        def run_gui_scenario(cred_store, checkin_fn, fetch_date_fn, driver_fn, askyesno_answers=None):
+        def run_gui_scenario(cred_store, checkin_fn, fetch_date_fn, driver_fn, askyesno_answers=None, *, bg_installed=False):
             created_roots = []
             tray_events = []
             confirm_prompts = []
             watcher_events = []
+            bg_events = []
             answers = list(askyesno_answers or [])
 
             class FakeTkLocal(FakeTk):
@@ -1264,12 +1265,13 @@ class TestAttendance(unittest.TestCase):
                     tray_events.append(("__destroyed__", None))
 
             class FakeWatcher:
-                def __init__(self, u, p, **_kw):
+                def __init__(self, u, p, **kw):
                     self.u = u
                     self.p = p
+                    self.notify_fn = kw.get("notify_fn")
 
                 def start(self):
-                    watcher_events.append(("start", self.u, self.p))
+                    watcher_events.append(("start", self.u, self.p, self.notify_fn))
 
                 def stop(self):
                     watcher_events.append(("stop", self.u, self.p))
@@ -1348,28 +1350,40 @@ class TestAttendance(unittest.TestCase):
                 watch=False,
             )
 
-            with mock.patch.dict(sys.modules, {"tkinter": fake_tk_mod, "tkinter.messagebox": fake_msg_mod}), \
-                 mock.patch("xmum_attendance.app.threading.Thread", SyncThread), \
-                 mock.patch("xmum_attendance.app.MacStatusTray", FakeTray), \
-                 mock.patch("xmum_attendance.app.AttendanceWatcher", FakeWatcher), \
-                 mock.patch("xmum_attendance.app.check_for_update", return_value=None), \
-                 mock.patch("xmum_attendance.app.enable_background_watch"), \
-                 mock.patch("xmum_attendance.app.disable_background_watch"), \
-                 mock.patch("xmum_attendance.app.load_prefs", return_value={"refresh_wifi": True, "watch_enabled": True, "sync_room_ap": True}), \
-                 mock.patch("xmum_attendance.app.save_prefs"), \
-                 mock.patch("xmum_attendance.app.ensure_campus_wifi", return_value={"already_on_campus": True, "on_campus": True}), \
-                 mock.patch("xmum_attendance.app.should_skip_wifi_refresh", return_value=(True, "On campus")), \
-                 mock.patch("xmum_attendance.app.report_verified_room_ap"), \
-                 mock.patch("xmum_attendance.app.load_credentials", side_effect=fake_load_creds), \
-                 mock.patch("xmum_attendance.app.save_credentials", side_effect=fake_save_creds), \
-                 mock.patch("xmum_attendance.app.list_saved_accounts", side_effect=fake_list_accounts), \
-                 mock.patch("xmum_attendance.app.switch_saved_account", side_effect=fake_switch), \
-                 mock.patch("xmum_attendance.app.remove_saved_account", side_effect=fake_remove), \
-                 mock.patch("xmum_attendance.app.clear_credentials", side_effect=fake_clear), \
-                 mock.patch("xmum_attendance.app.run_attendance_checkin", side_effect=checkin_fn), \
-                 mock.patch("xmum_attendance.app.fetch_classes_for_date", side_effect=fetch_date_fn):
+            import contextlib
+            patches = [
+                mock.patch.dict(sys.modules, {"tkinter": fake_tk_mod, "tkinter.messagebox": fake_msg_mod}),
+                mock.patch("xmum_attendance.app.threading.Thread", SyncThread),
+                mock.patch("xmum_attendance.app.MacStatusTray", FakeTray),
+                mock.patch("xmum_attendance.app.AttendanceWatcher", FakeWatcher),
+                mock.patch("xmum_attendance.app.check_for_update", return_value=None),
+                mock.patch("xmum_attendance.background.enable_background_watch", side_effect=lambda *a, **kw: bg_events.append("enable")),
+                mock.patch("xmum_attendance.app.is_background_watch_installed", return_value=bg_installed),
+                mock.patch("xmum_attendance.app.disable_background_watch", side_effect=lambda *a, **kw: bg_events.append("disable")),
+                mock.patch("xmum_attendance.app.load_prefs", return_value={"refresh_wifi": True, "watch_enabled": True, "sync_room_ap": True}),
+                mock.patch("xmum_attendance.app.save_prefs"),
+                mock.patch("xmum_attendance.app.ensure_campus_wifi", return_value={"already_on_campus": True, "on_campus": True}),
+                mock.patch("xmum_attendance.app.should_skip_wifi_refresh", return_value=(True, "On campus")),
+                mock.patch("xmum_attendance.app.report_verified_room_ap"),
+                mock.patch("xmum_attendance.app.load_credentials", side_effect=fake_load_creds),
+                mock.patch("xmum_attendance.app.save_credentials", side_effect=fake_save_creds),
+                mock.patch("xmum_attendance.app.list_saved_accounts", side_effect=fake_list_accounts),
+                mock.patch("xmum_attendance.app.switch_saved_account", side_effect=fake_switch),
+                mock.patch("xmum_attendance.app.remove_saved_account", side_effect=fake_remove),
+                mock.patch("xmum_attendance.app.clear_credentials", side_effect=fake_clear),
+                mock.patch("xmum_attendance.app.run_attendance_checkin", side_effect=checkin_fn),
+                mock.patch("xmum_attendance.app.fetch_classes_for_date", side_effect=fetch_date_fn),
+            ]
+            with contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
                 rc = run_gui(args)
             self.assertEqual(rc, 0)
+            self.assertNotIn("enable", bg_events)
+            if bg_installed:
+                self.assertEqual(bg_events, ["disable"])
+            else:
+                self.assertEqual(bg_events, [])
             return created_roots[0], tray_events, confirm_prompts, watcher_events
 
         # Scenario 1: PASSERROR -> inline Update Password & Retry -> success -> Yesterday/Tomorrow tabs -> Switch Account + Update
@@ -1471,11 +1485,13 @@ class TestAttendance(unittest.TestCase):
 
             click_button(root, "Close")
 
-        _, trays_1, confirms_1, watchers_1 = run_gui_scenario(store_1, checkin_1, fetch_date_1, driver_1, askyesno_answers=[True])
+        _, trays_1, confirms_1, watchers_1 = run_gui_scenario(store_1, checkin_1, fetch_date_1, driver_1, askyesno_answers=[True], bg_installed=True)
         self.assertEqual(len(confirms_1), 1)  # Asked only during normal Switch Account, not AuthError
         self.assertIn(("CAS Login Rejected", "exclamationmark.triangle"), trays_1)
-        self.assertIn(("start", "CST2309001", "good_pw"), watchers_1)
-        self.assertNotIn(("start", "CST2309001", "wrong_pw"), watchers_1)
+        from xmum_attendance.app import send_notification as app_send_notification
+        self.assertIn(("start", "CST2309001", "good_pw", app_send_notification), watchers_1)
+        self.assertNotIn(("start", "CST2309001", "wrong_pw", app_send_notification), watchers_1)
+        self.assertIn(("stop", "DSC2502221", "new_other_pw"), watchers_1)
 
         # Scenario 2: NOUSER -> Switch Account skips confirmation & prefills ID; PIN prompt & Tomorrow AuthError
         store_2 = {"active": "CST9999999", "accounts": {"CST9999999": "pw1"}}

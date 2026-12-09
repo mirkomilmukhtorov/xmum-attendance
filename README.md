@@ -18,7 +18,7 @@ This app runs **directly on your own laptop or phone** in the classroom:
 
 - **Auto-switches & refreshes Campus Wi-Fi (`Student` / `Student-5G`)** (Windows 10/11 & macOS, Per-Monitor HiDPI on Win 10/11) before signing in, dropping sticky corridor APs so your laptop locks onto the classroom AP once seated.
 - **Yesterday / Today / Tomorrow Schedule View:** Browse past attendance, today's live slots, and tomorrow's upcoming classes & rooms directly inside the app (or via `--date tomorrow`).
-- **True Background Alerts (On by Default):** Polls every 8 seconds only from **10 minutes before each class** until it ends (rolling seamlessly across back-to-back classes), sleeps deeply between classes (re-syncing the timetable hourly and overnight), and backs off when offline via a background macOS LaunchAgent / Windows startup task — firing a desktop notification even when the window is closed, without blindly auto-submitting from a corridor.
+- **In-App Open-Attendance Alerts (No Background Daemon):** While the app is open, polls every 8 seconds from **10 minutes before each class** until it ends (rolling seamlessly across back-to-back classes), sleeps deeply between classes, and fires a desktop notification without blindly auto-submitting from a corridor. Closing the app stops watching immediately with zero background processes left running.
 - **Saves your CAS login once** securely outside the app bundle (**Windows DPAPI** in `%APPDATA%\XMUM-Attendance\`, **macOS Keychain** via `security`, **iOS Keychain** on iPhone, `chmod 600` in `~/.xmum-attendance.env` on Android/Linux) — **100% preserved across every app update**.
 - **Signs in & verifies** that `acad.xmu.edu.my` actually recorded your attendance (with a PIN prompt if your lecturer sets one).
 
