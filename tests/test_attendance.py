@@ -2506,18 +2506,22 @@ const expectedRsa = process.argv[2];
             self.assertTrue(web_shortcut.is_file())
             self.assertTrue(web_shortcut.read_bytes().startswith(b"AEA1"))
 
-        import plistlib
+        import plistlib, struct
         clip_path = root / "docs" / "dl" / "XMUM Attendance.mobileconfig"
         self.assertTrue(clip_path.is_file())
         clip = plistlib.loads(clip_path.read_bytes())
         wc = clip["PayloadContent"][0]
-        self.assertEqual(wc["Label"], "XMUM Attendance")
+        self.assertEqual(wc["Label"], "Attendance")
         self.assertEqual(wc["URL"], "https://xmum-att.vercel.app/run")
         self.assertTrue(wc["FullScreen"])
         self.assertTrue(wc["Precomposed"])
         self.assertTrue(wc["IsRemovable"])
         self.assertTrue(isinstance(wc["Icon"], bytes) and wc["Icon"].startswith(b"\x89PNG"))
+        # Must be opaque RGB (color_type=2) with no alpha channel so iOS Home Screen never draws black borders
+        _, _, _, color_type = struct.unpack(">IIBB", wc["Icon"][16:26])
+        self.assertEqual(color_type, 2)
         self.assertTrue((root / "docs" / "run.html").is_file())
+        self.assertTrue((root / "docs" / "apple-touch-icon.png").is_file())
 
         gradle_path = root / "mobile" / "android" / "xmum-app" / "app" / "build.gradle.kts"
         self.assertTrue(gradle_path.is_file())

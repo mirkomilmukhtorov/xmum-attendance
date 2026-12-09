@@ -454,6 +454,7 @@ def build_shortcut_dict(
         ],
         "WFWorkflowMinimumClientVersion": 900,
         "WFWorkflowMinimumClientVersionString": "900",
+        "WFWorkflowName": script_name,
         "WFWorkflowOutputContentItemClasses": [],
         "WFWorkflowTypes": ["NCWidget", "WatchKit"],
     }
@@ -532,24 +533,25 @@ def build_setup_shortcut_dict(
     }
 
 
-_WEBCLIP_PAYLOAD_UUID = "8B6C4E22-9D4E-4F3B-AE2F-31C4D5E6F708"
+_WEBCLIP_PAYLOAD_UUID = "9D7E5F33-AE5F-404C-BF30-42D5E6F70819"
 _WEBCLIP_PROFILE_UUID = "9C5D3F22-1A2B-4C3D-8E4F-20B3C4D5E6F7"
 WEBCLIP_LAUNCH_URL = "https://xmum-att.vercel.app/run"
+WEBCLIP_HOME_LABEL = "Attendance"
 
 
 def build_webclip_mobileconfig(
     *,
-    label: str = SCRIPT_NAME,
+    label: str = WEBCLIP_HOME_LABEL,
     launch_url: str = WEBCLIP_LAUNCH_URL,
 ) -> Dict[str, Any]:
-    """Return an iOS .mobileconfig Web Clip that installs the XMUM Attendance icon + logo onto the Home Screen."""
+    """Return an iOS .mobileconfig Web Clip with an opaque 180x180 RGB icon (no black corners) and crisp Home label."""
     webclip_payload: Dict[str, Any] = {
         "FullScreen": True,
         "IgnoreManifestScope": True,
         "IsRemovable": True,
         "Label": label,
-        "PayloadDescription": f"Adds the {label} one-tap icon to your Home Screen.",
-        "PayloadDisplayName": f"{label} Home Icon",
+        "PayloadDescription": f"Adds the {SCRIPT_NAME} one-tap icon to your Home Screen.",
+        "PayloadDisplayName": f"{SCRIPT_NAME} Home Icon",
         "PayloadEnabled": True,
         "PayloadIdentifier": f"com.xmum.attendance.webclip.{_WEBCLIP_PAYLOAD_UUID}",
         "PayloadType": "com.apple.webClip.managed",
@@ -558,16 +560,19 @@ def build_webclip_mobileconfig(
         "Precomposed": True,
         "URL": launch_url,
     }
-    icon_path = Path(__file__).resolve().parent.parent.parent / "assets" / "icon-180.png"
+    assets_dir = Path(__file__).resolve().parent.parent.parent / "assets"
+    icon_path = assets_dir / "icon-ios-180.png"
+    if not icon_path.is_file():
+        icon_path = assets_dir / "icon-180.png"
     if icon_path.is_file():
         webclip_payload["Icon"] = icon_path.read_bytes()
     return {
         "PayloadContent": [webclip_payload],
-        "PayloadDescription": f"Adds the {label} icon and logo straight to your iPhone Home Screen.",
-        "PayloadDisplayName": label,
+        "PayloadDescription": f"Adds the {SCRIPT_NAME} icon and logo straight to your iPhone Home Screen.",
+        "PayloadDisplayName": SCRIPT_NAME,
         "PayloadEnabled": True,
         "PayloadIdentifier": "com.xmum.attendance.profile",
-        "PayloadOrganization": label,
+        "PayloadOrganization": SCRIPT_NAME,
         "PayloadRemovalDisallowed": False,
         "PayloadType": "Configuration",
         "PayloadUUID": _WEBCLIP_PROFILE_UUID,
