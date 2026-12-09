@@ -1,6 +1,22 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "cleanUrls": true,
+  "headers": [
+    {
+      "source": "/dl/XMUM%20Attendance.shortcut",
+      "headers": [
+        { "key": "Content-Type", "value": "application/x-apple-shortcut" },
+        { "key": "Content-Disposition", "value": "inline; filename=\"XMUM Attendance.shortcut\"" }
+      ]
+    },
+    {
+      "source": "/dl/Install%20XMUM%20Attendance.shortcut",
+      "headers": [
+        { "key": "Content-Type", "value": "application/x-apple-shortcut" },
+        { "key": "Content-Disposition", "value": "inline; filename=\"Install XMUM Attendance.shortcut\"" }
+      ]
+    }
+  ],
   "redirects": [
     {
       "source": "/dl/XMUM-Attendance-Windows.exe",
@@ -19,12 +35,12 @@
     },
     {
       "source": "/dl/XMUM-Attendance-Setup.shortcut",
-      "destination": "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest/download/XMUM-Attendance-Setup.shortcut",
+      "destination": "/dl/Install%20XMUM%20Attendance.shortcut",
       "permanent": false
     },
     {
       "source": "/dl/XMUM-Attendance.shortcut",
-      "destination": "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest/download/XMUM-Attendance.shortcut",
+      "destination": "/dl/XMUM%20Attendance.shortcut",
       "permanent": false
     },
     {

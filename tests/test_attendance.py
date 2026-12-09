@@ -2444,10 +2444,17 @@ const expectedRsa = process.argv[2];
             "XMUM-Attendance-Windows.exe",
             "XMUM-Attendance-macOS.dmg",
             "XMUM-Attendance-Android.apk",
-            "XMUM-Attendance-Setup.shortcut",
-            "XMUM-Attendance.shortcut",
+            "Install%20XMUM%20Attendance.shortcut",
+            "XMUM%20Attendance.shortcut",
         ):
             self.assertIn(expected_asset, html)
+
+        for web_shortcut in (
+            root / "docs" / "dl" / "XMUM Attendance.shortcut",
+            root / "docs" / "dl" / "Install XMUM Attendance.shortcut",
+        ):
+            self.assertTrue(web_shortcut.is_file())
+            self.assertTrue(web_shortcut.read_bytes().startswith(b"AEA1"))
 
         gradle_path = root / "mobile" / "android" / "xmum-app" / "app" / "build.gradle.kts"
         self.assertTrue(gradle_path.is_file())

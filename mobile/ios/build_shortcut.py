@@ -85,6 +85,17 @@ def _get_wifi_detail_action(detail: str, action_uuid: str) -> Dict[str, Any]:
     }
 
 
+def _workflow_icon_dict() -> Dict[str, Any]:
+    icon: Dict[str, Any] = {
+        "WFWorkflowIconGlyphNumber": 59511,
+        "WFWorkflowIconStartColor": 4292093695,
+    }
+    icon_path = Path(__file__).resolve().parent.parent.parent / "assets" / "icon-180.png"
+    if icon_path.is_file():
+        icon["WFWorkflowIconImageData"] = icon_path.read_bytes()
+    return icon
+
+
 def build_shortcut_dict(
     *,
     script_name: str = SCRIPT_NAME,
@@ -282,10 +293,7 @@ def build_shortcut_dict(
         "WFWorkflowClientVersion": "2605.0.5",
         "WFWorkflowHasOutputFallback": False,
         "WFWorkflowHasShortcutInputVariables": False,
-        "WFWorkflowIcon": {
-            "WFWorkflowIconGlyphNumber": 59511,
-            "WFWorkflowIconStartColor": 4292093695,
-        },
+        "WFWorkflowIcon": _workflow_icon_dict(),
         "WFWorkflowImportQuestions": [],
         "WFWorkflowInputContentItemClasses": [
             "WFAppStoreAppContentItem",
@@ -356,10 +364,7 @@ def build_setup_shortcut_dict(
         "WFWorkflowClientVersion": "2605.0.5",
         "WFWorkflowHasOutputFallback": False,
         "WFWorkflowHasShortcutInputVariables": False,
-        "WFWorkflowIcon": {
-            "WFWorkflowIconGlyphNumber": 59511,
-            "WFWorkflowIconStartColor": 4292093695,
-        },
+        "WFWorkflowIcon": _workflow_icon_dict(),
         "WFWorkflowImportQuestions": [],
         "WFWorkflowInputContentItemClasses": ["WFStringContentItem", "WFURLContentItem"],
         "WFWorkflowMinimumClientVersion": 900,
