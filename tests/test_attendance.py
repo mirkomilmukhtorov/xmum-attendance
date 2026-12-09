@@ -2204,6 +2204,162 @@ const expectedRsa = process.argv[2];
             loaded = plistlib.loads(out_p.read_bytes())
             self.assertEqual(len(loaded["WFWorkflowActions"]), len(actions))
 
+    def test_desktop_multipass_wifi_refresh_and_ap_recheck(self):
+        from xmum_attendance.app import _run_checkin_with_ap_refresh
+        from xmum_attendance.room_ap import load_local_ap_cache
+
+        open_cls = [{
+            "courseCode": "MAT315",
+            "courseName": "Time Series",
+            "roomName": "A2#G11",
+            "roomNumber": "211",
+            "startClassTime": "10:00",
+            "endClassTime": "12:00",
+            "settingId": "s1",
+            "attendanceStatus": "0",
+        }]
+        signed_cls = [dict(open_cls[0], attendanceStatus="1")]
+
+        # 1. check_room_ap_match caches remote VPS APs locally even on mismatch (different_ap)
+        with tempfile.TemporaryDirectory() as tmp:
+            cp = Path(tmp) / "aps.json"
+            fetches = []
+
+            def fake_fetch(url, timeout):
+                fetches.append(url)
+                return 200, json.dumps({"aps": [{"bssid": "aa:bb:cc:dd:ee:11", "ssid": "Student-5G", "seenCount": 3}]}).encode()
+
+            r_diff = check_room_ap_match(
+                "A2#G11",
+                {"bssid": "aa:bb:cc:dd:ee:99", "redacted": False},
+                sync_enabled=True,
+                cache_path=cp,
+                platform="darwin",
+                fetch_fn=fake_fetch,
+            )
+            self.assertEqual(r_diff["status"], "different_ap")
+            self.assertEqual(len(fetches), 1)
+            cached = load_local_ap_cache(cache_path=cp, platform="darwin")
+            self.assertEqual(cached["A2#G11"][0]["bssid"], "aa:bb:cc:dd:ee:11")
+
+            # Subsequent match hits local cache without hitting VPS again
+            r_hit = check_room_ap_match(
+                "A2#G11",
+                {"bssid": "aa:bb:cc:dd:ee:11", "redacted": False},
+                sync_enabled=True,
+                cache_path=cp,
+                platform="darwin",
+                fetch_fn=fake_fetch,
+            )
+            self.assertEqual(r_hit["status"], "matched")
+            self.assertEqual(len(fetches), 1)
+
+        # 2. Windows sticky corridor AP: Refresh 1 stays different_ap (skips submit), Refresh 2 matches -> signs in!
+        wifi_calls = []
+        ap_checks = []
+        submits = []
+
+        def fake_wifi_win(force_refresh=False):
+            wifi_calls.append(force_refresh)
+            if not force_refresh:
+                return {"already_on_campus": True, "on_campus": True}
+            return {"switched": True, "refreshed": True, "ssid": "Student-5G", "on_campus": True}
+
+        def fake_ap_win(room, sync_enabled=True):
+            ap_checks.append((room, sync_enabled))
+            # Call 1 (from should_skip_wifi_refresh) -> different_ap
+            # Call 2 (recheck after Refresh 1) -> still different_ap (skips doomed submit!)
+            # Call 3 (recheck after Refresh 2) -> matched!
+            if len(ap_checks) <= 2:
+                return {"status": "different_ap", "bssid": "aa:bb:cc:dd:ee:99", "message": "Different AP"}
+            return {"status": "matched", "bssid": "aa:bb:cc:dd:ee:11", "message": "Matched"}
+
+        def fake_checkin_win(**kw):
+            if kw.get("status_only"):
+                return {"status": "status_only", "classes": open_cls, "session": {"t": 1}, "semester_id": "2026/09"}
+            submits.append(kw)
+            return {"status": "signed_in", "results": signed_cls, "classes": signed_cls, "session": {"t": 1}, "semester_id": "2026/09"}
+
+        with (
+            mock.patch("xmum_attendance.app.ensure_campus_wifi", side_effect=fake_wifi_win),
+            mock.patch("xmum_attendance.app.should_skip_wifi_refresh", side_effect=lambda cls, sync_enabled=True, check_ap_fn=None: (check_ap_fn(cls[0]["roomName"], sync_enabled=sync_enabled)["status"] == "matched", "")),
+            mock.patch("xmum_attendance.app.check_room_ap_match", side_effect=fake_ap_win),
+            mock.patch("xmum_attendance.app._checkin_with_retry", side_effect=fake_checkin_win),
+        ):
+            outcome, _ = _run_checkin_with_ap_refresh(
+                "CST2309001", "pw", do_refresh=True, sync_on=True, max_refresh_attempts=3, retry_pause_sec=0.0,
+            )
+        self.assertEqual(outcome["status"], "signed_in")
+        self.assertEqual(wifi_calls, [False, True, True])
+        self.assertEqual(len(submits), 1)  # Did NOT waste a submit on Refresh 1 when AP was still different_ap
+
+        # 3. macOS redacted BSSID: Refresh 1 rejected by portal -> auto Refresh 2 succeeds!
+        mac_refreshes = []
+        mac_submits = []
+
+        def fake_checkin_mac(**kw):
+            if kw.get("status_only"):
+                return {"status": "status_only", "classes": open_cls, "session": {"t": 1}, "semester_id": "2026/09"}
+            mac_submits.append(1)
+            if len(mac_submits) == 1:
+                return {"status": "failed", "message": "Not in classroom range", "classes": open_cls, "session": {"t": 1}, "semester_id": "2026/09"}
+            return {"status": "signed_in", "results": signed_cls, "classes": signed_cls, "session": {"t": 1}, "semester_id": "2026/09"}
+
+        with (
+            mock.patch("xmum_attendance.app.ensure_campus_wifi", side_effect=lambda force_refresh=False: (mac_refreshes.append(force_refresh) or ({"already_on_campus": True, "on_campus": True} if not force_refresh else {"switched": True, "refreshed": True, "ssid": "Student", "on_campus": True}))),
+            mock.patch("xmum_attendance.app.should_skip_wifi_refresh", return_value=(False, "")),
+            mock.patch("xmum_attendance.app.check_room_ap_match", return_value={"status": "redacted", "message": "macOS hides BSSID"}),
+            mock.patch("xmum_attendance.app._checkin_with_retry", side_effect=fake_checkin_mac),
+        ):
+            out_mac, _ = _run_checkin_with_ap_refresh(
+                "CST2309001", "pw", do_refresh=True, sync_on=True, max_refresh_attempts=3, retry_pause_sec=0.0,
+            )
+        self.assertEqual(out_mac["status"], "signed_in")
+        self.assertEqual(mac_refreshes, [False, True, True])
+        self.assertEqual(len(mac_submits), 2)
+
+        # 4. PIN error stops immediately on Refresh 1 without extra Wi-Fi cycles
+        pin_refreshes = []
+        with (
+            mock.patch("xmum_attendance.app.ensure_campus_wifi", side_effect=lambda force_refresh=False: (pin_refreshes.append(force_refresh) or ({"already_on_campus": True, "on_campus": True} if not force_refresh else {"switched": True, "refreshed": True, "ssid": "Student", "on_campus": True}))),
+            mock.patch("xmum_attendance.app.should_skip_wifi_refresh", return_value=(False, "")),
+            mock.patch("xmum_attendance.app.check_room_ap_match", return_value={"status": "unknown"}),
+            mock.patch("xmum_attendance.app._checkin_with_retry", side_effect=lambda **kw: {"status": "status_only", "classes": open_cls} if kw.get("status_only") else {"status": "failed", "message": "Invalid PIN code", "classes": open_cls}),
+        ):
+            out_pin, _ = _run_checkin_with_ap_refresh(
+                "CST2309001", "pw", do_refresh=True, sync_on=True, max_refresh_attempts=3, retry_pause_sec=0.0,
+            )
+        self.assertEqual(out_pin["status"], "failed")
+        self.assertEqual(pin_refreshes, [False, True])
+
+        # 5. Final pass still on different_ap enriches failure message with mismatched BSSID + room
+        fail_refreshes = []
+        with (
+            mock.patch("xmum_attendance.app.ensure_campus_wifi", side_effect=lambda force_refresh=False: (fail_refreshes.append(force_refresh) or ({"already_on_campus": True, "on_campus": True} if not force_refresh else {"switched": True, "refreshed": True, "ssid": "Student-5G", "on_campus": True}))),
+            mock.patch("xmum_attendance.app.should_skip_wifi_refresh", return_value=(False, "")),
+            mock.patch("xmum_attendance.app.check_room_ap_match", return_value={"status": "different_ap", "bssid": "aa:bb:cc:dd:ee:99"}),
+            mock.patch("xmum_attendance.app._checkin_with_retry", side_effect=lambda **kw: {"status": "status_only", "classes": open_cls} if kw.get("status_only") else {"status": "failed", "message": "Not in range", "classes": open_cls}),
+        ):
+            out_fail, _ = _run_checkin_with_ap_refresh(
+                "CST2309001", "pw", do_refresh=True, sync_on=True, max_refresh_attempts=3, retry_pause_sec=0.0,
+            )
+        self.assertEqual(out_fail["status"], "failed")
+        self.assertEqual(fail_refreshes, [False, True, True, True])
+        self.assertIn("aa:bb:cc:dd:ee:99", out_fail["message"])
+        self.assertIn("A2#G11", out_fail["message"])
+
+        # 6. Hard off-campus switch failure (at home) stops after 1 attempt without hanging
+        home_refreshes = []
+        with (
+            mock.patch("xmum_attendance.app.ensure_campus_wifi", side_effect=lambda force_refresh=False: (home_refreshes.append(force_refresh) or {"switched": False, "on_campus": False, "error": "Could not connect to Student"})),
+            mock.patch("xmum_attendance.app._checkin_with_retry", return_value={"status": "failed", "message": "Not on campus", "classes": open_cls}),
+        ):
+            out_home, _ = _run_checkin_with_ap_refresh(
+                "CST2309001", "pw", do_refresh=True, sync_on=True, max_refresh_attempts=3, retry_pause_sec=0.0,
+            )
+        self.assertEqual(out_home["status"], "failed")
+        self.assertEqual(home_refreshes, [False, True])
+
 
 if __name__ == "__main__":
     unittest.main()

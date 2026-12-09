@@ -391,11 +391,44 @@ def check_room_ap_match(
         if mac:
             known.add(mac)
 
+    if current_bssid in known:
+        return {
+            "status": "matched",
+            "bssid": current_bssid,
+            "message": f"Classroom AP matched ({norm_room})",
+        }
+
     if sync_enabled and norm_room:
-        for item in fetch_room_aps(norm_room, registry_url=registry_url, fetch_fn=fetch_fn):
+        remote_aps = fetch_room_aps(norm_room, registry_url=registry_url, fetch_fn=fetch_fn)
+        cache_dirty = False
+        entries = local_cache.setdefault(norm_room, [])
+        existing_by_mac = {
+            normalize_bssid(e.get("bssid")): e
+            for e in entries
+            if normalize_bssid(e.get("bssid"))
+        }
+        for item in remote_aps:
             mac = normalize_bssid(item.get("bssid"))
-            if mac:
-                known.add(mac)
+            if not mac:
+                continue
+            known.add(mac)
+            if mac not in existing_by_mac:
+                new_entry = {
+                    "roomName": norm_room,
+                    "bssid": mac,
+                    "ssid": str(item.get("ssid") or "").strip(),
+                    "band": str(item.get("band") or "").strip(),
+                    "maxSignalPct": item.get("maxSignalPct"),
+                    "seenCount": int(item.get("seenCount") or 1),
+                }
+                entries.append(new_entry)
+                existing_by_mac[mac] = new_entry
+                cache_dirty = True
+        if cache_dirty:
+            try:
+                save_local_ap_cache(local_cache, cache_path=cache_path, platform=platform)
+            except Exception:
+                pass
 
     if not known:
         label = norm_room or "this room"

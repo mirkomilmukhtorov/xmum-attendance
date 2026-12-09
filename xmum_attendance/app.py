@@ -155,6 +155,241 @@ def _checkin_with_retry(
     raise AssertionError("unreachable")
 
 
+_PIN_ERROR_KEYWORDS = ("code", "pin", "验证码", "签到码", "口令")
+
+
+def _is_pin_error(msg: str) -> bool:
+    low = str(msg or "").lower()
+    return any(k in low for k in _PIN_ERROR_KEYWORDS)
+
+
+def _open_room_names(classes: Optional[List[Dict[str, Any]]]) -> List[str]:
+    rooms: List[str] = []
+    for cls in classes or []:
+        if is_open_for_student(cls):
+            room = str(cls.get("roomName") or "").strip()
+            if room and room not in rooms:
+                rooms.append(room)
+    return rooms
+
+
+def _run_checkin_with_ap_refresh(
+    username: str,
+    password: str,
+    *,
+    code: str = "",
+    status_only: bool = False,
+    no_wifi_switch: bool = False,
+    do_refresh: bool = True,
+    sync_on: bool = True,
+    max_refresh_attempts: int = 3,
+    retry_pause_sec: float = 1.5,
+    session: Optional[Dict[str, Any]] = None,
+    semester_id: Optional[str] = None,
+    date_iso: Optional[str] = None,
+    is_cancelled: Optional[Callable[[], bool]] = None,
+    on_status: Optional[Callable[[str], None]] = None,
+    on_detail: Optional[Callable[[str], None]] = None,
+    on_retry: Optional[Callable[[int], None]] = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+    """Run check-in with smart AP skip and up to N Wi-Fi refreshes + Room-AP rechecks."""
+    if status_only or no_wifi_switch:
+        if on_status:
+            on_status(f"Signing in as {username}...")
+        outcome = _checkin_with_retry(
+            attempts=1,
+            on_retry=on_retry,
+            username=username,
+            password=password,
+            code=code,
+            status_only=status_only,
+            date_iso=date_iso,
+            session=session,
+            semester_id=semester_id,
+        )
+        return outcome, {}
+
+    wifi = ensure_campus_wifi(force_refresh=False)
+    cur_session = session
+    cur_sem = semester_id
+    known_classes: List[Dict[str, Any]] = []
+
+    if wifi.get("already_on_campus") and not do_refresh:
+        if on_detail:
+            on_detail("Connected to campus network")
+        if on_status:
+            on_status(f"Signing in as {username}...")
+        outcome = _checkin_with_retry(
+            attempts=3,
+            on_retry=on_retry,
+            username=username,
+            password=password,
+            code=code,
+            status_only=False,
+            date_iso=date_iso,
+            session=cur_session,
+            semester_id=cur_sem,
+        )
+        return outcome, wifi
+
+    if wifi.get("already_on_campus") and do_refresh:
+        if on_detail:
+            on_detail("Connected to campus network — checking classroom AP...")
+        prefetched: Optional[Dict[str, Any]] = None
+        try:
+            prefetched = _checkin_with_retry(
+                attempts=2,
+                username=username,
+                password=password,
+                status_only=True,
+                session=cur_session,
+                semester_id=cur_sem,
+            )
+            cur_session = prefetched.get("session") or cur_session
+            cur_sem = prefetched.get("semester_id") or cur_sem
+            known_classes = list(prefetched.get("classes") or [])
+            skip, reason = should_skip_wifi_refresh(
+                known_classes,
+                sync_enabled=sync_on,
+                check_ap_fn=check_room_ap_match,
+            )
+            if skip:
+                if on_detail and reason:
+                    on_detail(reason)
+                if is_cancelled and is_cancelled():
+                    return None, wifi
+                if on_status:
+                    on_status(f"Signing in as {username}...")
+                outcome = _checkin_with_retry(
+                    attempts=3,
+                    on_retry=on_retry,
+                    username=username,
+                    password=password,
+                    code=code,
+                    status_only=False,
+                    date_iso=date_iso,
+                    session=cur_session,
+                    semester_id=cur_sem,
+                    prefetched=prefetched,
+                )
+                cur_session = outcome.get("session") or cur_session
+                cur_sem = outcome.get("semester_id") or cur_sem
+                if outcome.get("classes"):
+                    known_classes = list(outcome["classes"])
+                still_open = bool(_open_room_names(known_classes))
+                if outcome["status"] != "failed" or _is_pin_error(outcome.get("message") or "") or not still_open:
+                    return outcome, wifi
+                if on_detail:
+                    on_detail("Cached AP rejected — refreshing campus Wi-Fi...")
+        except AuthError:
+            raise
+        except Exception:
+            prefetched = None
+
+    max_passes = max(1, int(max_refresh_attempts)) if do_refresh else 1
+    for refresh_idx in range(1, max_passes + 1):
+        if is_cancelled and is_cancelled():
+            return None, wifi
+        if on_status:
+            if do_refresh:
+                msg = (
+                    f"Refreshing campus Wi-Fi AP ({refresh_idx}/{max_passes})..."
+                    if refresh_idx > 1
+                    else "Refreshing campus Wi-Fi AP..."
+                )
+                on_status(msg)
+            else:
+                on_status("Switching to campus Wi-Fi...")
+
+        wifi = ensure_campus_wifi(force_refresh=do_refresh)
+        if on_detail:
+            if wifi.get("switched") and wifi.get("on_campus"):
+                verb = "Refreshed Wi-Fi AP on" if wifi.get("refreshed") else "Switched Wi-Fi to"
+                on_detail(f"{verb} {wifi.get('ssid')}")
+            elif not wifi.get("skipped") and not wifi.get("on_campus"):
+                on_detail("Campus Wi-Fi still connecting — checking portal...")
+
+        if is_cancelled and is_cancelled():
+            return None, wifi
+
+        hard_off_campus = (not wifi.get("skipped")) and (not wifi.get("on_campus")) and bool(wifi.get("error")) and (not wifi.get("switched"))
+        is_last_pass = (refresh_idx >= max_passes) or hard_off_campus
+
+        if do_refresh and wifi.get("on_campus") and not is_last_pass:
+            open_rooms = _open_room_names(known_classes)
+            if open_rooms:
+                try:
+                    ap_res = check_room_ap_match(open_rooms[0], sync_enabled=sync_on)
+                except Exception:
+                    ap_res = {}
+                ap_status = ap_res.get("status")
+                if ap_status == "different_ap":
+                    if on_detail:
+                        bssid_hint = f" ({ap_res['bssid']})" if ap_res.get("bssid") else ""
+                        on_detail(
+                            f"Still on different AP{bssid_hint} instead of {open_rooms[0]} — "
+                            f"retrying Wi-Fi ({refresh_idx + 1}/{max_passes})..."
+                        )
+                    if retry_pause_sec > 0:
+                        sleep_fn(retry_pause_sec)
+                    continue
+                if ap_status == "matched" and on_detail:
+                    on_detail(f"Classroom AP matched ({open_rooms[0]})")
+
+        if on_status:
+            on_status(f"Signing in as {username}...")
+        outcome = _checkin_with_retry(
+            attempts=3,
+            on_retry=on_retry,
+            username=username,
+            password=password,
+            code=code,
+            status_only=False,
+            date_iso=date_iso,
+            session=cur_session,
+            semester_id=cur_sem,
+            prefetched=None,
+        )
+        cur_session = outcome.get("session") or cur_session
+        cur_sem = outcome.get("semester_id") or cur_sem
+        if outcome.get("classes"):
+            known_classes = list(outcome["classes"])
+
+        if outcome["status"] != "failed":
+            return outcome, wifi
+
+        fail_msg = str(outcome.get("message") or "")
+        if _is_pin_error(fail_msg):
+            return outcome, wifi
+
+        still_open = bool(_open_room_names(outcome.get("classes") or known_classes)) or not (
+            outcome.get("classes") or known_classes
+        )
+        if do_refresh and wifi.get("on_campus") and still_open and not is_last_pass:
+            if on_detail:
+                on_detail(f"Sign-in rejected — refreshing Wi-Fi AP ({refresh_idx + 1}/{max_passes})...")
+            if retry_pause_sec > 0:
+                sleep_fn(retry_pause_sec)
+            continue
+
+        open_rooms = _open_room_names(outcome.get("classes") or known_classes)
+        if open_rooms:
+            try:
+                ap_res = check_room_ap_match(open_rooms[0], sync_enabled=sync_on)
+            except Exception:
+                ap_res = {}
+            if ap_res.get("status") == "different_ap" and ap_res.get("bssid"):
+                base_msg = fail_msg or "Ensure you are connected to Student / Student-5G Wi-Fi in class."
+                outcome = dict(
+                    outcome,
+                    message=f"{base_msg} (Still on different Wi-Fi AP {ap_res['bssid']} instead of {open_rooms[0]}.)",
+                )
+        return outcome, wifi
+
+    raise AssertionError("unreachable")
+
+
 def _prepare_campus_connection(
     username: str,
     password: str,
@@ -264,41 +499,27 @@ def run_cli(args: argparse.Namespace) -> int:
         return 2
 
     status_mode = bool(args.status or target_date)
-    prefetched: Optional[Dict[str, Any]] = None
+    prefs = load_prefs()
+    do_refresh = (not args.no_wifi_refresh) and bool(prefs.get("refresh_wifi", True))
+    sync_on = not args.no_ap_sync
 
     if not args.no_wifi_switch and not status_mode:
-        prefs = load_prefs()
-        do_refresh = (not args.no_wifi_refresh) and bool(prefs.get("refresh_wifi", True))
-        sync_on = not args.no_ap_sync
         _safe_print("Checking campus Wi-Fi...")
-        try:
-            wifi, prefetched = _prepare_campus_connection(
-                username,
-                password,
-                do_refresh=do_refresh,
-                sync_on=sync_on,
-                on_status=lambda m: _safe_print(m),
-                on_detail=lambda m: _safe_print(m),
-            )
-        except AuthError as exc:
-            _safe_print(f"Error: {exc}", err=True)
-            _safe_print("Run with --reset to update saved credentials.", err=True)
-            return 3
-        if wifi.get("switched") and not wifi.get("on_campus"):
-            _safe_print(f"Switched to {wifi.get('ssid')}, waiting for campus network...")
-        elif wifi.get("error"):
-            _safe_print(f"Wi-Fi note: {wifi.get('error')}")
+    else:
+        _safe_print(f"Checking attendance for {username}...")
 
-    _safe_print(f"Checking attendance for {username}...")
     try:
-        outcome = _checkin_with_retry(
-            attempts=3 if (not args.no_wifi_switch and not status_mode) else 1,
-            username=username,
-            password=password,
+        outcome, wifi = _run_checkin_with_ap_refresh(
+            username,
+            password,
             code=args.code or "",
             status_only=status_mode,
+            no_wifi_switch=bool(args.no_wifi_switch),
+            do_refresh=do_refresh,
+            sync_on=sync_on,
             date_iso=target_date,
-            prefetched=prefetched,
+            on_status=lambda m: _safe_print(m),
+            on_detail=lambda m: _safe_print(m),
         )
     except AuthError as exc:
         _safe_print(f"Error: {exc}", err=True)
@@ -306,6 +527,13 @@ def run_cli(args: argparse.Namespace) -> int:
         return 3
     except Exception as exc:
         _safe_print(f"Error: {exc}", err=True)
+        return 1
+
+    if wifi.get("switched") and not wifi.get("on_campus"):
+        _safe_print(f"Switched to {wifi.get('ssid')}, waiting for campus network...")
+    elif wifi.get("error"):
+        _safe_print(f"Wi-Fi note: {wifi.get('error')}")
+    if outcome is None:
         return 1
 
     st = outcome["status"]
@@ -1604,49 +1832,31 @@ def run_gui(args: argparse.Namespace) -> int:
 
         def worker() -> None:
             wifi: Dict[str, Any] = {}
-            prefetched: Optional[Dict[str, Any]] = None
             sync_on = not args.no_ap_sync
             try:
-                if not args.no_wifi_switch and not args.status:
-                    wifi, prefetched = _prepare_campus_connection(
-                        username,
-                        password,
-                        do_refresh=do_refresh,
-                        sync_on=sync_on,
-                        session=session_ref[0],
-                        semester_id=sem_ref[0],
-                        on_detail=lambda msg: root.after(0, lambda r_id=req_id, m=msg: (
-                            detail_var.set(m) if r_id == active_req_id[0] and root.winfo_exists() else None
-                        )),
-                        on_status=lambda msg: root.after(0, lambda r_id=req_id, m=msg: (
-                            status_var.set(m) if r_id == active_req_id[0] and root.winfo_exists() else None
-                        )),
-                    )
-                    if req_id != active_req_id[0]:
-                        return
-                    if prefetched:
-                        session_ref[0] = prefetched.get("session") or session_ref[0]
-                        sem_ref[0] = prefetched.get("semester_id") or sem_ref[0]
-
-                root.after(0, lambda r_id=req_id, u=username: (
-                    status_var.set(f"Signing in as {u}...")
-                    if r_id == active_req_id[0] and root.winfo_exists() else None
-                ))
-                outcome = _checkin_with_retry(
-                    attempts=3 if (not args.no_wifi_switch and not args.status) else 1,
+                outcome, wifi = _run_checkin_with_ap_refresh(
+                    username,
+                    password,
+                    code=pin_code or args.code or "",
+                    status_only=bool(args.status),
+                    no_wifi_switch=bool(args.no_wifi_switch),
+                    do_refresh=do_refresh,
+                    sync_on=sync_on,
+                    session=session_ref[0],
+                    semester_id=sem_ref[0],
+                    is_cancelled=lambda r_id=req_id: (r_id != active_req_id[0]) or (not root.winfo_exists()),
+                    on_detail=lambda msg: root.after(0, lambda r_id=req_id, m=msg: (
+                        detail_var.set(m) if r_id == active_req_id[0] and root.winfo_exists() else None
+                    )),
+                    on_status=lambda msg: root.after(0, lambda r_id=req_id, m=msg: (
+                        status_var.set(m) if r_id == active_req_id[0] and root.winfo_exists() else None
+                    )),
                     on_retry=lambda n: root.after(0, lambda r_id=req_id, n=n: (
                         status_var.set(f"Waiting for network (retry {n})...")
                         if r_id == active_req_id[0] and root.winfo_exists() else None
                     )),
-                    username=username,
-                    password=password,
-                    code=pin_code or args.code or "",
-                    status_only=args.status,
-                    session=session_ref[0],
-                    semester_id=sem_ref[0],
-                    prefetched=prefetched,
                 )
-                if req_id != active_req_id[0]:
+                if outcome is None or req_id != active_req_id[0]:
                     return
                 session_ref[0] = outcome.get("session")
                 sem_ref[0] = outcome.get("semester_id")
@@ -1718,7 +1928,7 @@ def run_gui(args: argparse.Namespace) -> int:
                     ))
                 else:
                     msg = outcome.get("message") or "Ensure you are connected to Student / Student-5G Wi-Fi in class."
-                    needs_pin = any(k in msg.lower() for k in ("code", "pin", "验证码", "签到码", "口令"))
+                    needs_pin = _is_pin_error(msg)
                     root.after(0, lambda r_id=req_id, m=msg, p=needs_pin: (
                         show_error_card("Sign-In Failed", m, ask_pin=p)
                         if r_id == active_req_id[0] and root.winfo_exists() else None
