@@ -1,6 +1,7 @@
 """Cross-platform background watcher registration (macOS LaunchAgent & Windows HKCU Run)."""
 from __future__ import annotations
 
+import datetime as _dt
 import html
 import os
 import signal
@@ -11,6 +12,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 MAC_LAUNCH_AGENT_LABEL = "com.xmum.attendance.watch"
 WIN_RUN_REG_NAME = "XMUM-Attendance-Watch"
+WIN_TASK_NAME = "XMUM-Attendance-Wake"
 _WIN_RUN_SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
@@ -47,7 +49,19 @@ def build_watch_command(
     return [exe, str(entry), "--watch"]
 
 
-def build_macos_plist(cmd: List[str], log_path: Path) -> str:
+def _calendar_xml(wake_at: Optional[_dt.datetime]) -> str:
+    """Daily 06:00 refresh plus an optional one-shot wake (launchd runs missed ones after sleep)."""
+    def entry(d: Dict[str, int]) -> str:
+        inner = "".join(f"            <key>{k}</key><integer>{v}</integer>\n" for k, v in d.items())
+        return f"        <dict>\n{inner}        </dict>\n"
+
+    items = [entry({"Hour": 6, "Minute": 0})]
+    if wake_at is not None:
+        items.append(entry({"Month": wake_at.month, "Day": wake_at.day, "Hour": wake_at.hour, "Minute": wake_at.minute}))
+    return "    <key>StartCalendarInterval</key>\n    <array>\n" + "".join(items) + "    </array>\n"
+
+
+def build_macos_plist(cmd: List[str], log_path: Path, wake_at: Optional[_dt.datetime] = None) -> str:
     args_xml = "\n".join(f"        <string>{html.escape(str(part))}</string>" for part in cmd)
     log_escaped = html.escape(str(log_path))
     return (
@@ -71,6 +85,7 @@ def build_macos_plist(cmd: List[str], log_path: Path) -> str:
         "    </dict>\n"
         "    <key>ThrottleInterval</key>\n"
         "    <integer>60</integer>\n"
+        f"{_calendar_xml(wake_at)}"
         "    <key>ProcessType</key>\n"
         "    <string>Background</string>\n"
         "    <key>StandardOutPath</key>\n"
@@ -232,6 +247,12 @@ def disable_background_watch(
         except Exception:
             pass
 
+        try:
+            _default_run(["powershell", "-NoProfile", "-Command",
+                          f"Unregister-ScheduledTask -TaskName '{WIN_TASK_NAME}' -Confirm:$false -ErrorAction SilentlyContinue"])
+        except Exception:
+            pass
+
         lock_file = pid_path or default_pid_path(platform="win32")
         if lock_file.is_file():
             try:
@@ -247,3 +268,63 @@ def disable_background_watch(
         return {"enabled": False, "platform": "win32"}
 
     return {"enabled": False}
+
+
+def schedule_next_wake(
+    wake_epoch: Optional[float],
+    *,
+    cmd: Optional[List[str]] = None,
+    platform: Optional[str] = None,
+    plist_path: Optional[Path] = None,
+    lead_seconds: int = 0,
+) -> bool:
+    """Ask the OS to start the runner at ``wake_epoch`` (None = only the daily 06:00 start).
+
+    macOS: rewrites the LaunchAgent calendar and reloads it from a detached shell (so this process
+    may exit first). Windows: registers a Task Scheduler task (wake-to-run, start-when-available).
+    Returns True if a change was applied.
+    """
+    plat = platform or sys.platform
+    watch_cmd = cmd or build_watch_command()
+    wake_at = _dt.datetime.fromtimestamp(wake_epoch - lead_seconds) if wake_epoch else None
+
+    if plat == "darwin":
+        target = plist_path or default_launch_agent_path()
+        if not target.is_file():
+            return False
+        log_path = default_watch_log_path(platform="darwin")
+        new_xml = build_macos_plist(watch_cmd, log_path, wake_at)
+        try:
+            if target.read_text(encoding="utf-8") == new_xml:
+                return False  # unchanged -> no reload, prevents RunAtLoad restart loops
+            target.write_text(new_xml, encoding="utf-8")
+        except Exception:
+            return False
+        domain = f"gui/{os.getuid()}"
+        script = (
+            f"sleep 1; launchctl bootout {domain}/{MAC_LAUNCH_AGENT_LABEL}; "
+            f"launchctl bootstrap {domain} '{target}'"
+        )
+        subprocess.Popen(["/bin/sh", "-c", script], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+
+    if plat == "win32":
+        exe = watch_cmd[0].replace("'", "''")
+        arg = subprocess.list2cmdline(watch_cmd[1:]).replace("'", "''")
+        triggers = ["(New-ScheduledTaskTrigger -Daily -At 6am)"]
+        if wake_at is not None:
+            triggers.append(f"(New-ScheduledTaskTrigger -Once -At '{wake_at.strftime('%Y-%m-%dT%H:%M:%S')}')")
+        ps = (
+            f"$a=New-ScheduledTaskAction -Execute '{exe}' -Argument '{arg}'; "
+            f"$t=@({','.join(triggers)}); "
+            "$s=New-ScheduledTaskSettingsSet -StartWhenAvailable -WakeToRun -AllowStartIfOnBatteries "
+            "-DontStopIfGoingOnBatteries; "
+            f"Register-ScheduledTask -TaskName '{WIN_TASK_NAME}' -Action $a -Trigger $t -Settings $s -Force | Out-Null"
+        )
+        try:
+            rc, _, _ = _default_run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps])
+            return rc == 0
+        except Exception:
+            return False
+    return False

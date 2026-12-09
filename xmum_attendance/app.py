@@ -16,8 +16,10 @@ from . import __version__
 from .background import (
     acquire_watch_lock,
     disable_background_watch,
+    enable_background_watch,
     is_background_watch_installed,
     release_watch_lock,
+    schedule_next_wake,
 )
 from .client import (
     AuthError,
@@ -40,9 +42,11 @@ from .credentials import (
     save_prefs,
     switch_saved_account,
 )
+from .autorunner import AutoCheckinRunner
 from .notifier import AttendanceWatcher, send_notification
 from .room_ap import (
     check_room_ap_match,
+    find_room_for_bssid,
     get_current_wifi_info,
     get_known_room_bssids,
     get_live_wifi_telemetry,
@@ -595,29 +599,37 @@ def run_cli(args: argparse.Namespace) -> int:
 
     if args.watch:
         if not acquire_watch_lock():
-            _safe_print("XMUM Attendance background watcher is already running.")
+            _safe_print("XMUM Attendance background runner is already running.")
             return 0
-        _safe_print(f"Watching schedule in background mode for {username} (Ctrl+C to stop)...")
+        _safe_print(f"Background runner for {username}: signs in during class windows, then exits until the next one.")
+        prefs_w = load_prefs()
 
-        def on_open(newly_opened: List[Dict[str, Any]], _all: List[Dict[str, Any]]) -> None:
-            for c in newly_opened:
-                title = " ".join(p for p in (c.get("courseCode"), c.get("courseName")) if p)
-                _safe_print(f"[OPEN] {title} ({c.get('roomName') or 'Campus'}) is now open!")
+        def _bg_checkin(u: str, p: str, *, date_iso: Optional[str] = None) -> tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+            return _run_checkin_with_ap_refresh(
+                u,
+                p,
+                do_refresh=bool(prefs_w.get("refresh_wifi", True)),
+                sync_on=not args.no_ap_sync,
+                date_iso=date_iso,
+            )
 
-        def on_err(exc: Exception) -> None:
-            _safe_print(f"Watch note: {exc}", err=True)
-
-        watcher = AttendanceWatcher(username, password, on_open_classes=on_open, on_error=on_err)
-        watcher.start()
+        runner = AutoCheckinRunner(
+            username,
+            password,
+            checkin_fn=_bg_checkin,
+            log_fn=lambda m: _safe_print(f"[watch] {m}"),
+        )
         try:
-            while watcher.is_running():
-                watcher.join(timeout=60.0)
+            rc = runner.run()
+            if is_background_watch_installed():
+                schedule_next_wake(runner.next_wake)
+            return rc
         except KeyboardInterrupt:
-            _safe_print("\nStopped watching.")
+            _safe_print("\nStopped.")
+            return 0
         finally:
-            watcher.stop()
+            runner.stop()
             release_watch_lock()
-        return 0
 
     try:
         target_date = _resolve_date_arg(getattr(args, "date", None))
@@ -1327,6 +1339,34 @@ def run_gui(args: argparse.Namespace) -> int:
     )
     wifi_chip_lbl.pack(side="left")
 
+    def _copy_label_text(event: Any) -> None:
+        """Right-click (or Ctrl/Cmd-click) any text to copy it — Tk labels aren't selectable."""
+        w = event.widget
+        try:
+            txt = str(w.cget("text") or "")
+            var = str(w.cget("textvariable") or "")
+            if var:
+                txt = str(w.getvar(var) or txt)
+        except Exception:
+            return
+        txt = txt.strip()
+        if not txt:
+            return
+        root.clipboard_clear()
+        root.clipboard_append(txt)
+        try:
+            old = w.cget("fg")
+            w.config(fg=C["PRIMARY"])
+            root.after(350, lambda: w.winfo_exists() and w.config(fg=old))
+        except Exception:
+            pass
+
+    for _seq in ("<Button-2>", "<Button-3>", "<Control-Button-1>"):
+        try:
+            root.bind_all(_seq, _copy_label_text)
+        except Exception:
+            break
+
     drag_widgets.extend([title_box, title_stack, lbl_title, lbl_ver, wifi_chip_panel, wifi_chip_panel.body, wifi_dot_lbl, wifi_chip_lbl])
 
     if sys.platform == "darwin":
@@ -1581,15 +1621,18 @@ def run_gui(args: argparse.Namespace) -> int:
         ssid = str(info.get("ssid") or "").strip()
         low = ssid.lower()
         on_campus = low in ("student", "student-5g") or low.startswith("student-") or low.startswith("student ")
+        bssid = str(info.get("bssid") or "").strip().lower()
+        room_now = find_room_for_bssid(bssid, remote=not args.no_ap_sync) if (bssid and on_campus) else ""
+        ap_tail = f" · {room_now}" if room_now else (f" · {bssid[-8:]}" if bssid and not info.get("redacted") else "")
         if on_campus:
             wifi_dot_lbl.config(fg=C["DOT_ONLINE"])
             wifi_chip_lbl.config(fg=C["PRIMARY"])
-            wifi_chip_var.set(ssid)
+            wifi_chip_var.set(ssid + ap_tail)
             wifi_chip_panel.set_style(fill=C["SURFACE"], border=C["SUCCESS_BORDER"])
         elif ssid:
             wifi_dot_lbl.config(fg=C["WARN_FG"])
             wifi_chip_lbl.config(fg=C["MUTED"])
-            wifi_chip_var.set(ssid[:16] + ("…" if len(ssid) > 16 else ""))
+            wifi_chip_var.set(ssid[:16] + ("…" if len(ssid) > 16 else "") + ap_tail)
             wifi_chip_panel.set_style(fill=C["SURFACE"], border=C["BORDER"])
         else:
             wifi_dot_lbl.config(fg=C["PLACEHOLDER"])
@@ -2617,7 +2660,6 @@ def run_gui(args: argparse.Namespace) -> int:
     if hud_enabled:
         schedule_hud_poll()
 
-    cleanup_legacy_background_watch_once()
     if args.reset:
         clear_credentials()
     u, p = load_credentials()
@@ -2640,10 +2682,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--no-wifi-switch", action="store_true", help="Do not automatically switch Wi-Fi")
     parser.add_argument("--no-wifi-refresh", action="store_true", help="Do not force Wi-Fi AP re-association before check-in")
     parser.add_argument("--no-ap-sync", action="store_true", help="Do not sync anonymous Room-AP BSSIDs with community VPS")
-    parser.add_argument("--watch", action="store_true", help="Watch schedule in background/read-only mode and notify when attendance opens")
+    parser.add_argument("--watch", action="store_true", help="Background runner: sleep until 10 min before class, auto sign-in, then stop")
+    parser.add_argument("--install-runner", action="store_true", help="Register the background runner (macOS LaunchAgent / Windows Run key)")
+    parser.add_argument("--uninstall-runner", action="store_true", help="Unregister and stop the background runner")
     parser.add_argument("--ap-hud", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
+    if args.install_runner:
+        _safe_print(str(enable_background_watch()))
+        return 0
+    if args.uninstall_runner:
+        _safe_print(str(disable_background_watch()))
+        return 0
     if args.cli or args.watch:
         return run_cli(args)
 

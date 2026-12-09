@@ -1395,10 +1395,7 @@ class TestAttendance(unittest.TestCase):
                 rc = run_gui(args)
             self.assertEqual(rc, 0)
             self.assertNotIn("enable", bg_events)
-            if bg_installed:
-                self.assertEqual(bg_events, ["disable"])
-            else:
-                self.assertEqual(bg_events, [])
+            self.assertEqual(bg_events, [])  # GUI launch must not touch the background runner
             return created_roots[0], tray_events, confirm_prompts, watcher_events, saved_prefs, ap_reports
 
         # Scenario 1: PASSERROR -> inline Update Password & Retry -> success -> Yesterday/Tomorrow tabs -> Switch Account + Update

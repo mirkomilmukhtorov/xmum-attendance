@@ -534,6 +534,68 @@ def _sort_room_ap_entries(entries: List[Dict[str, Any]]) -> List[str]:
     return [mac for mac, _ in sorted(best.items(), key=lambda kv: (-kv[1][0], -kv[1][1], kv[0]))]
 
 
+def find_room_for_bssid(
+    bssid: Any,
+    *,
+    cache_path: Optional[Path] = None,
+    platform: Optional[str] = None,
+    remote: bool = False,
+    registry_url: Optional[str] = None,
+    fetch_fn: Optional[Callable[[str, float], Any]] = None,
+) -> str:
+    """Reverse lookup: room for a BSSID from the local cache, then (remote=True) the VPS registry."""
+    mac = normalize_bssid(bssid)
+    if not mac:
+        return ""
+    try:
+        cache = load_local_ap_cache(cache_path=cache_path, platform=platform)
+    except Exception:
+        return ""
+    best_room, best_seen = "", -1
+    for room, entries in cache.items():
+        for item in entries or []:
+            if normalize_bssid(item.get("bssid")) == mac:
+                seen = int(item.get("seenCount") or 1)
+                if seen > best_seen:
+                    best_room, best_seen = str(room), seen
+    if best_room or not remote:
+        return best_room
+    return _remote_room_for_bssid(mac, registry_url=registry_url, fetch_fn=fetch_fn)
+
+
+_REMOTE_ROOM_CACHE: Dict[str, tuple[float, str]] = {}
+
+
+def _remote_room_for_bssid(
+    mac: str,
+    *,
+    registry_url: Optional[str] = None,
+    fetch_fn: Optional[Callable[[str, float], Any]] = None,
+    ttl: float = 600.0,
+) -> str:
+    """Ask the community registry which room a BSSID belongs to (cached in memory, 10 min)."""
+    now = time.time()
+    hit = _REMOTE_ROOM_CACHE.get(mac)
+    if hit and now - hit[0] < ttl:
+        return hit[1]
+    room = ""
+    try:
+        url = f"{get_registry_url(registry_url)}/api/v1/lookup?bssid={urllib.parse.quote(mac, safe='')}"
+        res = (fetch_fn or _default_http_get)(url, 3.5)
+        if isinstance(res, tuple):
+            status, raw = res
+            data = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)) if int(status) == 200 else {}
+        else:
+            data = res if isinstance(res, dict) else {}
+        matches = data.get("matches") or []
+        if matches:
+            room = str(matches[0].get("roomName") or "")
+    except Exception:
+        room = ""
+    _REMOTE_ROOM_CACHE[mac] = (now, room)
+    return room
+
+
 def get_known_room_bssids(
     room_name: str,
     *,
@@ -748,6 +810,8 @@ def get_live_wifi_telemetry(
         )
         ap_status = str(match.get("status") or ap_status)
 
+    current_room = find_room_for_bssid(bssid, cache_path=cache_path, platform=plat, remote=sync_enabled, registry_url=registry_url, fetch_fn=fetch_fn) if (on_campus and bssid) else ""
+
     sig_part = ""
     if signal_pct is not None and rssi_dbm is not None:
         sig_part = f"{signal_pct}% ({int(rssi_dbm)} dBm)"
@@ -789,6 +853,8 @@ def get_live_wifi_telemetry(
     det_parts: List[str] = []
     if ssid:
         det_parts.append(ssid)
+    if current_room:
+        det_parts.append(f"You're in {current_room}")
     if bssid:
         det_parts.append(f"AP {bssid}")
     elif redacted and on_campus:
@@ -809,6 +875,7 @@ def get_live_wifi_telemetry(
         "ap_status": ap_status,
         "on_campus": on_campus,
         "target_room": norm_room,
+        "current_room": current_room,
         "ssid": ssid,
         "bssid": bssid,
         "band": band,

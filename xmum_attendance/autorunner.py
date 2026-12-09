@@ -1,0 +1,178 @@
+"""Event-gated background runner: sleeps until 10 min before a class, signs in, then sleeps/exits.
+
+Outside class windows the process only sleeps (no Wi-Fi scans, no network). Inside a window it
+polls the schedule every ``active_interval`` seconds, attempts check-in once the class is open,
+and stops immediately for that class after success. When no unsigned class remains today it
+exits (``exit_when_idle=True``) or sleeps until tomorrow (``False``).
+"""
+from __future__ import annotations
+
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from .client import (
+    AuthError,
+    fetch_classes_for_date,
+    get_kl_now,
+    get_status_code,
+    is_open_for_student,
+    is_signed_in,
+)
+from .notifier import _hhmm_to_minutes, send_notification
+
+SUCCESS_STATUSES = ("signed_in", "already_signed_in")
+
+
+def pending_classes(classes: List[Dict[str, Any]], now_m: int) -> List[Dict[str, Any]]:
+    """Unsigned, non-cancelled classes that have not ended yet."""
+    out: List[Dict[str, Any]] = []
+    for c in classes or []:
+        if is_signed_in(c) or get_status_code(c) == "2":
+            continue
+        end_m = _hhmm_to_minutes(str(c.get("endClassTime") or ""))
+        start_m = _hhmm_to_minutes(str(c.get("startClassTime") or ""))
+        if start_m is None or end_m is None or now_m > end_m:
+            continue
+        out.append(c)
+    return out
+
+
+def in_window(c: Dict[str, Any], now_m: int, lead_minutes: int) -> bool:
+    start_m = _hhmm_to_minutes(str(c.get("startClassTime") or ""))
+    end_m = _hhmm_to_minutes(str(c.get("endClassTime") or ""))
+    if start_m is None or end_m is None:
+        return False
+    return (start_m - lead_minutes) <= now_m <= end_m
+
+
+def seconds_until_next_window(pending: List[Dict[str, Any]], now_m: int, lead_minutes: int) -> Optional[float]:
+    waits = []
+    for c in pending:
+        start_m = _hhmm_to_minutes(str(c.get("startClassTime") or ""))
+        if start_m is not None and now_m < start_m - lead_minutes:
+            waits.append((start_m - lead_minutes - now_m) * 60.0)
+    return min(waits) if waits else None
+
+
+class AutoCheckinRunner:
+    def __init__(
+        self,
+        username: str,
+        password: str,
+        *,
+        checkin_fn: Callable[..., Tuple[Optional[Dict[str, Any]], Dict[str, Any]]],
+        lead_minutes: int = 10,
+        active_interval: float = 15.0,
+        error_interval: float = 60.0,
+        slice_seconds: float = 30.0,
+        fetch_fn: Callable[..., Dict[str, Any]] = fetch_classes_for_date,
+        notify_fn: Callable[[str, str], bool] = send_notification,
+        now_fn: Callable[[], Tuple[str, str, int, int]] = get_kl_now,
+        log_fn: Callable[[str], None] = lambda _m: None,
+    ) -> None:
+        self.username = username
+        self.password = password
+        self.checkin_fn = checkin_fn
+        self.lead_minutes = lead_minutes
+        self.active_interval = active_interval
+        self.error_interval = error_interval
+        self.slice_seconds = max(0.01, slice_seconds)
+        self.fetch_fn = fetch_fn
+        self.notify_fn = notify_fn
+        self.now_fn = now_fn
+        self.log = log_fn
+        self._stop = threading.Event()
+        self._session: Optional[Dict[str, Any]] = None
+        self._semester_id: Optional[str] = None
+        self._done_keys: set = set()
+        self.next_wake: Optional[float] = None
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _sleep(self, seconds: float) -> None:
+        """Sleep in short slices; wall-clock re-check is done by the caller's loop."""
+        self._stop.wait(max(0.0, min(seconds, self.slice_seconds)))
+
+    @staticmethod
+    def _key(date_iso: str, c: Dict[str, Any]) -> str:
+        return f"{date_iso}:{c.get('settingId') or c.get('courseCode') or ''}:{c.get('startClassTime')}"
+
+    def step(self) -> Tuple[str, float]:
+        """One iteration. Returns (state, sleep_seconds); state in {'idle','wait','active','done'}."""
+        date_now, now_hhmm, _, _ = self.now_fn()
+        now_m = _hhmm_to_minutes(now_hhmm) or 0
+        outcome = self.fetch_fn(
+            self.username,
+            self.password,
+            date_iso=date_now,
+            session=self._session,
+            semester_id=self._semester_id,
+        )
+        self._session = outcome.get("session")
+        self._semester_id = outcome.get("semester_id")
+        classes = list(outcome.get("classes") or [])
+        pending = [c for c in pending_classes(classes, now_m) if self._key(date_now, c) not in self._done_keys]
+
+        if not pending:
+            return "idle", 0.0
+
+        active = [c for c in pending if in_window(c, now_m, self.lead_minutes)]
+        if not active:
+            wait = seconds_until_next_window(pending, now_m, self.lead_minutes)
+            return "wait", float(wait if wait is not None else 3600.0)
+
+        if any(is_open_for_student(c) for c in active):
+            self.log("Class open — signing in")
+            result, _wifi = self.checkin_fn(self.username, self.password, date_iso=date_now)
+            status = (result or {}).get("status")
+            if status in SUCCESS_STATUSES:
+                for c in active:
+                    self._done_keys.add(self._key(date_now, c))
+                self.notify_fn("XMUM Attendance", "Signed in successfully.")
+                self.log("Signed in")
+                return "active", 0.0
+            self.log(f"Check-in not completed ({status}): {(result or {}).get('message') or ''}")
+        return "active", self.active_interval
+
+    def run(self) -> int:
+        """Run until nothing is left to do now, then return. ``self.next_wake`` (epoch) is set
+        when the OS scheduler should start us again; None means 'next regular daily start'."""
+        errors = 0
+        while not self._stop.is_set():
+            try:
+                state, delay = self.step()
+                errors = 0
+            except AuthError as exc:
+                self.log(f"Auth error, stopping: {exc}")
+                self.notify_fn("XMUM Attendance", "Background check-in stopped: login failed. Update your password.")
+                return 0
+            except Exception as exc:  # network etc.
+                self.log(f"Error: {exc}")
+                self._session = None
+                errors += 1
+                if errors >= 5:
+                    self.next_wake = time.time() + 600
+                    return 0
+                self._sleep_until(self.error_interval)
+                continue
+
+            if state == "idle":
+                self.log("No more classes today")
+                return 0
+            if state == "wait":
+                # Leave the process; the OS scheduler restarts us at the window start.
+                self.next_wake = time.time() + delay
+                self.log(f"Next class window in {int(delay)}s — exiting until then")
+                return 0
+            self._sleep_until(delay)
+        return 0
+
+    def _sleep_until(self, seconds: float) -> None:
+        deadline = time.time() + seconds
+        while not self._stop.is_set():
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return
+            self._sleep(remaining)
