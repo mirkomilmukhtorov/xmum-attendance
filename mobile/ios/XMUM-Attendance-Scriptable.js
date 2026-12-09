@@ -1254,9 +1254,9 @@ function buildCookieHeader(cookieMap) {
 
 async function promptCredentials(existingUser = "") {
   const alert = new Alert();
-  alert.title = "XMUM Attendance Setup";
-  alert.message = "Credentials are saved securely in iOS Keychain on this device only.";
-  alert.addTextField("XMUM Student ID (e.g. CST2309001)", existingUser);
+  alert.title = "XMUM Attendance";
+  alert.message = "Saved locally in iOS Keychain.";
+  alert.addTextField("Student ID (e.g. CST2309001)", existingUser);
   alert.addSecureTextField("CAS Password", "");
   alert.addAction("Save");
   alert.addCancelAction("Cancel");
@@ -1433,7 +1433,111 @@ async function fetchTodayClasses(session, semesterId) {
   return records;
 }
 
-async function notifyAndOutput(title, body, interactive, { offerWifiSettings = false } = {}) {
+function sfSymbolImage(name, size = 22) {
+  if (typeof SFSymbol === "undefined" || !SFSymbol.named) return null;
+  try {
+    const sym = SFSymbol.named(name);
+    if (!sym) return null;
+    sym.applyFont(Font.systemFont(size));
+    return sym.image;
+  } catch {
+    return null;
+  }
+}
+
+async function presentIosSheet(title, body, { classes = null, offerWifiSettings = false, onSwitchAccount = null } = {}) {
+  if (typeof UITable === "undefined" || !Array.isArray(classes)) return false;
+  const table = new UITable();
+  table.showSeparators = true;
+
+  const cleanTitle = String(title || "XMUM Attendance").replace(/\s*[✅❌⚠️]\s*/g, "").trim();
+  const isOk = /✅/.test(String(title || "")) || /signed in/i.test(String(body || ""));
+  const isErr = /❌/.test(String(title || "")) || /fail|error|not on/i.test(String(body || ""));
+  const accent = typeof Color !== "undefined" && Color.dynamic
+    ? Color.dynamic(new Color("#0F5C3A"), new Color("#34D399"))
+    : new Color("#0F5C3A");
+  const danger = typeof Color !== "undefined" && Color.dynamic
+    ? Color.dynamic(new Color("#C41E22"), new Color("#FF6B6B"))
+    : new Color("#C41E22");
+  const muted = typeof Color !== "undefined" && Color.dynamic
+    ? Color.dynamic(new Color("#59595E"), new Color("#A1A1AA"))
+    : new Color("#59595E");
+
+  const headerRow = new UITableRow();
+  headerRow.isHeader = true;
+  headerRow.height = 76;
+  const symImg = sfSymbolImage(isOk ? "checkmark.circle.fill" : isErr ? "exclamationmark.triangle.fill" : "clock.fill", 24);
+  if (symImg) {
+    const iconCell = headerRow.addImage(symImg);
+    iconCell.widthWeight = 14;
+  }
+  const headText = headerRow.addText(cleanTitle, String(body || ""));
+  headText.widthWeight = 86;
+  headText.titleFont = Font.boldSystemFont(18);
+  headText.subtitleFont = Font.systemFont(13);
+  headText.titleColor = isOk ? accent : isErr ? danger : undefined;
+  headText.subtitleColor = muted;
+  table.addRow(headerRow);
+
+  if (classes.length === 0) {
+    const emptyRow = new UITableRow();
+    emptyRow.height = 54;
+    const cell = emptyRow.addText("No classes scheduled today.");
+    cell.titleFont = Font.systemFont(15);
+    cell.titleColor = muted;
+    table.addRow(emptyRow);
+  } else {
+    for (const c of classes) {
+      const row = new UITableRow();
+      row.height = 60;
+      const courseTitle = `${c.courseCode || ""} ${c.courseName || "Class"}`.trim();
+      const timeRange = `${c.startClassTime || "--:--"}–${c.endClassTime || "--:--"}`;
+      const room = c.roomName || c.roomNumber || "Campus";
+      const mainCell = row.addText(courseTitle, `${timeRange} · ${room}`);
+      mainCell.widthWeight = 72;
+      mainCell.titleFont = Font.semiboldSystemFont(15);
+      mainCell.subtitleFont = Font.systemFont(12);
+      mainCell.subtitleColor = muted;
+
+      const signed = isSignedIn(c);
+      const open = isOpenForStudent(c);
+      const badge = signed ? "Signed In" : open ? "Open" : getStatusCode(c) === "2" ? "N/A" : "Not Open";
+      const badgeCell = row.addText(badge);
+      badgeCell.widthWeight = 28;
+      badgeCell.rightAligned();
+      badgeCell.titleFont = Font.semiboldSystemFont(13);
+      badgeCell.titleColor = signed ? accent : open ? danger : muted;
+      table.addRow(row);
+    }
+  }
+
+  if (offerWifiSettings && typeof Safari !== "undefined" && Safari.open) {
+    const wifiRow = new UITableRow();
+    wifiRow.height = 50;
+    wifiRow.dismissOnSelect = true;
+    const wifiCell = wifiRow.addText("Open Wi-Fi Settings");
+    wifiCell.titleFont = Font.semiboldSystemFont(15);
+    wifiCell.titleColor = accent;
+    wifiRow.onSelect = () => Safari.open("App-Prefs:WIFI");
+    table.addRow(wifiRow);
+  }
+
+  if (typeof onSwitchAccount === "function") {
+    const acctRow = new UITableRow();
+    acctRow.height = 50;
+    acctRow.dismissOnSelect = true;
+    const acctCell = acctRow.addText("Switch Account");
+    acctCell.titleFont = Font.systemFont(15);
+    acctCell.titleColor = muted;
+    acctRow.onSelect = () => { onSwitchAccount(); };
+    table.addRow(acctRow);
+  }
+
+  await table.present(false);
+  return true;
+}
+
+async function notifyAndOutput(title, body, interactive, { offerWifiSettings = false, classes = null, onSwitchAccount = null } = {}) {
   const n = new Notification();
   n.title = title;
   n.body = body;
@@ -1443,16 +1547,19 @@ async function notifyAndOutput(title, body, interactive, { offerWifiSettings = f
     Script.setShortcutOutput(`${title}: ${body}`);
   }
   if (interactive) {
-    const a = new Alert();
-    a.title = title;
-    a.message = body;
-    if (offerWifiSettings && typeof Safari !== "undefined" && Safari.open) {
-      a.addAction("Open Wi-Fi Settings");
-    }
-    a.addCancelAction("OK");
-    const idx = await a.presentAlert();
-    if (offerWifiSettings && idx === 0 && typeof Safari !== "undefined" && Safari.open) {
-      Safari.open("App-Prefs:WIFI");
+    const shownSheet = await presentIosSheet(title, body, { classes, offerWifiSettings, onSwitchAccount }).catch(() => false);
+    if (!shownSheet) {
+      const a = new Alert();
+      a.title = title;
+      a.message = body;
+      if (offerWifiSettings && typeof Safari !== "undefined" && Safari.open) {
+        a.addAction("Open Wi-Fi Settings");
+      }
+      a.addCancelAction("OK");
+      const idx = await a.presentAlert();
+      if (offerWifiSettings && idx === 0 && typeof Safari !== "undefined" && Safari.open) {
+        Safari.open("App-Prefs:WIFI");
+      }
     }
   }
 }
@@ -1556,15 +1663,15 @@ async function executeAttendanceFlow(opts, deps) {
         const hudMatch = hudEnabled && hasWifiInfo ? await checkRoomApMatch(activeSigned.roomName || "", wifi, apDeps).catch(() => null) : null;
         const label = `${activeSigned.courseCode || ""} ${activeSigned.courseName || ""}`.trim();
         const body = withHudLine(`Already signed in: ${label}`, hudMatch, activeSigned.roomName || "");
-        await notify("XMUM Attendance ✅", body, interactive);
-        return { outcome: "already_signed_in", output: `XMUM Attendance ✅: ${body}` };
+        await notify("XMUM Attendance ✅", body, interactive, { classes, onSwitchAccount: deps.onSwitchAccount });
+        return { outcome: "already_signed_in", classes, output: `XMUM Attendance ✅: ${body}` };
       }
       const nextCls = classes.find((c) => String(c.endClassTime || "") >= timeHHMM) || classes[0] || null;
       const nextRoom = (nextCls && nextCls.roomName) || "";
       const hudMatch = hudEnabled && hasWifiInfo ? await checkRoomApMatch(nextRoom, wifi, apDeps).catch(() => null) : null;
       const body = withHudLine("No open attendance slot right now.", hudMatch, nextRoom);
-      await notify("XMUM Attendance", body, interactive);
-      return { outcome: "no_open_class", output: `XMUM Attendance: ${body}` };
+      await notify("XMUM Attendance", body, interactive, { classes, onSwitchAccount: deps.onSwitchAccount });
+      return { outcome: "no_open_class", classes, output: `XMUM Attendance: ${body}` };
     }
 
     const cls = open[0];
@@ -1632,8 +1739,9 @@ async function executeAttendanceFlow(opts, deps) {
       await reportVerifiedRoomAp(cls.roomName || "", wifi, apDeps).catch(() => {});
       const okMatch = apMatch && apMatch.matched ? apMatch : { status: "matched", matched: true, roomName: cls.roomName || "" };
       const body = withHudLine(`Signed in: ${courseLabel} (${roomLabel})`, okMatch, roomLabel);
-      await notify("XMUM Attendance ✅", body, interactive);
-      return { outcome: "signed_in", apMatch, output: `XMUM Attendance ✅: ${body}` };
+      const finalList = refreshedList.length > 0 ? refreshedList : classes;
+      await notify("XMUM Attendance ✅", body, interactive, { classes: finalList, onSwitchAccount: deps.onSwitchAccount });
+      return { outcome: "signed_in", apMatch, classes: finalList, output: `XMUM Attendance ✅: ${body}` };
     }
 
     // In smart mode before the final attempt, if check-in still failed while the slot remains open
@@ -1656,7 +1764,11 @@ async function executeAttendanceFlow(opts, deps) {
         : `Still on different Wi-Fi AP (${apMatch.bssid}) instead of ${roomLabel} — move closer or retry.`;
     }
     errDetail = withHudLine(errDetail, apMatch, roomLabel);
-    await notify("XMUM Attendance ❌", errDetail, interactive, { offerWifiSettings: !PIN_ERROR_RE.test(msg) });
+    await notify("XMUM Attendance ❌", errDetail, interactive, {
+      offerWifiSettings: !PIN_ERROR_RE.test(msg),
+      classes: refreshedList.length > 0 ? refreshedList : classes,
+      onSwitchAccount: deps.onSwitchAccount,
+    });
     return { outcome: "failed", apMatch, output: `XMUM Attendance ❌: ${errDetail}` };
   } catch (err) {
     if (err && err.code === "ACAD_INVALID_LOGIN") {
@@ -1751,9 +1863,9 @@ async function runScriptable() {
       acadApi(session, "/mobile/api/jwxt-ktkq/mobile/attendanceStudent/updateStuAttendance", "POST", payload),
     promptPin: async (courseLabel) => {
       const pinAlert = new Alert();
-      pinAlert.title = "Attendance PIN Required";
-      pinAlert.message = `Enter code for ${courseLabel}:`;
-      pinAlert.addTextField("PIN / Code", "");
+      pinAlert.title = "Attendance PIN";
+      pinAlert.message = courseLabel;
+      pinAlert.addTextField("PIN", "");
       pinAlert.addAction("Sign In");
       pinAlert.addCancelAction("Cancel");
       if ((await pinAlert.presentAlert()) === -1) return "";
@@ -1762,12 +1874,15 @@ async function runScriptable() {
     promptUpdateCreds: async (username) => {
       const retry = new Alert();
       retry.title = "CAS Login Failed";
-      retry.message = "Stored password was rejected. Update saved Keychain credentials?";
-      retry.addAction("Update Credentials");
+      retry.message = "Update saved Keychain login?";
+      retry.addAction("Update");
       retry.addCancelAction("Close");
       if ((await retry.presentAlert()) === 0) {
         await promptCredentials(username);
       }
+    },
+    onSwitchAccount: () => {
+      promptCredentials(creds.username).catch(() => {});
     },
     notify: notifyAndOutput,
     setShortcutOutput,

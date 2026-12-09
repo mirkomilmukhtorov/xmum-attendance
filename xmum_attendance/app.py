@@ -53,35 +53,36 @@ from .tray_macos import MacStatusTray
 from .updater import apply_update, check_for_update
 from .wifi import ensure_campus_wifi, should_skip_wifi_refresh
 
-# Explicit light palette so macOS Dark Mode / Aqua defaults never bleed through.
+# Explicit Apple light palette so macOS Dark Mode / Aqua defaults never bleed through.
 PALETTE = {
-    "BG": "#F3F6F4",
+    "BG": "#F5F5F7",
     "SURFACE": "#FFFFFF",
-    "SURFACE_ALT": "#F7FAF8",
-    "BORDER": "#DCE4DF",
-    "INPUT_BORDER": "#CFD8D3",
-    "DIVIDER": "#E6ECE8",
-    "PRIMARY": "#164630",
-    "PRIMARY_HOVER": "#0F3523",
-    "PRIMARY_ACTIVE": "#0A2619",
-    "SEC_BG": "#EDF1EE",
-    "SEC_HOVER": "#E0E7E2",
-    "SEC_BORDER": "#D1DBD5",
-    "TEXT": "#111827",
-    "MUTED": "#52605A",
-    "SUBTLE": "#73827B",
-    "PLACEHOLDER": "#9CA3AF",
+    "SURFACE_ALT": "#FBFBFD",
+    "PLATTER": "#ECECF0",
+    "BORDER": "#E5E5EA",
+    "INPUT_BORDER": "#D1D1D6",
+    "DIVIDER": "#EBEBF0",
+    "PRIMARY": "#0F5C3A",
+    "PRIMARY_HOVER": "#0B472D",
+    "PRIMARY_ACTIVE": "#083823",
+    "SEC_BG": "#ECECF0",
+    "SEC_HOVER": "#E2E2E8",
+    "SEC_BORDER": "#E2E2E8",
+    "TEXT": "#1D1D1F",
+    "MUTED": "#59595E",
+    "SUBTLE": "#6E6E73",
+    "PLACEHOLDER": "#8E8E93",
     "SUCCESS_BG": "#E8F5EE",
-    "SUCCESS_FG": "#14532D",
-    "WARN_BG": "#FEF3C7",
-    "WARN_FG": "#92400E",
-    "DANGER_BG": "#FEE2E2",
-    "DANGER_FG": "#B91C1C",
-    "NEUTRAL_BG": "#EEF2EF",
-    "NEUTRAL_FG": "#4B5563",
-    "HERO_BG": "#143E2B",
-    "HERO_ACCENT": "#2B7A54",
-    "HERO_SUB": "#B8DBC9",
+    "SUCCESS_FG": "#0F5C3A",
+    "WARN_BG": "#FEF4E5",
+    "WARN_FG": "#9A5700",
+    "DANGER_BG": "#FDECEC",
+    "DANGER_FG": "#C41E22",
+    "NEUTRAL_BG": "#F2F2F7",
+    "NEUTRAL_FG": "#59595E",
+    "HERO_BG": "#F5F5F7",
+    "HERO_ACCENT": "#E5E5EA",
+    "HERO_SUB": "#6E6E73",
 }
 
 
@@ -671,14 +672,15 @@ def _style_macos_titlebar(root: Any, r: int, g: int, b: int) -> None:
 
 
 def _style_windows_titlebar(root: Any, r: int, g: int, b: int) -> None:
-    """Tint Windows 11 caption & border to match XMUM Forest Green (no-op on Win 10)."""
+    """Tint Windows 11 caption & border to match the light Apple canvas (no-op on Win 10)."""
     if sys.platform != "win32":
         return
     try:
         hwnd = ctypes.windll.user32.GetParent(root.winfo_id())  # type: ignore[attr-defined]
         dwmapi = ctypes.windll.dwmapi  # type: ignore[attr-defined]
         caption_color = ctypes.c_int((b << 16) | (g << 8) | r)
-        text_color = ctypes.c_int(0x00FFFFFF)
+        is_light = (0.299 * r + 0.587 * g + 0.114 * b) > 160
+        text_color = ctypes.c_int(0x001F1D1D if is_light else 0x00FFFFFF)
         # DWMWA_BORDER_COLOR (34), DWMWA_CAPTION_COLOR (35), DWMWA_TEXT_COLOR (36)
         dwmapi.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(caption_color), 4)
         dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(caption_color), 4)
@@ -719,8 +721,8 @@ def run_gui(args: argparse.Namespace) -> int:
     root.geometry(f"{win_w}x{win_h}+{(sw - win_w) // 2}+{(sh - win_h) // 2}")
 
     def apply_native_chrome() -> None:
-        _style_macos_titlebar(root, 0x14, 0x3E, 0x2B)
-        _style_windows_titlebar(root, 0x14, 0x3E, 0x2B)
+        _style_macos_titlebar(root, 0xF5, 0xF5, 0xF7)
+        _style_windows_titlebar(root, 0xF5, 0xF5, 0xF7)
 
     for delay_ms in (40, 180, 500):
         root.after(delay_ms, apply_native_chrome)
@@ -800,18 +802,24 @@ def run_gui(args: argparse.Namespace) -> int:
 
         def _colors(self) -> tuple[str, str, str]:
             if self._disabled:
-                return "#DCE4DF", "#8A9690", "#D1DBD5"
+                return "#E5E5EA", "#8E8E93", "#E5E5EA"
             if self._variant == "primary":
                 if self._pressed:
                     return C["PRIMARY_ACTIVE"], "#FFFFFF", C["PRIMARY_ACTIVE"]
                 if self._hovered:
                     return C["PRIMARY_HOVER"], "#FFFFFF", C["PRIMARY_HOVER"]
                 return C["PRIMARY"], "#FFFFFF", C["PRIMARY"]
+            if self._variant == "segment_active":
+                return C["SURFACE"], C["TEXT"], "#DCDCE2"
+            if self._variant == "segment_idle":
+                if self._hovered or self._pressed:
+                    return "#E4E4EA", C["TEXT"], "#E4E4EA"
+                return C["PLATTER"], C["MUTED"], C["PLATTER"]
             if self._pressed:
-                return "#D5DFD9", C["TEXT"], C["SEC_BORDER"]
+                return "#DADAE0", C["TEXT"], "#DADAE0"
             if self._hovered:
-                return C["SEC_HOVER"], C["TEXT"], C["SEC_BORDER"]
-            return C["SEC_BG"], C["TEXT"], C["SEC_BORDER"]
+                return C["SEC_HOVER"], C["TEXT"], C["SEC_HOVER"]
+            return C["SEC_BG"], C["TEXT"], C["SEC_BG"]
 
         def _redraw(self) -> None:
             self.delete("all")
@@ -1065,34 +1073,33 @@ def run_gui(args: argparse.Namespace) -> int:
         except Exception:
             header_logo = None
 
-    # Clean XMUM Forest Green Hero Banner (merges behind macOS traffic lights)
-    header_pad_y = (sc(34), sc(16)) if sys.platform == "darwin" else (sc(16), sc(16))
+    # Seamless Apple Light Header (merges cleanly behind macOS traffic lights)
+    header_pad_y = (sc(32), sc(6)) if sys.platform == "darwin" else (sc(14), sc(6))
     header_outer = tk.Frame(root, bg=C["HERO_BG"], padx=sc(24))
     header_outer.pack(fill="x")
     header = tk.Frame(header_outer, bg=C["HERO_BG"])
     header.pack(fill="x", pady=header_pad_y)
-    tk.Frame(root, bg=C["HERO_ACCENT"], height=sc(3)).pack(fill="x")
 
     drag_widgets: List[Any] = [header_outer, header]
     if header_logo is not None:
         lbl_logo = tk.Label(header, image=header_logo, bg=C["HERO_BG"], bd=0)
         lbl_logo.image = header_logo
-        lbl_logo.pack(side="left", padx=(0, sc(14)))
+        lbl_logo.pack(side="left", padx=(0, sc(12)))
         drag_widgets.append(lbl_logo)
 
     title_box = tk.Frame(header, bg=C["HERO_BG"])
     title_box.pack(side="left", fill="x", expand=True)
     lbl_title = tk.Label(
         title_box, text="XMUM Attendance",
-        font=(FONT, 19, "bold"), fg="#FFFFFF", bg=C["HERO_BG"], anchor="w",
+        font=(FONT, 17, "bold"), fg=C["TEXT"], bg=C["HERO_BG"], anchor="w",
     )
-    lbl_title.pack(fill="x")
-    lbl_sub = tk.Label(
-        title_box, text="1-Click Classroom Check-In",
-        font=(FONT, 11), fg=C["HERO_SUB"], bg=C["HERO_BG"], anchor="w",
+    lbl_title.pack(side="left")
+    lbl_ver = tk.Label(
+        title_box, text=f"v{__version__}",
+        font=(FONT, 10), fg=C["SUBTLE"], bg=C["HERO_BG"], anchor="e",
     )
-    lbl_sub.pack(fill="x", pady=(sc(2), 0))
-    drag_widgets.extend([title_box, lbl_title, lbl_sub])
+    lbl_ver.pack(side="right", pady=(sc(3), 0))
+    drag_widgets.extend([title_box, lbl_title, lbl_ver])
 
     if sys.platform == "darwin":
         drag_origin = [0, 0]
@@ -1168,7 +1175,7 @@ def run_gui(args: argparse.Namespace) -> int:
 
         btn = RoundedButton(
             bar, text="Update Now", command=on_update,
-            variant="primary", width=102, height=30, radius=7, font_size=9,
+            variant="primary", width=102, height=30, radius=15, font_size=9,
             bg_parent=C["SUCCESS_BG"],
         )
         btn.pack(side="right", padx=(sc(8), 0))
@@ -1414,22 +1421,22 @@ def run_gui(args: argparse.Namespace) -> int:
         return tk.Label(parent, text=text, font=(FONT, 9, "bold"), bg=bg, fg=fg, padx=sc(8), pady=sc(3))
 
     def render_day_tabs(active_key: str) -> None:
-        tab_row = tk.Frame(card, bg=C["SURFACE"])
-        tab_row.pack(fill="x", pady=(0, sc(10)))
+        platter = tk.Frame(card, bg=C["PLATTER"], padx=sc(4), pady=sc(4))
+        platter.pack(fill="x", pady=(0, sc(14)))
         items = [("yesterday", "Yesterday"), ("today", "Today"), ("tomorrow", "Tomorrow")]
         for idx, (key, label) in enumerate(items):
             btn = RoundedButton(
-                tab_row,
+                platter,
                 text=label,
                 command=lambda k=key: show_schedule_date(k, force_refresh=(k == "today" and active_key != "today")),
-                variant="primary" if active_key == key else "secondary",
+                variant="segment_active" if active_key == key else "segment_idle",
                 width=148,
-                height=32,
-                radius=8,
+                height=30,
+                radius=15,
                 font_size=10,
-                bg_parent=C["SURFACE"],
+                bg_parent=C["PLATTER"],
             )
-            btn.pack(side="left", padx=(0 if idx == 0 else sc(11), 0))
+            btn.pack(side="left", expand=True, fill="x", padx=(0 if idx == 0 else sc(4), 0))
 
     def _class_badge_for_day(c: Dict[str, Any], day_key: str) -> tuple[str, str, str]:
         if is_signed_in(c):
@@ -1456,12 +1463,12 @@ def run_gui(args: argparse.Namespace) -> int:
         list_box.pack(fill="x", pady=(sc(4), sc(2)))
         shown = classes[:max_rows]
         for idx, c in enumerate(shown):
-            row_wrap = tk.Frame(list_box, bg=C["BORDER"], padx=1, pady=1)
-            row_wrap.pack(fill="x", pady=(0 if idx == 0 else sc(5), 0))
-            row = tk.Frame(row_wrap, bg=C["SURFACE_ALT"], padx=sc(12), pady=sc(7))
+            if idx > 0:
+                tk.Frame(list_box, bg=C["DIVIDER"], height=1).pack(fill="x")
+            row = tk.Frame(list_box, bg=C["SURFACE"], padx=sc(2), pady=sc(10))
             row.pack(fill="x")
 
-            left = tk.Frame(row, bg=C["SURFACE_ALT"])
+            left = tk.Frame(row, bg=C["SURFACE"])
             left.pack(side="left", fill="x", expand=True)
             title = " ".join(p for p in (c.get("courseCode"), c.get("courseName")) if p) or "Class"
             if len(title) > 38:
@@ -1473,18 +1480,18 @@ def run_gui(args: argparse.Namespace) -> int:
 
             tk.Label(
                 left, text=title, font=(FONT, 10, "bold"),
-                fg=C["TEXT"], bg=C["SURFACE_ALT"], anchor="w",
+                fg=C["TEXT"], bg=C["SURFACE"], anchor="w",
             ).pack(fill="x")
             tk.Label(
                 left, text=f"{time_str}  ·  {room_label}", font=(FONT, 9),
-                fg=C["MUTED"], bg=C["SURFACE_ALT"], anchor="w",
-            ).pack(fill="x")
+                fg=C["MUTED"], bg=C["SURFACE"], anchor="w",
+            ).pack(fill="x", pady=(sc(1), 0))
 
             if day_key == "today" and is_open_for_student(c):
                 RoundedButton(
                     row, text="Check In", command=lambda: show_status_screen(),
-                    variant="primary", width=86, height=28, radius=7, font_size=9,
-                    bg_parent=C["SURFACE_ALT"],
+                    variant="primary", width=88, height=28, radius=14, font_size=9,
+                    bg_parent=C["SURFACE"],
                 ).pack(side="right", padx=(sc(8), 0))
             else:
                 badge_txt, b_bg, b_fg = _class_badge_for_day(c, day_key)
@@ -1517,26 +1524,24 @@ def run_gui(args: argparse.Namespace) -> int:
         default_val: bool,
     ) -> tk.Frame:
         chk_frame = tk.Frame(parent, bg=C["BG"], cursor="hand2")
-        csz = sc(19)
-        chk_canvas = tk.Canvas(chk_frame, width=csz, height=csz, bg=C["BG"], highlightthickness=0, bd=0, cursor="hand2")
+        tw, th = sc(38), sc(22)
+        chk_canvas = tk.Canvas(chk_frame, width=tw, height=th, bg=C["BG"], highlightthickness=0, bd=0, cursor="hand2")
         chk_canvas.pack(side="left")
         chk_lbl = tk.Label(
-            chk_frame, text=label, font=(FONT, 10, "bold"),
-            fg=C["MUTED"], bg=C["BG"], padx=sc(6), cursor="hand2",
+            chk_frame, text=label, font=(FONT, 10),
+            fg=C["TEXT"], bg=C["BG"], padx=sc(8), cursor="hand2",
         )
         chk_lbl.pack(side="left")
 
         def draw() -> None:
             chk_canvas.delete("all")
             checked = bool(prefs.get(pref_key, default_val))
-            if checked:
-                draw_round_rect(chk_canvas, 1, 1, csz - 1, csz - 1, sc(4), fill=C["PRIMARY"], outline=C["PRIMARY"], width=1)
-                chk_canvas.create_line(
-                    csz * 0.26, csz * 0.52, csz * 0.43, csz * 0.69, csz * 0.75, csz * 0.32,
-                    fill="#FFFFFF", width=max(1.8, 2.1 * dpi_scale), capstyle="round", joinstyle="round",
-                )
-            else:
-                draw_round_rect(chk_canvas, 1, 1, csz - 1, csz - 1, sc(4), fill=C["SURFACE"], outline=C["INPUT_BORDER"], width=1)
+            track_fill = C["PRIMARY"] if checked else "#D1D1D6"
+            draw_round_rect(chk_canvas, 1, 1, tw - 2, th - 2, th / 2.0, fill=track_fill, outline=track_fill, width=1)
+            pad = sc(3)
+            knob = th - pad * 2
+            kx = (tw - pad - knob) if checked else pad
+            chk_canvas.create_oval(kx, pad, kx + knob, pad + knob, fill="#FFFFFF", outline="#FFFFFF")
 
         def toggle(_e: Any = None) -> None:
             prefs[pref_key] = not bool(prefs.get(pref_key, default_val))
@@ -1585,16 +1590,16 @@ def run_gui(args: argparse.Namespace) -> int:
         RoundedButton(
             footer_slot, text="Check Again", command=lambda: show_status_screen(),
             variant="primary" if primary_check else "secondary",
-            width=156, height=40, font_size=11, bg_parent=C["BG"],
+            width=156, height=40, radius=20, font_size=11, bg_parent=C["BG"],
         ).pack(side="left")
         RoundedButton(
             footer_slot, text="Switch Account",
             command=request_switch_account,
-            variant="secondary", width=168, height=40, font_size=11, bg_parent=C["BG"],
+            variant="secondary", width=168, height=40, radius=20, font_size=11, bg_parent=C["BG"],
         ).pack(side="left", padx=(sc(12), 0))
         RoundedButton(
             footer_slot, text="Close", command=on_quit,
-            variant="secondary", width=112, height=40, font_size=11, bg_parent=C["BG"],
+            variant="secondary", width=112, height=40, radius=20, font_size=11, bg_parent=C["BG"],
         ).pack(side="right")
 
     def render_today_outcome(outcome_data: Dict[str, Any]) -> None:
@@ -1813,7 +1818,7 @@ def run_gui(args: argparse.Namespace) -> int:
             pin_entry.pack(side="left", ipadx=sc(24))
             RoundedButton(
                 pin_row, text="Submit", command=submit_pin,
-                variant="primary", width=106, height=40, font_size=11, bg_parent=C["SURFACE"],
+                variant="primary", width=106, height=40, radius=20, font_size=11, bg_parent=C["SURFACE"],
             ).pack(side="left", padx=(sc(10), 0))
             pin_entry.entry.focus_set()
 
@@ -1852,14 +1857,14 @@ def run_gui(args: argparse.Namespace) -> int:
                 ).pack(fill="x", pady=(sc(2), sc(6)))
                 RoundedButton(
                     card, text="Update Password & Retry", command=submit_new_password,
-                    variant="primary", width=464, height=40, radius=9, font_size=11,
+                    variant="primary", width=464, height=40, radius=20, font_size=11,
                     bg_parent=C["SURFACE"],
                 ).pack(fill="x", pady=(0, sc(8)))
                 RoundedButton(
                     card,
                     text="Edit Student ID / Manage Accounts",
                     command=lambda u=clean_user: show_login_screen(previous_user=u, prefill_user=u, focus_password=False),
-                    variant="secondary", width=464, height=34, radius=8, font_size=10,
+                    variant="secondary", width=464, height=34, radius=17, font_size=10,
                     bg_parent=C["SURFACE"],
                 ).pack(fill="x")
                 new_pass_entry.entry.focus_set()
@@ -1871,7 +1876,7 @@ def run_gui(args: argparse.Namespace) -> int:
                     command=lambda u=clean_user, fp=(clean_code != "NOUSER"): show_login_screen(
                         previous_user=u, prefill_user=u, focus_password=fp,
                     ),
-                    variant="primary", width=464, height=40, radius=9, font_size=11,
+                    variant="primary", width=464, height=40, radius=20, font_size=11,
                     bg_parent=C["SURFACE"],
                 ).pack(fill="x", pady=(sc(4), 0))
 
@@ -1942,7 +1947,7 @@ def run_gui(args: argparse.Namespace) -> int:
         cta_label = "Refresh Wi-Fi & Check In" if prefs.get("refresh_wifi", True) else "Check In Now"
         RoundedButton(
             card, text=cta_label, command=lambda: show_status_screen(),
-            variant="primary", width=464, height=42, radius=9, font_size=11,
+            variant="primary", width=464, height=42, radius=21, font_size=11,
             bg_parent=C["SURFACE"],
         ).pack(fill="x")
 
@@ -2130,9 +2135,9 @@ def run_gui(args: argparse.Namespace) -> int:
 
         heading_txt = "Update XMUM CAS Login" if clean_prefill else "Sign in with XMUM CAS"
         subtitle_txt = (
-            f"Enter your updated password or Student ID for {clean_prefill}."
+            f"Enter updated credentials for {clean_prefill}."
             if clean_prefill
-            else "Saved locally on this device only — preserved across app updates."
+            else "Saved locally on this device."
         )
         subtitle_var = tk.StringVar(value=subtitle_txt)
 
@@ -2170,7 +2175,7 @@ def run_gui(args: argparse.Namespace) -> int:
 
         RoundedButton(
             card, text="Save & Check In", command=on_save,
-            variant="primary", width=464, height=42, radius=9, font_size=12,
+            variant="primary", width=464, height=42, radius=21, font_size=12,
             bg_parent=C["SURFACE"],
         ).pack(fill="x", pady=(sc(2), sc(12)))
 

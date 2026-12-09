@@ -1,6 +1,8 @@
 package com.xmum.attendance
 
 import android.Manifest
+import android.animation.ObjectAnimator
+import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -13,8 +15,11 @@ import android.provider.Settings
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.animation.PathInterpolator
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -27,6 +32,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import java.io.File
 import java.util.concurrent.Executors
 
@@ -38,11 +44,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private val executor = Executors.newCachedThreadPool()
+    private val appleEaseOut = PathInterpolator(0.33f, 1f, 0.68f, 1f)
     private lateinit var credStore: CredentialStore
     private lateinit var apCacheFile: File
     private lateinit var installStateFile: File
 
+    private lateinit var headerMeta: TextView
     private lateinit var updateBannerSlot: LinearLayout
+    private lateinit var segContainer: FrameLayout
+    private lateinit var segThumb: View
+    private val segTabs = ArrayList<TextView>()
     private lateinit var cardContainer: LinearLayout
     private lateinit var footerContainer: LinearLayout
 
@@ -52,26 +63,26 @@ class MainActivity : AppCompatActivity() {
     private var activeDayKey = "today"
     private val scheduleCache = HashMap<String, List<ClassSession>>()
     private var lastTodayOutcome: CheckinOutcome? = null
+    private var reducedMotion = false
 
-    private val cBg = Color.parseColor("#F3F6F4")
+    private val cBg = Color.parseColor("#F5F5F7")
     private val cSurface = Color.parseColor("#FFFFFF")
-    private val cSurfaceAlt = Color.parseColor("#F7FAF8")
-    private val cBorder = Color.parseColor("#DCE4DF")
-    private val cPrimary = Color.parseColor("#164630")
-    private val cHero = Color.parseColor("#143E2B")
-    private val cHeroAccent = Color.parseColor("#2B7A54")
-    private val cHeroSub = Color.parseColor("#B8DBC9")
-    private val cSecBg = Color.parseColor("#EDF1EE")
-    private val cText = Color.parseColor("#111827")
-    private val cMuted = Color.parseColor("#52605A")
+    private val cPlatter = Color.parseColor("#ECECF0")
+    private val cBorder = Color.parseColor("#E5E5EA")
+    private val cDivider = Color.parseColor("#EBEBF0")
+    private val cPrimary = Color.parseColor("#0F5C3A")
+    private val cSecBg = Color.parseColor("#ECECF0")
+    private val cText = Color.parseColor("#1D1D1F")
+    private val cMuted = Color.parseColor("#59595E")
+    private val cSubtle = Color.parseColor("#6E6E73")
     private val cSuccessBg = Color.parseColor("#E8F5EE")
-    private val cSuccessFg = Color.parseColor("#14532D")
-    private val cWarnBg = Color.parseColor("#FEF3C7")
-    private val cWarnFg = Color.parseColor("#92400E")
-    private val cDangerBg = Color.parseColor("#FEE2E2")
-    private val cDangerFg = Color.parseColor("#B91C1C")
-    private val cNeutralBg = Color.parseColor("#EEF2EF")
-    private val cNeutralFg = Color.parseColor("#4B5563")
+    private val cSuccessFg = Color.parseColor("#0F5C3A")
+    private val cWarnBg = Color.parseColor("#FEF4E5")
+    private val cWarnFg = Color.parseColor("#9A5700")
+    private val cDangerBg = Color.parseColor("#FDECEC")
+    private val cDangerFg = Color.parseColor("#C41E22")
+    private val cNeutralBg = Color.parseColor("#F2F2F7")
+    private val cNeutralFg = Color.parseColor("#59595E")
 
     private fun dp(v: Int): Int = TypedValue.applyDimension(
         TypedValue.COMPLEX_UNIT_DIP,
@@ -87,6 +98,46 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun readReducedMotion(): Boolean {
+        return try {
+            Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachApplePressScale(view: View) {
+        view.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    if (!reducedMotion) {
+                        v.animate().scaleX(0.97f).scaleY(0.97f).setDuration(80L).setInterpolator(appleEaseOut).start()
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (!reducedMotion) {
+                        v.animate().scaleX(1f).scaleY(1f).setDuration(160L).setInterpolator(appleEaseOut).start()
+                    }
+                }
+            }
+            false
+        }
+    }
+
+    private fun animateContentReveal(view: View) {
+        if (reducedMotion) return
+        view.alpha = 0.2f
+        view.translationY = dp(6).toFloat()
+        view.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setDuration(200L)
+            .setInterpolator(appleEaseOut)
+            .start()
+    }
+
     private fun currentVersionName(): String {
         return try {
             packageManager.getPackageInfo(packageName, 0).versionName ?: "1.7.0"
@@ -97,7 +148,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.statusBarColor = cHero
+        reducedMotion = readReducedMotion()
+        WindowInsetsControllerCompat(window, window.decorView).isAppearanceLightStatusBars = true
+
         credStore = CredentialStore(this)
         apCacheFile = File(filesDir, "room_aps.json")
         installStateFile = File(filesDir, "install.json")
@@ -111,44 +164,43 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        // XMUM Forest Green Hero Banner
-        val hero = LinearLayout(this).apply {
+        // Seamless Apple Light Top Bar
+        val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(cHero)
-            setPadding(dp(20), dp(18), dp(20), dp(16))
+            setBackgroundColor(cBg)
+            setPadding(dp(20), dp(18), dp(20), dp(10))
         }
         val logo = ImageView(this).apply {
             setImageResource(R.drawable.ic_xmum_logo)
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginEnd = dp(12) }
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(10) }
         }
-        val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        titleCol.addView(TextView(this).apply {
+        val titleView = TextView(this).apply {
             text = "XMUM Attendance"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-            setTypeface(null, Typeface.BOLD)
-        })
-        titleCol.addView(TextView(this).apply {
-            text = "1-Tap Classroom Check-In"
-            setTextColor(cHeroSub)
+            setTextColor(cText)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
+            setTypeface(Typeface.DEFAULT_BOLD)
+            letterSpacing = -0.02f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        headerMeta = TextView(this).apply {
+            text = "v${currentVersionName()}"
+            setTextColor(cSubtle)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-        })
-        hero.addView(logo)
-        hero.addView(titleCol)
-        root.addView(hero)
-        root.addView(View(this).apply {
-            setBackgroundColor(cHeroAccent)
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3))
-        })
+        }
+        header.addView(logo)
+        header.addView(titleView)
+        header.addView(headerMeta)
+        root.addView(header)
 
         val scroll = ScrollView(this).apply {
             isFillViewport = true
+            overScrollMode = View.OVER_SCROLL_ALWAYS
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(18))
+            setPadding(dp(18), dp(6), dp(18), dp(22))
         }
 
         updateBannerSlot = LinearLayout(this).apply {
@@ -157,9 +209,13 @@ class MainActivity : AppCompatActivity() {
         }
         body.addView(updateBannerSlot)
 
+        // Persistent Animated Apple Segmented Control Platter
+        segContainer = buildAppleSegmentedControl()
+        body.addView(segContainer)
+
         cardContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundedBg(cSurface, 12, cBorder, 1)
+            background = roundedBg(cSurface, 20, cBorder, 1)
             setPadding(dp(18), dp(16), dp(18), dp(16))
         }
         body.addView(cardContainer)
@@ -170,7 +226,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(12) }
+            ).apply { topMargin = dp(14) }
         }
         body.addView(footerContainer)
 
@@ -178,7 +234,6 @@ class MainActivity : AppCompatActivity() {
         root.addView(scroll)
         setContentView(root)
 
-        // Non-blocking background update check + 24h anonymous heartbeat
         val ver = currentVersionName()
         executor.execute {
             RoomApManager.sendActiveHeartbeat(installStateFile, ver)
@@ -192,6 +247,84 @@ class MainActivity : AppCompatActivity() {
 
         requestWifiLocationIfNeeded()
         startInitialFlow()
+    }
+
+    private fun buildAppleSegmentedControl(): FrameLayout {
+        val platter = FrameLayout(this).apply {
+            background = roundedBg(cPlatter, 22)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(44)
+            ).apply { bottomMargin = dp(14) }
+        }
+
+        segThumb = View(this).apply {
+            background = roundedBg(cSurface, 18, Color.parseColor("#DFDFE5"), 1)
+            elevation = dp(1).toFloat()
+            layoutParams = FrameLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        platter.addView(segThumb)
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        val items = listOf("yesterday" to "Yesterday", "today" to "Today", "tomorrow" to "Tomorrow")
+        segTabs.clear()
+        items.forEachIndexed { idx, (key, label) ->
+            val tab = TextView(this).apply {
+                text = label
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextColor(if (key == activeDayKey) cText else cMuted)
+                setTypeface(null, if (key == activeDayKey) Typeface.BOLD else Typeface.NORMAL)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+                setOnClickListener {
+                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    updateSegmentedSelection(key, animate = true)
+                    loadScheduleTab(key)
+                }
+            }
+            segTabs.add(tab)
+            row.addView(tab)
+        }
+        platter.addView(row)
+        platter.post { updateSegmentedSelection(activeDayKey, animate = false) }
+        return platter
+    }
+
+    private fun updateSegmentedSelection(key: String, animate: Boolean) {
+        activeDayKey = key
+        val keys = listOf("yesterday", "today", "tomorrow")
+        val targetIdx = keys.indexOf(key).coerceAtLeast(0)
+        segTabs.forEachIndexed { i, tv ->
+            val selected = i == targetIdx
+            tv.setTextColor(if (selected) cText else cMuted)
+            tv.setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
+        }
+        val innerW = (segContainer.width - segContainer.paddingLeft - segContainer.paddingRight).coerceAtLeast(0)
+        if (innerW <= 0) return
+        val tabW = innerW / 3
+        val lp = segThumb.layoutParams
+        if (lp.width != tabW) {
+            lp.width = tabW
+            segThumb.layoutParams = lp
+        }
+        val targetX = (tabW * targetIdx).toFloat()
+        if (!animate || reducedMotion) {
+            segThumb.translationX = targetX
+        } else {
+            ObjectAnimator.ofFloat(segThumb, View.TRANSLATION_X, segThumb.translationX, targetX).apply {
+                duration = 280L
+                interpolator = appleEaseOut
+                start()
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -234,28 +367,20 @@ class MainActivity : AppCompatActivity() {
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = roundedBg(cSuccessBg, 10, Color.parseColor("#BFE3CE"), 1)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = roundedBg(cSuccessBg, 16)
+            setPadding(dp(14), dp(10), dp(10), dp(10))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(12) }
         }
-        val txt = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        txt.addView(TextView(this).apply {
-            text = "Update v${upd.version} available"
+        val txt = TextView(this).apply {
+            text = "Update v${upd.version} ready"
             setTextColor(cSuccessFg)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTypeface(null, Typeface.BOLD)
-        })
-        txt.addView(TextView(this).apply {
-            text = "Saved login stays preserved."
-            setTextColor(cMuted)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-        })
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
         val btn = makeButton("Update", primary = true) {
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(upd.downloadUrl)))
         }.apply {
@@ -271,6 +396,7 @@ class MainActivity : AppCompatActivity() {
     private fun startInitialFlow() {
         val saved = credStore.load()
         if (saved != null) {
+            headerMeta.text = saved.first
             runCheckinFlow()
         } else {
             showLoginScreen()
@@ -281,11 +407,13 @@ class MainActivity : AppCompatActivity() {
         return Button(this).apply {
             text = label
             isAllCaps = false
+            stateListAnimator = null
             setTextColor(if (primary) Color.WHITE else cText)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setTypeface(null, Typeface.BOLD)
-            background = roundedBg(if (primary) cPrimary else cSecBg, 10, if (primary) null else cBorder, 1)
-            setPadding(dp(16), dp(10), dp(16), dp(10))
+            background = roundedBg(if (primary) cPrimary else cSecBg, 22)
+            setPadding(dp(18), dp(10), dp(18), dp(10))
+            attachApplePressScale(this)
             setOnClickListener { onClick() }
         }
     }
@@ -294,48 +422,23 @@ class MainActivity : AppCompatActivity() {
         return TextView(this).apply {
             text = label
             setTextColor(fg)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTypeface(null, Typeface.BOLD)
-            background = roundedBg(bg, 6)
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+            background = roundedBg(bg, 999)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
         }
-    }
-
-    private fun renderDayTabs(selectedKey: String) {
-        activeDayKey = selectedKey
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(12) }
-        }
-        val items = listOf("yesterday" to "Yesterday", "today" to "Today", "tomorrow" to "Tomorrow")
-        items.forEachIndexed { idx, (key, title) ->
-            val btn = makeButton(title, primary = (key == selectedKey)) {
-                loadScheduleTab(key)
-            }.apply {
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setPadding(dp(8), dp(8), dp(8), dp(8))
-                layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply {
-                    if (idx > 0) marginStart = dp(8)
-                }
-            }
-            row.addView(btn)
-        }
-        cardContainer.addView(row)
     }
 
     private fun renderFooter() {
         footerContainer.removeAllViews()
-        val checkBtn = makeButton("Check Again", primary = true) { runCheckinFlow() }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginEnd = dp(8) }
+        val checkBtn = makeButton("Check In", primary = true) { runCheckinFlow() }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f).apply { marginEnd = dp(10) }
         }
-        val switchBtn = makeButton("Switch Account", primary = false) {
+        val switchBtn = makeButton("Account", primary = false) {
             val saved = credStore.load()
             showLoginScreen(prefillUser = saved?.first.orEmpty())
         }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f)
+            layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f)
         }
         footerContainer.addView(checkBtn)
         footerContainer.addView(switchBtn)
@@ -347,29 +450,34 @@ class MainActivity : AppCompatActivity() {
         currentSemester = null
         scheduleCache.clear()
         lastTodayOutcome = null
+        segContainer.visibility = View.GONE
+        headerMeta.text = "v${currentVersionName()}"
         cardContainer.removeAllViews()
         footerContainer.removeAllViews()
 
         cardContainer.addView(TextView(this).apply {
             text = "Sign in with XMUM CAS"
             setTextColor(cText)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-            setTypeface(null, Typeface.BOLD)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            setTypeface(Typeface.DEFAULT_BOLD)
+            letterSpacing = -0.02f
         })
         cardContainer.addView(TextView(this).apply {
-            text = "Encrypted locally in Android Keystore — preserved across updates."
+            text = "Encrypted locally on your device."
             setTextColor(cMuted)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(0, dp(4), 0, dp(14))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(0, dp(4), 0, dp(16))
         })
 
         val userInput = EditText(this).apply {
-            hint = "Student ID (e.g. CST2309001)"
+            hint = "Student ID"
+            setHintTextColor(cSubtle)
             setText(prefillUser)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
-            background = roundedBg(cSurfaceAlt, 8, cBorder, 1)
-            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = roundedBg(cBg, 14, cBorder, 1)
+            setPadding(dp(14), dp(13), dp(14), dp(13))
             setTextColor(cText)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -377,51 +485,56 @@ class MainActivity : AppCompatActivity() {
         }
         val passInput = EditText(this).apply {
             hint = "CAS Password"
+            setHintTextColor(cSubtle)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            background = roundedBg(cSurfaceAlt, 8, cBorder, 1)
-            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = roundedBg(cBg, 14, cBorder, 1)
+            setPadding(dp(14), dp(13), dp(14), dp(13))
             setTextColor(cText)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(8) }
+            ).apply { bottomMargin = dp(10) }
         }
         val errView = TextView(this).apply {
             text = errorMessage
             setTextColor(cDangerFg)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             visibility = if (errorMessage.isNotEmpty()) View.VISIBLE else View.GONE
-            setPadding(0, dp(2), 0, dp(8))
+            setPadding(0, dp(2), 0, dp(10))
         }
-        val saveBtn = makeButton("Save & Check In", primary = true) {
+        val saveBtn = makeButton("Sign In", primary = true) {
             val u = userInput.text.toString().trim().uppercase()
             val p = passInput.text.toString()
             if (u.isEmpty() || p.isEmpty()) {
-                errView.text = "Both Student ID and password are required."
+                errView.text = "Enter Student ID and password."
                 errView.visibility = View.VISIBLE
                 return@makeButton
             }
             credStore.save(u, p)
+            headerMeta.text = u
             runCheckinFlow()
         }.apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48))
         }
 
         cardContainer.addView(userInput)
         cardContainer.addView(passInput)
         cardContainer.addView(errView)
         cardContainer.addView(saveBtn)
+        animateContentReveal(cardContainer)
     }
 
     private fun showLoading(headline: String, detail: String) {
+        segContainer.visibility = View.VISIBLE
         cardContainer.removeAllViews()
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(0, dp(36), 0, dp(36))
+            setPadding(0, dp(40), 0, dp(40))
         }
         box.addView(ProgressBar(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply { bottomMargin = dp(14) }
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply { bottomMargin = dp(14) }
         })
         box.addView(TextView(this).apply {
             text = headline
@@ -430,13 +543,15 @@ class MainActivity : AppCompatActivity() {
             setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
         })
-        box.addView(TextView(this).apply {
-            text = detail
-            setTextColor(cMuted)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            gravity = Gravity.CENTER
-            setPadding(0, dp(4), 0, 0)
-        })
+        if (detail.isNotBlank()) {
+            box.addView(TextView(this).apply {
+                text = detail
+                setTextColor(cMuted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                gravity = Gravity.CENTER
+                setPadding(0, dp(4), 0, 0)
+            })
+        }
         cardContainer.addView(box)
         renderFooter()
     }
@@ -448,8 +563,11 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val (user, pass) = creds
+        headerMeta.text = user
         val reqId = ++activeReqId
-        showLoading("Checking Attendance...", "Account · $user")
+        segContainer.visibility = View.VISIBLE
+        updateSegmentedSelection("today", animate = true)
+        showLoading("Checking in...", "")
 
         executor.execute {
             val wifi = RoomApManager.readCurrentWifiInfo(this)
@@ -513,11 +631,11 @@ class MainActivity : AppCompatActivity() {
         val dateIso = AttendanceClient.getMytDateIso(delta)
         val cached = scheduleCache[dateIso]
         if (cached != null) {
-            renderScheduleOnly(dayKey, dateIso, creds.first, cached)
+            renderScheduleOnly(dayKey, dateIso, cached)
             return
         }
         val reqId = ++activeReqId
-        showLoading("Loading ${dayKey.replaceFirstChar { it.uppercase() }}'s classes...", dateIso)
+        showLoading("Loading schedule...", dateIso)
         executor.execute {
             try {
                 val res = AttendanceClient.runAttendanceCheckin(
@@ -533,7 +651,7 @@ class MainActivity : AppCompatActivity() {
                 currentSemester = res.semesterId
                 scheduleCache[dateIso] = res.classes
                 safeUi {
-                    if (reqId == activeReqId) renderScheduleOnly(dayKey, dateIso, creds.first, res.classes)
+                    if (reqId == activeReqId) renderScheduleOnly(dayKey, dateIso, res.classes)
                 }
             } catch (auth: AuthError) {
                 safeUi { showLoginScreen(prefillUser = creds.first, errorMessage = auth.message ?: "CAS login failed.") }
@@ -543,23 +661,18 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun renderScheduleOnly(dayKey: String, dateIso: String, user: String, classes: List<ClassSession>) {
+    private fun renderScheduleOnly(dayKey: String, dateIso: String, classes: List<ClassSession>) {
+        segContainer.visibility = View.VISIBLE
         cardContainer.removeAllViews()
-        renderDayTabs(dayKey)
         cardContainer.addView(TextView(this).apply {
-            text = "${dayKey.replaceFirstChar { it.uppercase() }}'s Schedule"
-            setTextColor(cText)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            setTypeface(null, Typeface.BOLD)
-        })
-        cardContainer.addView(TextView(this).apply {
-            text = "$dateIso · $user"
-            setTextColor(cMuted)
+            text = dateIso
+            setTextColor(cSubtle)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(0, dp(2), 0, dp(10))
+            setPadding(0, 0, 0, dp(6))
         })
         renderClassesList(classes, dayKey)
         renderFooter()
+        animateContentReveal(cardContainer)
     }
 
     private fun renderTodayOutcome(
@@ -568,32 +681,34 @@ class MainActivity : AppCompatActivity() {
         wifi: WifiSnapshot,
         apMatch: ApMatchResult?
     ) {
+        segContainer.visibility = View.VISIBLE
+        headerMeta.text = user
         cardContainer.removeAllViews()
-        renderDayTabs("today")
 
         when (outcome.status) {
             "signed_in", "already_signed_in" -> {
                 val cls = outcome.primaryClass
                 val banner = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
-                    background = roundedBg(cSuccessBg, 10, Color.parseColor("#BFE3CE"), 1)
-                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    background = roundedBg(cSuccessBg, 14)
+                    setPadding(dp(14), dp(12), dp(14), dp(12))
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
                     ).apply { bottomMargin = dp(12) }
                 }
                 banner.addView(TextView(this).apply {
-                    text = if (outcome.status == "signed_in") "Attendance Confirmed!" else "Already Signed In"
+                    text = if (outcome.status == "signed_in") "Signed in" else "Already signed in"
                     setTextColor(cSuccessFg)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
                     setTypeface(null, Typeface.BOLD)
                 })
                 if (cls != null) {
                     banner.addView(TextView(this).apply {
-                        text = "${cls.title} · Room ${cls.roomName.ifBlank { "Campus" }}"
+                        text = "${cls.title} · ${cls.roomName.ifBlank { "Campus" }}"
                         setTextColor(cMuted)
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                        setPadding(0, dp(2), 0, 0)
                     })
                 }
                 cardContainer.addView(banner)
@@ -603,38 +718,38 @@ class MainActivity : AppCompatActivity() {
                 val detail = when {
                     outcome.needsPin -> outcome.message
                     apMatch?.status == "different_ap" ->
-                        "${outcome.message}\n\nConnected to a different AP (${apMatch.bssid}) instead of $room — toggle Wi-Fi off/on once seated."
+                        "Connected to ${apMatch.bssid} instead of $room. Toggle Wi-Fi once seated."
                     apMatch?.status == "off_campus" ->
-                        "Not connected to Student / Student-5G Wi-Fi (currently on ${wifi.ssid})."
+                        "Switch to Student or Student-5G Wi-Fi."
                     else -> outcome.message
                 }
                 val banner = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
-                    background = roundedBg(cDangerBg, 10, Color.parseColor("#F5B5B5"), 1)
-                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    background = roundedBg(cDangerBg, 14)
+                    setPadding(dp(14), dp(12), dp(14), dp(12))
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
                     ).apply { bottomMargin = dp(12) }
                 }
                 banner.addView(TextView(this).apply {
-                    text = if (outcome.needsPin) "Attendance PIN Required" else "Sign-In Failed"
+                    text = if (outcome.needsPin) "PIN required" else "Sign-in failed"
                     setTextColor(cDangerFg)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
                     setTypeface(null, Typeface.BOLD)
                 })
                 banner.addView(TextView(this).apply {
                     text = detail
                     setTextColor(cText)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                    setPadding(0, dp(4), 0, dp(8))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    setPadding(0, dp(4), 0, dp(10))
                 })
                 if (outcome.needsPin) {
                     banner.addView(makeButton("Enter PIN", primary = true) {
                         showPinDialog(outcome.primaryClass?.title ?: "Class")
                     })
                 } else {
-                    banner.addView(makeButton("Open Wi-Fi Settings", primary = false) {
+                    banner.addView(makeButton("Wi-Fi Settings", primary = false) {
                         openWifiSettings()
                     })
                 }
@@ -642,76 +757,74 @@ class MainActivity : AppCompatActivity() {
             }
             else -> {
                 cardContainer.addView(TextView(this).apply {
-                    text = "No Open Attendance Right Now"
+                    text = "No open attendance"
                     setTextColor(cText)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
                     setTypeface(null, Typeface.BOLD)
+                    setPadding(0, 0, 0, dp(4))
                 })
             }
         }
 
-        cardContainer.addView(TextView(this).apply {
-            text = "Today's schedule (${outcome.dateIso}) · $user"
-            setTextColor(cMuted)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(0, dp(2), 0, dp(8))
-        })
         renderClassesList(outcome.classes, "today")
         renderFooter()
+        animateContentReveal(cardContainer)
     }
 
     private fun renderErrorCard(headline: String, message: String, showWifiButton: Boolean) {
+        segContainer.visibility = View.VISIBLE
         cardContainer.removeAllViews()
-        renderDayTabs("today")
         cardContainer.addView(TextView(this).apply {
             text = headline
             setTextColor(cDangerFg)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
             setTypeface(null, Typeface.BOLD)
         })
         cardContainer.addView(TextView(this).apply {
             text = message
             setTextColor(cMuted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setPadding(0, dp(6), 0, dp(12))
+            setPadding(0, dp(6), 0, dp(14))
         })
         if (showWifiButton) {
-            cardContainer.addView(makeButton("Open Wi-Fi Settings", primary = false) { openWifiSettings() })
+            cardContainer.addView(makeButton("Wi-Fi Settings", primary = false) { openWifiSettings() })
         }
         renderFooter()
+        animateContentReveal(cardContainer)
     }
 
     private fun renderClassesList(classes: List<ClassSession>, dayKey: String) {
         if (classes.isEmpty()) {
             cardContainer.addView(TextView(this).apply {
-                text = "No classes scheduled for this day."
+                text = "No classes scheduled."
                 setTextColor(cMuted)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                setPadding(0, dp(12), 0, dp(12))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                setPadding(0, dp(14), 0, dp(14))
             })
             return
         }
-        for (cls in classes) {
+        classes.forEachIndexed { idx, cls ->
+            if (idx > 0) {
+                cardContainer.addView(View(this).apply {
+                    setBackgroundColor(cDivider)
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
+                })
+            }
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                background = roundedBg(cSurfaceAlt, 9, cBorder, 1)
-                setPadding(dp(12), dp(10), dp(12), dp(10))
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(8) }
+                setPadding(0, dp(12), 0, dp(12))
             }
             val left = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    marginEnd = dp(8)
+                    marginEnd = dp(10)
                 }
             }
             left.addView(TextView(this).apply {
                 text = cls.title
                 setTextColor(cText)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                 setTypeface(null, Typeface.BOLD)
             })
             val room = cls.roomName.ifBlank { "Campus" }
@@ -719,20 +832,21 @@ class MainActivity : AppCompatActivity() {
             left.addView(TextView(this).apply {
                 text = "$timeRange · $room"
                 setTextColor(cMuted)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setPadding(0, dp(2), 0, 0)
             })
             row.addView(left)
 
             if (dayKey == "today" && cls.isOpenForStudent) {
                 row.addView(makeButton("Check In", primary = true) { runCheckinFlow() }.apply {
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                    setPadding(dp(12), dp(6), dp(12), dp(6))
-                    minHeight = dp(32)
+                    setPadding(dp(14), dp(6), dp(14), dp(6))
+                    minHeight = dp(34)
                 })
             } else {
                 val (badgeTxt, bBg, bFg) = when {
                     cls.isSignedIn -> Triple("Signed In", cSuccessBg, cSuccessFg)
-                    cls.isOpenForStudent -> Triple("OPEN", cWarnBg, cWarnFg)
+                    cls.isOpenForStudent -> Triple("Open", cWarnBg, cWarnFg)
                     cls.statusCode == "2" -> Triple("N/A", cNeutralBg, cNeutralFg)
                     dayKey == "tomorrow" -> Triple("Upcoming", cNeutralBg, cNeutralFg)
                     dayKey == "yesterday" -> Triple("Past", cNeutralBg, cNeutralFg)
@@ -746,16 +860,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun showPinDialog(courseLabel: String) {
         val input = EditText(this).apply {
-            hint = "Enter lecturer PIN"
+            hint = "Attendance PIN"
             inputType = InputType.TYPE_CLASS_TEXT
+            background = roundedBg(cBg, 12, cBorder, 1)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
         }
         val wrap = FrameLayout(this).apply {
-            setPadding(dp(20), dp(10), dp(20), 0)
+            setPadding(dp(20), dp(12), dp(20), 0)
             addView(input)
         }
         AlertDialog.Builder(this)
             .setTitle("Attendance PIN")
-            .setMessage("Enter attendance code for $courseLabel:")
+            .setMessage(courseLabel)
             .setView(wrap)
             .setPositiveButton("Sign In") { _, _ ->
                 val pin = input.text.toString().trim()
