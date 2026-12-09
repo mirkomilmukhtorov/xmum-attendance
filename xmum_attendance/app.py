@@ -40,7 +40,14 @@ from .credentials import (
     switch_saved_account,
 )
 from .notifier import AttendanceWatcher, send_notification
-from .room_ap import check_room_ap_match, get_current_wifi_info, report_verified_room_ap
+from .room_ap import (
+    check_room_ap_match,
+    get_current_wifi_info,
+    get_live_wifi_telemetry,
+    is_ap_hud_enabled,
+    report_verified_room_ap,
+    request_macos_location_access,
+)
 from .tray_macos import MacStatusTray
 from .updater import apply_update, check_for_update
 from .wifi import ensure_campus_wifi, should_skip_wifi_refresh
@@ -697,8 +704,10 @@ def run_gui(args: argparse.Namespace) -> int:
     def sc(px: int) -> int:
         return max(1, int(round(px * dpi_scale)))
 
+    hud_enabled = is_ap_hud_enabled(cli_flag=bool(getattr(args, "ap_hud", False)))
     win_w = sc(560)
-    win_h = sc(706 if sys.platform == "darwin" else 688)
+    base_h = 706 if sys.platform == "darwin" else 688
+    win_h = sc(base_h + (54 if hud_enabled else 0))
     sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
     root.geometry(f"{win_w}x{win_h}+{(sw - win_w) // 2}+{(sh - win_h) // 2}")
 
@@ -1169,6 +1178,69 @@ def run_gui(args: argparse.Namespace) -> int:
     main_area = tk.Frame(root, bg=C["BG"], padx=sc(24), pady=sc(16))
     main_area.pack(fill="both", expand=True)
 
+    hud_after_id: List[Optional[str]] = [None]
+    hud_closed: List[bool] = [False]
+    hud_in_flight: List[bool] = [False]
+    hud_widgets: Dict[str, Any] = {}
+
+    if hud_enabled:
+        hud_wrap = tk.Frame(main_area, bg=C["BORDER"], padx=1, pady=1)
+        hud_wrap.pack(fill="x", pady=(0, sc(10)))
+        hud_bar = tk.Frame(hud_wrap, bg=C["SURFACE"], padx=sc(12), pady=sc(7))
+        hud_bar.pack(fill="x")
+
+        hud_head_row = tk.Frame(hud_bar, bg=C["SURFACE"])
+        hud_head_row.pack(fill="x")
+        hud_dot = tk.Label(hud_head_row, text="●", font=(FONT, 9, "bold"), fg=C["SUBTLE"], bg=C["SURFACE"])
+        hud_dot.pack(side="left", padx=(0, sc(6)))
+        hud_head_var = tk.StringVar(value="Scanning live Wi-Fi AP...")
+        hud_head_lbl = tk.Label(
+            hud_head_row,
+            textvariable=hud_head_var,
+            font=(FONT, 9, "bold"),
+            fg=C["TEXT"],
+            bg=C["SURFACE"],
+            anchor="w",
+        )
+        hud_head_lbl.pack(side="left", fill="x", expand=True)
+
+        hud_unlock_lbl: Optional[tk.Label] = None
+        if sys.platform == "darwin":
+            hud_unlock_lbl = tk.Label(
+                hud_head_row,
+                text="",
+                font=(FONT, 8, "bold"),
+                fg=C["PRIMARY"],
+                bg=C["SURFACE"],
+                cursor="hand2",
+            )
+            hud_unlock_lbl.pack(side="right", padx=(sc(6), 0))
+            hud_unlock_lbl.bind("<Button-1>", lambda _e: request_macos_location_access())
+
+        hud_det_var = tk.StringVar(value="Private AP monitor · live")
+        hud_det_lbl = tk.Label(
+            hud_bar,
+            textvariable=hud_det_var,
+            font=(FONT, 8),
+            fg=C["MUTED"],
+            bg=C["SURFACE"],
+            anchor="w",
+        )
+        hud_det_lbl.pack(fill="x", pady=(sc(2), 0))
+        hud_widgets.update(
+            {
+                "wrap": hud_wrap,
+                "bar": hud_bar,
+                "head_row": hud_head_row,
+                "dot": hud_dot,
+                "head_lbl": hud_head_lbl,
+                "det_lbl": hud_det_lbl,
+                "unlock_lbl": hud_unlock_lbl,
+                "head_var": hud_head_var,
+                "det_var": hud_det_var,
+            }
+        )
+
     card_border = tk.Frame(main_area, bg=C["BORDER"], padx=1, pady=1)
     card_border.pack(fill="both", expand=True)
     card = tk.Frame(card_border, bg=C["SURFACE"], padx=sc(22), pady=sc(18))
@@ -1223,11 +1295,88 @@ def run_gui(args: argparse.Namespace) -> int:
             threading.Thread(target=disable_background_watch, daemon=True).start()
 
     def on_quit() -> None:
+        hud_closed[0] = True
+        if hud_after_id[0] is not None:
+            try:
+                root.after_cancel(hud_after_id[0])
+            except Exception:
+                pass
+            hud_after_id[0] = None
         stop_inproc_watcher()
         if tray_ref[0] is not None:
             tray_ref[0].destroy()
             tray_ref[0] = None
         root.destroy()
+
+    def _hud_target_room() -> str:
+        classes = list(last_today_result.get("classes") or [])
+        if not classes:
+            today_iso = get_kl_now()[0]
+            cached = schedule_cache.get(today_iso)
+            if isinstance(cached, dict):
+                classes = list(cached.get("classes") or [])
+        for cls in classes:
+            if is_open_for_student(cls) and cls.get("roomName"):
+                return str(cls["roomName"]).strip()
+        _, now_hhmm, _, _ = get_kl_now()
+        for cls in classes:
+            end_t = str(cls.get("endClassTime") or "")
+            if end_t and end_t >= now_hhmm and cls.get("roomName"):
+                return str(cls["roomName"]).strip()
+        for cls in classes:
+            if cls.get("roomName"):
+                return str(cls["roomName"]).strip()
+        return ""
+
+    def _apply_hud_snapshot(snap: Dict[str, Any]) -> None:
+        if hud_closed[0] or not hud_widgets or not root.winfo_exists():
+            return
+        kind = snap.get("kind", "neutral")
+        if kind == "safe":
+            bg, border, fg = C["SUCCESS_BG"], "#BFE3CE", C["SUCCESS_FG"]
+        elif kind == "warn":
+            bg, border, fg = C["WARN_BG"], "#F5D08A", C["WARN_FG"]
+        elif kind == "danger":
+            bg, border, fg = C["DANGER_BG"], "#F5B5B5", C["DANGER_FG"]
+        else:
+            bg, border, fg = C["SURFACE"], C["BORDER"], C["TEXT"]
+
+        hud_widgets["wrap"].config(bg=border)
+        hud_widgets["bar"].config(bg=bg)
+        hud_widgets["head_row"].config(bg=bg)
+        hud_widgets["dot"].config(bg=bg, fg=fg)
+        hud_widgets["head_lbl"].config(bg=bg, fg=fg)
+        hud_widgets["det_lbl"].config(bg=bg, fg=C["MUTED"])
+        hud_widgets["head_var"].set(str(snap.get("headline") or "Live Wi-Fi telemetry"))
+        hud_widgets["det_var"].set(str(snap.get("detail") or ""))
+        unlock_lbl = hud_widgets.get("unlock_lbl")
+        if unlock_lbl is not None:
+            show_unlock = bool(snap.get("redacted")) and bool(snap.get("on_campus"))
+            unlock_lbl.config(bg=bg, text="Unlock BSSID" if show_unlock else "")
+
+    def schedule_hud_poll() -> None:
+        if not hud_enabled or hud_closed[0] or not root.winfo_exists():
+            return
+        if hud_in_flight[0]:
+            hud_after_id[0] = root.after(3000, schedule_hud_poll)
+            return
+        hud_in_flight[0] = True
+        room = _hud_target_room()
+        sync_on = not args.no_ap_sync
+
+        def poll_bg() -> None:
+            try:
+                snap = get_live_wifi_telemetry(room, sync_enabled=sync_on)
+            except Exception:
+                snap = None
+            finally:
+                hud_in_flight[0] = False
+            if snap is not None and not hud_closed[0] and root.winfo_exists():
+                root.after(0, lambda s=snap: _apply_hud_snapshot(s))
+            if not hud_closed[0] and root.winfo_exists():
+                hud_after_id[0] = root.after(3000, schedule_hud_poll)
+
+        threading.Thread(target=poll_bg, daemon=True).start()
 
     tray_ref[0] = MacStatusTray(
         root,
@@ -2104,6 +2253,8 @@ def run_gui(args: argparse.Namespace) -> int:
             root.after(0, lambda i=info: show_update_banner(i))
 
     threading.Thread(target=check_updates_bg, daemon=True).start()
+    if hud_enabled:
+        schedule_hud_poll()
 
     cleanup_legacy_background_watch_once()
     if args.reset:
@@ -2129,6 +2280,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--no-wifi-refresh", action="store_true", help="Do not force Wi-Fi AP re-association before check-in")
     parser.add_argument("--no-ap-sync", action="store_true", help="Do not sync anonymous Room-AP BSSIDs with community VPS")
     parser.add_argument("--watch", action="store_true", help="Watch schedule in background/read-only mode and notify when attendance opens")
+    parser.add_argument("--ap-hud", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
     if args.cli or args.watch:

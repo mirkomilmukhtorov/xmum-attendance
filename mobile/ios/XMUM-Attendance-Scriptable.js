@@ -19,6 +19,7 @@ const ROOM_RE = /^[A-Z0-9#._/\- ]{2,40}$/;
 const PIN_ERROR_RE = /code|pin|验证码|签到码|口令/i;
 const KEY_USER = "xmum_att_user";
 const KEY_PASS = "xmum_att_pass";
+const KEY_AP_HUD = "xmum_att_ap_hud";
 const UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
@@ -546,6 +547,15 @@ function parseBoolOption(val, defaultVal) {
   return defaultVal;
 }
 
+function parseRssiDbm(rssi) {
+  if (rssi == null || String(rssi).trim() === "") return null;
+  const m = /-?\d+(?:\.\d+)?/.exec(String(rssi).trim());
+  if (!m) return null;
+  const dbm = Number(m[0]);
+  if (!Number.isFinite(dbm) || dbm >= 0 || dbm < -120) return null;
+  return Math.round(dbm);
+}
+
 function parsePositiveInt(val, defaultVal, { min = 1, max = 10 } = {}) {
   if (val == null || String(val).trim() === "") return defaultVal;
   const n = Number(String(val).trim());
@@ -563,8 +573,11 @@ function parseShortcutParam(raw) {
     ssid: "",
     bssid: "",
     band: "",
+    rssiDbm: null,
     signalPct: null,
     syncAp: true,
+    showAp: false,
+    hudToggle: "",
     registryUrl: AP_REGISTRY_URL,
   };
   if (raw == null) return base;
@@ -585,6 +598,13 @@ function parseShortcutParam(raw) {
       const lower = text.toLowerCase();
       if (lower === "reset") {
         base.reset = true;
+      } else if (lower === "hud-on" || lower === "ap-hud-on") {
+        base.hudToggle = "on";
+      } else if (lower === "hud-off" || lower === "ap-hud-off") {
+        base.hudToggle = "off";
+      } else if (lower === "hud" || lower === "radar") {
+        base.mode = "hud";
+        base.showAp = true;
       } else if (lower === "smart" || lower === "loop") {
         base.mode = "smart";
         base.maxAttempts = 2;
@@ -618,14 +638,28 @@ function parseShortcutParam(raw) {
   base.pin = String(pick("pin", "code") || "").trim();
   base.ssid = String(pick("ssid", "network", "networkname", "network name") || "").trim().slice(0, 64);
   base.bssid = normalizeBssid(pick("bssid", "ap", "mac"));
+  base.rssiDbm = parseRssiDbm(pick("rssi"));
   base.signalPct = rssiToSignalPct(pick("rssi"), pick("signalpct", "signal_pct", "signal"));
   base.band = inferWifiBand(pick("band"), pick("channel", "channelnumber", "channel number"), base.ssid);
   base.syncAp = parseBoolOption(pick("syncap", "sync_ap", "sync"), true);
+  base.showAp = parseBoolOption(pick("showap", "show_ap", "hud", "aphud", "ap_hud"), false);
   const customUrl = String(pick("registryurl", "registry_url") || "").trim().replace(/\/+$/, "");
   if (customUrl && /^https?:\/\//i.test(customUrl)) base.registryUrl = customUrl;
 
+  if (modeRaw === "hud-on" || modeRaw === "ap-hud-on") {
+    base.hudToggle = "on";
+    return base;
+  }
+  if (modeRaw === "hud-off" || modeRaw === "ap-hud-off") {
+    base.hudToggle = "off";
+    return base;
+  }
+
   const hasWifiOrAttempt = attemptRaw !== undefined || Boolean(base.ssid || base.bssid || base.signalPct != null);
-  if (modeRaw === "smart" || modeRaw === "check" || modeRaw === "loop") {
+  if (modeRaw === "hud" || modeRaw === "radar") {
+    base.mode = "hud";
+    base.showAp = true;
+  } else if (modeRaw === "smart" || modeRaw === "check" || modeRaw === "loop") {
     base.mode = "smart";
   } else if (modeRaw === "checkin" || modeRaw === "refresh_done") {
     base.mode = "checkin";
@@ -637,6 +671,26 @@ function parseShortcutParam(raw) {
   const defaultMax = base.mode === "smart" ? (attemptRaw !== undefined ? 3 : 2) : 1;
   base.maxAttempts = parsePositiveInt(maxAttemptsRaw, defaultMax, { min: 1, max: 5 });
   return base;
+}
+
+function formatApHudSummary(apMatch, wifi, roomLabel = "") {
+  const normRoom = normalizeRoomName(roomLabel || (apMatch && apMatch.roomName) || "");
+  const status = (apMatch && apMatch.status) || (isCampusSsid(wifi && wifi.ssid) ? "unknown" : "off_campus");
+  let badge = "CAMPUS";
+  if (status === "matched") badge = normRoom ? `SAFE (${normRoom})` : "SAFE";
+  else if (status === "different_ap") badge = normRoom ? `WRONG AP (${normRoom})` : "WRONG AP";
+  else if (status === "off_campus") badge = "OFF CAMPUS";
+  else if (status === "unknown") badge = normRoom ? `UNMAPPED (${normRoom})` : "CAMPUS";
+  else if (status === "missing_bssid") badge = normRoom ? `NO BSSID (${normRoom})` : "NO BSSID";
+
+  const parts = [badge];
+  if (wifi && wifi.ssid) parts.push(wifi.ssid);
+  if (wifi && typeof wifi.signalPct === "number") {
+    parts.push(typeof wifi.rssiDbm === "number" ? `${wifi.signalPct}% (${wifi.rssiDbm} dBm)` : `${wifi.signalPct}%`);
+  }
+  if (wifi && wifi.band) parts.push(wifi.band);
+  if (wifi && wifi.bssid) parts.push(`AP ${wifi.bssid}`);
+  return parts.join(" · ");
 }
 
 function sleepMs(ms) {
@@ -1180,7 +1234,9 @@ async function executeAttendanceFlow(opts, deps) {
     sleepFn = sleepMs,
   } = deps;
 
+  const isHudOnly = opts.mode === "hud";
   const isSmart = opts.mode === "smart";
+  const hudEnabled = Boolean(opts.showAp || deps.hudEnabled);
   const attempt = Math.max(1, Number(opts.attempt) || 1);
   const maxAttempts = Math.max(1, Number(opts.maxAttempts) || (isSmart ? 2 : 1));
   const isFinalAttempt = !isSmart || attempt >= maxAttempts;
@@ -1189,6 +1245,7 @@ async function executeAttendanceFlow(opts, deps) {
     ssid: opts.ssid,
     bssid: opts.bssid,
     band: opts.band,
+    rssiDbm: opts.rssiDbm,
     signalPct: opts.signalPct,
   };
   const apDeps = {
@@ -1199,11 +1256,15 @@ async function executeAttendanceFlow(opts, deps) {
     syncAp: opts.syncAp,
     registryUrl: opts.registryUrl,
   };
+  const withHudLine = (body, apMatch, roomLabel = "") => {
+    if (!hudEnabled || !hasWifiInfo) return body;
+    return `${body}\nAP: ${formatApHudSummary(apMatch, wifi, roomLabel)}`;
+  };
 
   let pinCode = opts.pin || "";
 
   try {
-    const netAttempts = isSmart && attempt === 1 ? 1 : 3;
+    const netAttempts = isSmart && attempt === 1 ? 1 : isHudOnly ? 1 : 3;
     const session = await withNetworkRetry(() => loginCas(creds.username, creds.password), {
       attempts: netAttempts,
       baseDelayMs: 1500,
@@ -1217,17 +1278,50 @@ async function executeAttendanceFlow(opts, deps) {
     });
     const open = classes.filter(isOpenForStudent);
 
+    if (isHudOnly) {
+      const { timeHHMM } = getMytParts(nowDate());
+      const targetCls =
+        open[0] ||
+        classes.find((c) => isClassActiveNow(c, timeHHMM)) ||
+        classes.find((c) => String(c.endClassTime || "") >= timeHHMM) ||
+        classes[0] ||
+        null;
+      const targetRoom = (targetCls && targetCls.roomName) || "";
+      const targetCourse = targetCls ? `${targetCls.courseCode || ""} ${targetCls.courseName || ""}`.trim() : "";
+      const apMatch = await checkRoomApMatch(targetRoom, wifi, apDeps);
+      const summary = formatApHudSummary(apMatch, wifi, targetRoom);
+      const title =
+        apMatch.status === "matched"
+          ? "XMUM AP Radar ✅"
+          : apMatch.status === "different_ap"
+          ? "XMUM AP Radar ⚠️"
+          : apMatch.status === "off_campus"
+          ? "XMUM AP Radar ❌"
+          : "XMUM AP Radar";
+      const coursePart = targetCourse ? `${targetCourse}${open.length > 0 ? " (OPEN)" : ""}\n` : "";
+      const knownPart = typeof apMatch.knownCount === "number" && targetRoom ? ` · Mapped APs: ${apMatch.knownCount}` : "";
+      const body = `${coursePart}${summary}${knownPart}`;
+      await notify(title, body, interactive, { offerWifiSettings: apMatch.status === "off_campus" });
+      return { outcome: "hud", apMatch, output: `${title}: ${body}` };
+    }
+
     if (open.length === 0) {
       const { timeHHMM } = getMytParts(nowDate());
       const activeSigned = classes.find((c) => isClassActiveNow(c, timeHHMM) && isSignedIn(c));
       if (activeSigned) {
         await reportVerifiedRoomAp(activeSigned.roomName || "", wifi, apDeps).catch(() => {});
+        const hudMatch = hudEnabled && hasWifiInfo ? await checkRoomApMatch(activeSigned.roomName || "", wifi, apDeps).catch(() => null) : null;
         const label = `${activeSigned.courseCode || ""} ${activeSigned.courseName || ""}`.trim();
-        await notify("XMUM Attendance ✅", `Already signed in: ${label}`, interactive);
-        return { outcome: "already_signed_in", output: `XMUM Attendance ✅: Already signed in: ${label}` };
+        const body = withHudLine(`Already signed in: ${label}`, hudMatch, activeSigned.roomName || "");
+        await notify("XMUM Attendance ✅", body, interactive);
+        return { outcome: "already_signed_in", output: `XMUM Attendance ✅: ${body}` };
       }
-      await notify("XMUM Attendance", "No open attendance slot right now.", interactive);
-      return { outcome: "no_open_class", output: "XMUM Attendance: No open attendance slot right now." };
+      const nextCls = classes.find((c) => String(c.endClassTime || "") >= timeHHMM) || classes[0] || null;
+      const nextRoom = (nextCls && nextCls.roomName) || "";
+      const hudMatch = hudEnabled && hasWifiInfo ? await checkRoomApMatch(nextRoom, wifi, apDeps).catch(() => null) : null;
+      const body = withHudLine("No open attendance slot right now.", hudMatch, nextRoom);
+      await notify("XMUM Attendance", body, interactive);
+      return { outcome: "no_open_class", output: `XMUM Attendance: ${body}` };
     }
 
     const cls = open[0];
@@ -1252,7 +1346,11 @@ async function executeAttendanceFlow(opts, deps) {
         }
       } else if (apMatch.status === "off_campus") {
         const curNet = wifi.ssid ? `currently on ${wifi.ssid}` : "Wi-Fi disconnected";
-        const detail = `Not on Student / Student-5G Wi-Fi (${curNet}). Connect to Student Wi-Fi in ${roomLabel} and try again.`;
+        const detail = withHudLine(
+          `Not on Student / Student-5G Wi-Fi (${curNet}). Connect to Student Wi-Fi in ${roomLabel} and try again.`,
+          apMatch,
+          roomLabel
+        );
         await notify("XMUM Attendance ❌", detail, interactive, { offerWifiSettings: true });
         return { outcome: "failed", reason: "off_campus", apMatch, output: `XMUM Attendance ❌: ${detail}` };
       }
@@ -1289,8 +1387,10 @@ async function executeAttendanceFlow(opts, deps) {
 
     if (ok) {
       await reportVerifiedRoomAp(cls.roomName || "", wifi, apDeps).catch(() => {});
-      await notify("XMUM Attendance ✅", `Signed in: ${courseLabel} (${roomLabel})`, interactive);
-      return { outcome: "signed_in", apMatch, output: `XMUM Attendance ✅: Signed in: ${courseLabel} (${roomLabel})` };
+      const okMatch = apMatch && apMatch.matched ? apMatch : { status: "matched", matched: true, roomName: cls.roomName || "" };
+      const body = withHudLine(`Signed in: ${courseLabel} (${roomLabel})`, okMatch, roomLabel);
+      await notify("XMUM Attendance ✅", body, interactive);
+      return { outcome: "signed_in", apMatch, output: `XMUM Attendance ✅: ${body}` };
     }
 
     // In smart mode before the final attempt, if check-in still failed while the slot remains open
@@ -1312,6 +1412,7 @@ async function executeAttendanceFlow(opts, deps) {
         ? `${msg} (Still on different Wi-Fi AP ${apMatch.bssid} instead of ${roomLabel}.)`
         : `Still on different Wi-Fi AP (${apMatch.bssid}) instead of ${roomLabel} — move closer or retry.`;
     }
+    errDetail = withHudLine(errDetail, apMatch, roomLabel);
     await notify("XMUM Attendance ❌", errDetail, interactive, { offerWifiSettings: !PIN_ERROR_RE.test(msg) });
     return { outcome: "failed", apMatch, output: `XMUM Attendance ❌: ${errDetail}` };
   } catch (err) {
@@ -1349,6 +1450,21 @@ async function runScriptable() {
     }
   };
 
+  if (opts.hudToggle === "on") {
+    Keychain.set(KEY_AP_HUD, "1");
+    await notifyAndOutput("XMUM Attendance", "Live AP visibility enabled (this iPhone only).", interactive);
+    Script.complete();
+    return;
+  }
+  if (opts.hudToggle === "off") {
+    if (Keychain.contains(KEY_AP_HUD)) Keychain.remove(KEY_AP_HUD);
+    await notifyAndOutput("XMUM Attendance", "Live AP visibility disabled.", interactive);
+    Script.complete();
+    return;
+  }
+
+  const hudEnabled = Keychain.contains(KEY_AP_HUD) && Keychain.get(KEY_AP_HUD) === "1";
+
   const creds = await ensureCredentials(opts.reset);
   if (!creds) {
     if (interactive) await notifyAndOutput("XMUM Attendance", "Setup cancelled.", false);
@@ -1361,6 +1477,7 @@ async function runScriptable() {
   await executeAttendanceFlow(opts, {
     creds,
     interactive,
+    hudEnabled,
     loginCas: loginCasScriptable,
     fetchSemester: fetchSemesterId,
     fetchClasses: fetchTodayClasses,
@@ -1415,6 +1532,7 @@ if (typeof module !== "undefined" && module.exports) {
     rssiToSignalPct,
     inferWifiBand,
     parseShortcutParam,
+    formatApHudSummary,
     isRetryableNetworkError,
     withNetworkRetry,
     recordLocalRoomApInCache,

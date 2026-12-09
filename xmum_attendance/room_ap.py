@@ -1,6 +1,7 @@
 """Local + optional Community VPS Room-AP BSSID helpers (anonymous roomName + MAC only)."""
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import re
@@ -13,7 +14,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from . import __version__
 from .client import build_ssl_context
-from .wifi import parse_macos_wifi_device
+from .wifi import is_campus_ip, parse_macos_wifi_device
 
 DEFAULT_REGISTRY_URL = "https://xmum-ap.149-118-48-80.sslip.io"
 
@@ -116,6 +117,151 @@ def parse_macos_wifi_summary(stdout: str) -> Dict[str, Any]:
     }
 
 
+def rssi_dbm_to_signal_pct(rssi_dbm: Any) -> Optional[int]:
+    """Convert Wi-Fi RSSI in dBm (negative) to a 0-100% signal strength estimate."""
+    if rssi_dbm is None or str(rssi_dbm).strip() == "":
+        return None
+    try:
+        dbm = float(rssi_dbm)
+    except (TypeError, ValueError):
+        return None
+    if dbm >= 0 or dbm < -120:
+        return None
+    return max(0, min(100, int(round(2.0 * (dbm + 100.0)))))
+
+
+def default_ap_hud_flag_path(platform: Optional[str] = None) -> Path:
+    plat = platform or sys.platform
+    if plat == "win32":
+        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return Path(base) / "XMUM-Attendance" / "ap_hud.enabled"
+    return Path.home() / ".xmum-attendance-ap-hud"
+
+
+def is_ap_hud_enabled(
+    *,
+    cli_flag: bool = False,
+    env: Optional[Dict[str, str]] = None,
+    flag_path: Optional[Path] = None,
+    platform: Optional[str] = None,
+) -> bool:
+    """Return True only when private local live AP HUD is explicitly opted in on this device."""
+    if cli_flag:
+        return True
+    env_map = env if env is not None else os.environ
+    raw = str(env_map.get("XMUM_AP_HUD") or "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    target = flag_path or default_ap_hud_flag_path(platform=platform)
+    try:
+        return target.is_file()
+    except Exception:
+        return False
+
+
+def get_macos_corewlan_info() -> Dict[str, Any]:
+    """Read live macOS Wi-Fi RSSI, noise, band, channel, tx rate, and (when permitted) SSID/BSSID via CoreWLAN."""
+    if sys.platform != "darwin":
+        return {}
+    try:
+        objc = ctypes.cdll.LoadLibrary("/usr/lib/libobjc.A.dylib")
+        ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreWLAN.framework/CoreWLAN")
+        objc.objc_getClass.restype = ctypes.c_void_p
+        objc.objc_getClass.argtypes = [ctypes.c_char_p]
+        objc.sel_registerName.restype = ctypes.c_void_p
+        objc.sel_registerName.argtypes = [ctypes.c_char_p]
+
+        msg_obj = ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+        msg_int = ctypes.PYFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+        msg_dbl = ctypes.PYFUNCTYPE(ctypes.c_double, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+        msg_cstr = ctypes.PYFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+
+        def _nsstr(ptr: Any) -> str:
+            if not ptr:
+                return ""
+            raw = msg_cstr(ptr, objc.sel_registerName(b"UTF8String"))
+            return raw.decode("utf-8", errors="ignore").strip() if raw else ""
+
+        cls_client = objc.objc_getClass(b"CWWiFiClient")
+        if not cls_client:
+            return {}
+        client = msg_obj(cls_client, objc.sel_registerName(b"sharedWiFiClient"))
+        iface = msg_obj(client, objc.sel_registerName(b"interface")) if client else None
+        if not iface:
+            return {}
+
+        rssi_raw = int(msg_int(iface, objc.sel_registerName(b"rssiValue")))
+        noise_raw = int(msg_int(iface, objc.sel_registerName(b"noiseMeasurement")))
+        tx_raw = float(msg_dbl(iface, objc.sel_registerName(b"transmitRate")))
+        ssid = _nsstr(msg_obj(iface, objc.sel_registerName(b"ssid")))
+        bssid = normalize_bssid(_nsstr(msg_obj(iface, objc.sel_registerName(b"bssid"))))
+
+        ch_num: Optional[int] = None
+        band = ""
+        ch_obj = msg_obj(iface, objc.sel_registerName(b"wlanChannel"))
+        if ch_obj:
+            c_val = int(msg_int(ch_obj, objc.sel_registerName(b"channelNumber")))
+            b_val = int(msg_int(ch_obj, objc.sel_registerName(b"channelBand")))
+            if c_val > 0:
+                ch_num = c_val
+            band = {1: "2.4 GHz", 2: "5 GHz", 3: "6 GHz"}.get(b_val, "")
+            if not band and ch_num is not None:
+                band = "2.4 GHz" if ch_num <= 14 else "5 GHz"
+
+        rssi_dbm = rssi_raw if -120 <= rssi_raw < 0 else None
+        noise_dbm = noise_raw if -120 <= noise_raw < 0 else None
+        snr_db = (rssi_dbm - noise_dbm) if (rssi_dbm is not None and noise_dbm is not None) else None
+        signal_pct = rssi_dbm_to_signal_pct(rssi_dbm)
+        tx_mbps = int(round(tx_raw)) if tx_raw > 0 else None
+
+        return {
+            "ssid": ssid,
+            "bssid": bssid,
+            "band": band,
+            "channel": ch_num,
+            "rssi_dbm": rssi_dbm,
+            "noise_dbm": noise_dbm,
+            "snr_db": snr_db,
+            "signal_pct": signal_pct,
+            "tx_mbps": tx_mbps,
+            "redacted": not bool(bssid),
+        }
+    except Exception:
+        return {}
+
+
+_LOCATION_MGR_REF: List[Any] = []
+
+
+def request_macos_location_access() -> bool:
+    """Ask macOS for When-In-Use Location access so bundled Attendance.app can read real Wi-Fi BSSIDs."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        objc = ctypes.cdll.LoadLibrary("/usr/lib/libobjc.A.dylib")
+        ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreLocation.framework/CoreLocation")
+        objc.objc_getClass.restype = ctypes.c_void_p
+        objc.objc_getClass.argtypes = [ctypes.c_char_p]
+        objc.sel_registerName.restype = ctypes.c_void_p
+        objc.sel_registerName.argtypes = [ctypes.c_char_p]
+        msg_obj = ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+        msg_void = ctypes.PYFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+
+        cls_mgr = objc.objc_getClass(b"CLLocationManager")
+        if not cls_mgr:
+            return False
+        mgr = msg_obj(msg_obj(cls_mgr, objc.sel_registerName(b"alloc")), objc.sel_registerName(b"init"))
+        if not mgr:
+            return False
+        _LOCATION_MGR_REF.append(mgr)
+        msg_void(mgr, objc.sel_registerName(b"requestWhenInUseAuthorization"))
+        return True
+    except Exception:
+        return False
+
+
 def _default_run(cmd: List[str]) -> tuple[int, str, str]:
     kwargs: Dict[str, Any] = {"capture_output": True, "text": True, "timeout": 8}
     if sys.platform == "win32" and hasattr(subprocess, "CREATE_NO_WINDOW"):
@@ -137,11 +283,23 @@ def get_current_wifi_info(
             if rc == 0:
                 return parse_windows_wifi_interface(out)
         elif plat == "darwin":
+            cw: Dict[str, Any] = get_macos_corewlan_info() if (run_fn is _default_run and sys.platform == "darwin") else {}
+            if cw.get("bssid"):
+                return cw
             _, ports_out, _ = run_fn(["networksetup", "-listallhardwareports"])
             dev = parse_macos_wifi_device(ports_out)
             rc, sum_out, _ = run_fn(["ipconfig", "getsummary", dev])
-            if rc == 0:
-                return parse_macos_wifi_summary(sum_out)
+            parsed = parse_macos_wifi_summary(sum_out) if rc == 0 else {}
+            if cw:
+                merged = dict(cw)
+                if parsed.get("ssid") and not merged.get("ssid"):
+                    merged["ssid"] = parsed["ssid"]
+                if parsed.get("bssid") and not merged.get("bssid"):
+                    merged["bssid"] = parsed["bssid"]
+                    merged["redacted"] = False
+                return merged
+            if parsed:
+                return parsed
     except Exception:
         pass
     return {"ssid": "", "bssid": "", "band": "", "signal_pct": None, "redacted": plat == "darwin"}
@@ -445,4 +603,142 @@ def check_room_ap_match(
         "status": "different_ap",
         "bssid": current_bssid,
         "message": "Different AP detected — refresh Wi-Fi once seated",
+    }
+
+
+def _get_iface_ip(
+    *,
+    platform: Optional[str] = None,
+    run_fn: Callable[[List[str]], tuple[int, str, str]] = _default_run,
+) -> str:
+    plat = platform or sys.platform
+    try:
+        if plat == "darwin":
+            _, ports_out, _ = run_fn(["networksetup", "-listallhardwareports"])
+            dev = parse_macos_wifi_device(ports_out)
+            rc, out, _ = run_fn(["ipconfig", "getifaddr", dev])
+            if rc == 0:
+                return str(out or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def get_live_wifi_telemetry(
+    target_room: str = "",
+    *,
+    sync_enabled: bool = True,
+    wifi_info: Optional[Dict[str, Any]] = None,
+    ip_addr: Optional[str] = None,
+    registry_url: Optional[str] = None,
+    cache_path: Optional[Path] = None,
+    platform: Optional[str] = None,
+    fetch_fn: Optional[Callable[[str, float], Any]] = None,
+    run_fn: Callable[[List[str]], tuple[int, str, str]] = _default_run,
+) -> Dict[str, Any]:
+    """Build a compact live Wi-Fi & Room-AP visibility snapshot for the private AP HUD."""
+    plat = platform or sys.platform
+    info = dict(wifi_info) if wifi_info is not None else get_current_wifi_info(platform=plat, run_fn=run_fn)
+    ip = str(ip_addr).strip() if ip_addr is not None else _get_iface_ip(platform=plat, run_fn=run_fn)
+    ssid = str(info.get("ssid") or "").strip()
+    bssid = normalize_bssid(info.get("bssid"))
+    band = str(info.get("band") or "").strip()
+    channel = info.get("channel")
+    rssi_dbm = info.get("rssi_dbm")
+    signal_pct = info.get("signal_pct")
+    if signal_pct is None and rssi_dbm is not None:
+        signal_pct = rssi_dbm_to_signal_pct(rssi_dbm)
+    tx_mbps = info.get("tx_mbps")
+    redacted = bool(info.get("redacted")) and not bool(bssid)
+
+    campus_ssids = {"student", "student-5g", "student 5g"}
+    on_campus = is_campus_ip(ip) or (ssid.lower() in campus_ssids)
+    norm_room = normalize_room_name(target_room)
+
+    ap_status = "off_campus" if not on_campus else ("redacted" if redacted else "unknown")
+    if on_campus and norm_room:
+        match = check_room_ap_match(
+            norm_room,
+            wifi_info=info,
+            sync_enabled=sync_enabled,
+            registry_url=registry_url,
+            cache_path=cache_path,
+            platform=plat,
+            fetch_fn=fetch_fn,
+            run_fn=run_fn,
+        )
+        ap_status = str(match.get("status") or ap_status)
+
+    sig_part = ""
+    if signal_pct is not None and rssi_dbm is not None:
+        sig_part = f"{signal_pct}% ({int(rssi_dbm)} dBm)"
+    elif signal_pct is not None:
+        sig_part = f"{signal_pct}%"
+    elif rssi_dbm is not None:
+        sig_part = f"{int(rssi_dbm)} dBm"
+
+    rf_parts: List[str] = []
+    if sig_part:
+        rf_parts.append(sig_part)
+    if band and channel:
+        rf_parts.append(f"{band} ch{channel}")
+    elif band:
+        rf_parts.append(band)
+    elif channel:
+        rf_parts.append(f"ch{channel}")
+    if tx_mbps:
+        rf_parts.append(f"{tx_mbps} Mbps")
+
+    if not on_campus:
+        kind = "danger"
+        badge = "OFF CAMPUS"
+    elif ap_status == "matched":
+        kind = "safe"
+        badge = f"SAFE · {norm_room}"
+    elif ap_status == "different_ap":
+        kind = "warn"
+        badge = f"WRONG AP · {norm_room}" if norm_room else "WRONG AP"
+    elif ap_status == "redacted":
+        kind = "neutral"
+        badge = f"CAMPUS · {norm_room}" if norm_room else "CAMPUS WI-FI"
+    else:
+        kind = "neutral"
+        badge = f"UNMAPPED · {norm_room}" if norm_room else "CAMPUS WI-FI"
+
+    headline = " · ".join([badge] + rf_parts)
+
+    det_parts: List[str] = []
+    if ssid:
+        det_parts.append(ssid)
+    if bssid:
+        det_parts.append(f"AP {bssid}")
+    elif redacted and on_campus:
+        det_parts.append("BSSID hidden by macOS")
+    if ip:
+        det_parts.append(f"IP {ip}")
+    if not on_campus:
+        det_parts.append("Connect to Student / Student-5G")
+    elif ap_status == "different_ap":
+        det_parts.append("Not classroom AP")
+    elif ap_status == "unknown" and norm_room and bssid:
+        det_parts.append("No AP mapped yet")
+
+    detail = " · ".join(det_parts) or "Live Wi-Fi telemetry"
+
+    return {
+        "kind": kind,
+        "ap_status": ap_status,
+        "on_campus": on_campus,
+        "target_room": norm_room,
+        "ssid": ssid,
+        "bssid": bssid,
+        "band": band,
+        "channel": channel,
+        "rssi_dbm": rssi_dbm,
+        "signal_pct": signal_pct,
+        "tx_mbps": tx_mbps,
+        "ip": ip,
+        "redacted": redacted,
+        "headline": headline,
+        "detail": detail,
     }

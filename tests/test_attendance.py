@@ -1240,7 +1240,7 @@ class TestAttendance(unittest.TestCase):
         def styled_entries(root):
             return [w for w in walk_widgets(root) if hasattr(w, "get_value") and hasattr(w, "set_value")]
 
-        def run_gui_scenario(cred_store, checkin_fn, fetch_date_fn, driver_fn, askyesno_answers=None, *, bg_installed=False, initial_prefs=None):
+        def run_gui_scenario(cred_store, checkin_fn, fetch_date_fn, driver_fn, askyesno_answers=None, *, bg_installed=False, initial_prefs=None, hud_enabled=False, hud_snap=None):
             created_roots = []
             tray_events = []
             confirm_prompts = []
@@ -1360,6 +1360,17 @@ class TestAttendance(unittest.TestCase):
                 mock.patch("xmum_attendance.app.MacStatusTray", FakeTray),
                 mock.patch("xmum_attendance.app.AttendanceWatcher", FakeWatcher),
                 mock.patch("xmum_attendance.app.check_for_update", return_value=None),
+                mock.patch("xmum_attendance.app.is_ap_hud_enabled", return_value=hud_enabled),
+                mock.patch(
+                    "xmum_attendance.app.get_live_wifi_telemetry",
+                    return_value=hud_snap or {
+                        "kind": "safe",
+                        "headline": "SAFE · A1#G08 · 92% (-54 dBm) · 5 GHz ch124",
+                        "detail": "Student-5G · AP aa:bb:cc:dd:ee:11 · IP 10.72.213.240",
+                        "redacted": False,
+                        "on_campus": True,
+                    },
+                ),
                 mock.patch("xmum_attendance.background.enable_background_watch", side_effect=lambda *a, **kw: bg_events.append("enable")),
                 mock.patch("xmum_attendance.app.is_background_watch_installed", return_value=bg_installed),
                 mock.patch("xmum_attendance.app.disable_background_watch", side_effect=lambda *a, **kw: bg_events.append("disable")),
@@ -1488,6 +1499,7 @@ class TestAttendance(unittest.TestCase):
             self.assertIn("Already Signed In", signed_labels)
             self.assertIn("Refresh Wi-Fi", signed_labels)
             self.assertNotIn("Sync APs", signed_labels)
+            self.assertFalse(any("SAFE ·" in lbl or "Scanning live Wi-Fi AP" in lbl for lbl in signed_labels))
 
             click_button(root, "Close")
 
@@ -1599,6 +1611,17 @@ class TestAttendance(unittest.TestCase):
             click_button(root, "Close")
 
         run_gui_scenario(store_3, checkin_3, fetch_date_1, driver_3)
+
+        # Scenario 4: Private AP HUD enabled -> renders live AP visibility bar (never shown when disabled)
+        store_4 = {"active": "CST2309001", "accounts": {"CST2309001": "good_pw"}}
+
+        def driver_4(root):
+            labels = label_texts(root)
+            self.assertIn("SAFE · A1#G08 · 92% (-54 dBm) · 5 GHz ch124", labels)
+            self.assertIn("Student-5G · AP aa:bb:cc:dd:ee:11 · IP 10.72.213.240", labels)
+            click_button(root, "Close")
+
+        run_gui_scenario(store_4, checkin_1, fetch_date_1, driver_4, hud_enabled=True)
 
     def test_watcher_wall_clock_sleep_and_error_backoff(self):
         # Wall-clock lid-close recovery: a jump in wall time exits _sleep_until on next slice
@@ -2122,6 +2145,49 @@ const expectedRsa = process.argv[2];
     assert.strictEqual(state.posts.length, 1);
     assert.strictEqual(state.posts[0].roomName, "A2#G11");
     assert.strictEqual(state.posts[0].bssid, "aa:bb:cc:dd:ee:11");
+    assert.ok(!r.output.includes("\nAP:"), "Default users must not see private AP HUD line");
+  }
+
+  // 4q. Private AP HUD opt-in on iPhone: appends live AP telemetry only when hudEnabled=true; hud-on/hud-off parse cleanly
+  {
+    assert.strictEqual(mod.parseShortcutParam("hud-on").hudToggle, "on");
+    assert.strictEqual(mod.parseShortcutParam("hud-off").hudToggle, "off");
+    const { deps } = makeDeps({
+      hudEnabled: true,
+      initialCache: { "A2#G11": [{ bssid: "aa:bb:cc:dd:ee:11" }] },
+    });
+    const r = await mod.executeAttendanceFlow(
+      mod.parseShortcutParam({ attempt: 1, maxAttempts: 3, ssid: "Student-5G", bssid: "aa:bb:cc:dd:ee:11", rssi: -55 }),
+      deps
+    );
+    assert.strictEqual(r.outcome, "signed_in");
+    assert.ok(r.output.includes("AP: SAFE (A2#G11)"), r.output);
+    assert.ok(r.output.includes("90% (-55 dBm)"), r.output);
+    assert.ok(r.output.includes("aa:bb:cc:dd:ee:11"), r.output);
+  }
+
+  // 4r. Private Live AP Radar mode (mode: "hud"): read-only (0 submits), reports SAFE vs WRONG AP
+  {
+    const { deps, state } = makeDeps({
+      initialCache: { "A2#G11": [{ bssid: "aa:bb:cc:dd:ee:11" }] },
+    });
+    const rSafe = await mod.executeAttendanceFlow(
+      mod.parseShortcutParam({ mode: "hud", ssid: "Student-5G", bssid: "aa:bb:cc:dd:ee:11", rssi: -56 }),
+      deps
+    );
+    assert.strictEqual(rSafe.outcome, "hud");
+    assert.strictEqual(rSafe.apMatch.status, "matched");
+    assert.strictEqual(state.submits.length, 0);
+    assert.ok(rSafe.output.includes("SAFE (A2#G11)"), rSafe.output);
+
+    const rWrong = await mod.executeAttendanceFlow(
+      mod.parseShortcutParam({ mode: "hud", ssid: "Student-5G", bssid: "aa:bb:cc:dd:ee:99", rssi: -68 }),
+      deps
+    );
+    assert.strictEqual(rWrong.outcome, "hud");
+    assert.strictEqual(rWrong.apMatch.status, "different_ap");
+    assert.strictEqual(state.submits.length, 0);
+    assert.ok(rWrong.output.includes("WRONG AP (A2#G11)"), rWrong.output);
   }
 
   console.log("IOS_SMART_TESTS_OK");
@@ -2359,6 +2425,80 @@ const expectedRsa = process.argv[2];
             )
         self.assertEqual(out_home["status"], "failed")
         self.assertEqual(home_refreshes, [False, True])
+
+    def test_private_ap_hud_gate_and_live_telemetry(self):
+        from xmum_attendance.room_ap import (
+            get_live_wifi_telemetry,
+            is_ap_hud_enabled,
+            record_local_room_ap,
+            rssi_dbm_to_signal_pct,
+        )
+
+        self.assertEqual(rssi_dbm_to_signal_pct(-50), 100)
+        self.assertEqual(rssi_dbm_to_signal_pct(-65), 70)
+        self.assertIsNone(rssi_dbm_to_signal_pct(0))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            flag = Path(tmp) / "ap_hud"
+            cp = Path(tmp) / "aps.json"
+
+            # Off by default for all users
+            self.assertFalse(is_ap_hud_enabled(env={}, flag_path=flag))
+            self.assertTrue(is_ap_hud_enabled(cli_flag=True, env={}, flag_path=flag))
+            self.assertTrue(is_ap_hud_enabled(env={"XMUM_AP_HUD": "1"}, flag_path=flag))
+            flag.write_text("1", encoding="utf-8")
+            self.assertTrue(is_ap_hud_enabled(env={}, flag_path=flag))
+            self.assertFalse(is_ap_hud_enabled(env={"XMUM_AP_HUD": "0"}, flag_path=flag))
+
+            record_local_room_ap("A2#G11", "aa:bb:cc:dd:ee:11", ssid="Student-5G", band="5 GHz", cache_path=cp, platform="darwin")
+
+            snap_safe = get_live_wifi_telemetry(
+                "A2#G11",
+                sync_enabled=False,
+                wifi_info={"ssid": "Student-5G", "bssid": "aa:bb:cc:dd:ee:11", "band": "5 GHz", "channel": 124, "rssi_dbm": -54, "tx_mbps": 573, "redacted": False},
+                ip_addr="10.72.213.240",
+                cache_path=cp,
+                platform="darwin",
+            )
+            self.assertEqual(snap_safe["kind"], "safe")
+            self.assertIn("SAFE · A2#G11", snap_safe["headline"])
+            self.assertIn("92% (-54 dBm)", snap_safe["headline"])
+            self.assertIn("aa:bb:cc:dd:ee:11", snap_safe["detail"])
+
+            snap_wrong = get_live_wifi_telemetry(
+                "A2#G11",
+                sync_enabled=False,
+                wifi_info={"ssid": "Student-5G", "bssid": "aa:bb:cc:dd:ee:99", "band": "5 GHz", "rssi_dbm": -68, "redacted": False},
+                ip_addr="10.72.213.240",
+                cache_path=cp,
+                platform="darwin",
+            )
+            self.assertEqual(snap_wrong["kind"], "warn")
+            self.assertIn("WRONG AP · A2#G11", snap_wrong["headline"])
+
+            snap_red = get_live_wifi_telemetry(
+                "A2#G11",
+                sync_enabled=False,
+                wifi_info={"ssid": "", "bssid": "", "band": "5 GHz", "channel": 124, "rssi_dbm": -46, "tx_mbps": 573, "redacted": True},
+                ip_addr="10.72.213.240",
+                cache_path=cp,
+                platform="darwin",
+            )
+            self.assertEqual(snap_red["kind"], "neutral")
+            self.assertTrue(snap_red["redacted"])
+            self.assertIn("100% (-46 dBm)", snap_red["headline"])
+            self.assertIn("BSSID hidden by macOS", snap_red["detail"])
+
+            snap_off = get_live_wifi_telemetry(
+                "A2#G11",
+                sync_enabled=False,
+                wifi_info={"ssid": "HomeWiFi", "bssid": "aa:bb:cc:dd:ee:11", "band": "5 GHz", "rssi_dbm": -61, "redacted": False},
+                ip_addr="192.168.1.42",
+                cache_path=cp,
+                platform="darwin",
+            )
+            self.assertEqual(snap_off["kind"], "danger")
+            self.assertIn("OFF CAMPUS", snap_off["headline"])
 
 
 if __name__ == "__main__":
