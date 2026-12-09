@@ -2479,6 +2479,10 @@ const expectedRsa = process.argv[2];
             "icons/ios.svg",
             "icons/android.svg",
             "icons/windows.svg",
+            "btn-dl-ic",
+            "mac-dot--close",
+            "win-controls",
+            "win-btn--close",
         ):
             self.assertIn(expected_asset, html)
 

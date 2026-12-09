@@ -32,10 +32,12 @@
       gap: 16px;
     }
     img {
-      width: 76px;
-      height: 76px;
-      border-radius: 18px;
-      box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.06), 0 12px 28px -10px rgba(0, 0, 0, 0.2);
+      width: 92px;
+      height: 92px;
+      border-radius: 22px;
+      outline: 1px solid oklch(0 0 0 / 0.08);
+      outline-offset: -1px;
+      box-shadow: 0 16px 32px -12px oklch(0 0 0 / 0.22), 0 4px 10px -2px oklch(0 0 0 / 0.09);
     }
     h1 {
       margin: 4px 0 0;
@@ -74,7 +76,7 @@
 </head>
 <body>
   <main>
-    <img src="icon.png" alt="XMUM Attendance" width="76" height="76" />
+    <img src="icon.png" alt="XMUM Attendance" width="92" height="92" />
     <h1>XMUM Attendance</h1>
     <p id="msg">Opening check-in shortcut...</p>
     <a class="cta" id="launch" href="shortcuts://run-shortcut?name=XMUM%20Attendance">Check In Now</a>

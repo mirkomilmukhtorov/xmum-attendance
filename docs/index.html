@@ -148,12 +148,12 @@
       padding-inline: clamp(20px, 4vw, 32px);
     }
 
-    /* 44px Apple global translucent navigation bar */
+    /* 52px Apple global translucent navigation bar */
     .globalnav {
       position: sticky;
       top: 0;
       z-index: 40;
-      height: 48px;
+      height: 52px;
       background: var(--apple-bar);
       backdrop-filter: saturate(180%) blur(20px);
       -webkit-backdrop-filter: saturate(180%) blur(20px);
@@ -176,20 +176,22 @@
     .nav-brand {
       display: inline-flex;
       align-items: center;
-      gap: 9px;
+      gap: 10px;
       text-decoration: none;
       font-family: var(--font-display);
       font-weight: 600;
-      font-size: 0.9375rem;
+      font-size: 0.96875rem;
       letter-spacing: -0.018em;
       color: var(--apple-ink);
     }
 
     .nav-brand img {
-      width: 22px;
-      height: 22px;
-      border-radius: 5.5px;
+      width: 30px;
+      height: 30px;
+      border-radius: 7.5px;
       display: block;
+      outline: 1px solid oklch(0 0 0 / 0.08);
+      outline-offset: -1px;
     }
 
     .nav-links {
@@ -234,12 +236,16 @@
     }
 
     .hero-icon {
-      width: 64px;
-      height: 64px;
-      border-radius: 16px;
-      box-shadow: var(--shadow-icon);
+      width: clamp(88px, 10vw, 104px);
+      height: clamp(88px, 10vw, 104px);
+      border-radius: 24px;
+      outline: 1px solid oklch(0 0 0 / 0.08);
+      outline-offset: -1px;
+      box-shadow:
+        0 18px 36px -14px oklch(0 0 0 / 0.24),
+        0 4px 10px -2px oklch(0 0 0 / 0.10);
       display: block;
-      margin-bottom: 20px;
+      margin-bottom: 22px;
     }
 
     .hero-title {
@@ -388,8 +394,25 @@
       transition: background-color 150ms ease, transform 90ms ease-out;
     }
 
-    .apple-pill:hover {
-      background: var(--action-hover);
+    .apple-pill--icon {
+      padding: 0 24px 0 20px;
+    }
+
+    .btn-dl-ic {
+      width: 15px;
+      height: 15px;
+      flex-shrink: 0;
+      transition: transform 160ms var(--ease-apple-out);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .apple-pill:hover {
+        background: var(--action-hover);
+      }
+
+      .apple-pill:hover .btn-dl-ic {
+        transform: translateY(1.5px);
+      }
     }
 
     .apple-pill:active {
@@ -455,11 +478,16 @@
       border-radius: 34px;
     }
 
+    .device-frame[data-os="windows"] {
+      border-radius: 10px;
+    }
+
     .device-chrome {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 14px 18px;
+      min-height: 44px;
+      padding: 0 18px;
       background: var(--apple-band);
       border-bottom: 1px solid var(--apple-hair);
     }
@@ -469,24 +497,123 @@
       background: var(--apple-white);
     }
 
+    .device-frame[data-os="windows"] .device-chrome {
+      min-height: 38px;
+      padding: 0 0 0 14px;
+      background: #f3f3f3;
+    }
+
     .mac-dots {
       display: inline-flex;
-      gap: 7px;
+      gap: 8px;
       align-items: center;
+      padding: 4px 0;
     }
 
-    .mac-dots span {
+    .mac-dot {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.14);
+    }
+
+    .mac-dot--close { background: #ff5f57; color: #4d0000; }
+    .mac-dot--min { background: #febc2e; color: #995700; }
+    .mac-dot--max { background: #28c840; color: #006500; }
+
+    .mac-dot svg {
+      width: 8px;
+      height: 8px;
+      opacity: 0;
+      transition: opacity 120ms var(--ease-apple-out);
+      pointer-events: none;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .device-frame[data-os="macos"]:hover .mac-dot svg {
+        opacity: 0.78;
+      }
+
+      .mac-dots:hover .mac-dot svg {
+        opacity: 1;
+      }
+    }
+
+    .device-frame[data-form="phone"] .mac-dots,
+    .device-frame[data-os="windows"] .mac-dots {
+      display: none;
+    }
+
+    .win-brand {
+      display: none;
+      align-items: center;
+      gap: 8px;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      font-size: 0.8125rem;
+      font-weight: 500;
+      color: var(--apple-ink);
+    }
+
+    .win-brand img {
+      width: 16px;
+      height: 16px;
+      border-radius: 4px;
+      display: block;
+    }
+
+    .device-frame[data-os="windows"] .win-brand {
+      display: inline-flex;
+    }
+
+    .device-frame[data-os="windows"] .device-title {
+      display: none;
+    }
+
+    .chrome-right {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      height: 100%;
+    }
+
+    .win-controls {
+      display: none;
+      align-items: stretch;
+      height: 38px;
+    }
+
+    .device-frame[data-os="windows"] .win-controls {
+      display: inline-flex;
+    }
+
+    .win-btn {
+      width: 44px;
+      height: 38px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--apple-ink);
+      transition: background-color 110ms ease, color 110ms ease;
+    }
+
+    .win-btn svg {
       width: 10px;
       height: 10px;
-      border-radius: 50%;
+      display: block;
     }
 
-    .mac-dots span:nth-child(1) { background: #ff5f57; }
-    .mac-dots span:nth-child(2) { background: #febc2e; }
-    .mac-dots span:nth-child(3) { background: #28c840; }
+    @media (hover: hover) and (pointer: fine) {
+      .win-btn:hover {
+        background: rgba(0, 0, 0, 0.06);
+      }
 
-    .device-frame[data-form="phone"] .mac-dots {
-      display: none;
+      .win-btn--close:hover {
+        background: #c42b1c;
+        color: #ffffff;
+      }
     }
 
     .phone-time {
@@ -1143,11 +1270,12 @@
     }
 
     @media (prefers-reduced-motion: reduce) {
-      .apple-seg-btn, .apple-pill, .apple-link svg, .device-frame,
-      .mini-seg-btn, .preview-cta, .sheet-backdrop, .sheet-panel, .globalnav {
+      .apple-seg-btn, .apple-pill, .btn-dl-ic, .apple-link svg, .device-frame,
+      .mac-dot svg, .win-btn, .mini-seg-btn, .preview-cta, .sheet-backdrop, .sheet-panel, .globalnav {
         transition: none;
       }
-      .apple-seg-btn:active, .apple-pill:active, .mini-seg-btn:active, .preview-cta:active {
+      .apple-seg-btn:active, .apple-pill:active, .apple-pill:hover .btn-dl-ic,
+      .mini-seg-btn:active, .preview-cta:active {
         transform: none;
       }
     }
@@ -1171,7 +1299,7 @@
   <header class="globalnav" id="globalnav">
     <div class="wrap globalnav-inner">
       <a class="nav-brand" href="#main">
-        <img src="icon.png" alt="" width="22" height="22" />
+        <img src="icon.png" alt="" width="30" height="30" />
         <span>XMUM Attendance</span>
       </a>
       <nav class="nav-links" aria-label="Primary">
@@ -1186,7 +1314,7 @@
     <section class="hero-band">
       <div class="wrap">
         <div class="hero-center">
-          <img class="hero-icon" src="icon.png" alt="XMUM Attendance" width="64" height="64" />
+          <img class="hero-icon" src="icon.png" alt="XMUM Attendance" width="104" height="104" />
           <h1 class="hero-title">Check in with one tap.</h1>
           <p class="hero-sub">XMUM Attendance on campus Wi-Fi.</p>
 
@@ -1220,7 +1348,10 @@
             </div>
 
             <div class="action-group" data-actions="android">
-              <a class="apple-pill" href="https://xmum-att.vercel.app/dl/XMUM-Attendance-Android.apk">Download APK</a>
+              <a class="apple-pill apple-pill--icon" href="https://xmum-att.vercel.app/dl/XMUM-Attendance-Android.apk">
+                <svg class="btn-dl-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.25v7.75"/><path d="M4.75 7.25 8 10.5l3.25-3.25"/><path d="M2.75 13h10.5"/></svg>
+                <span>Download APK</span>
+              </a>
               <button class="apple-link" type="button" data-open-sheet="android">
                 <span>Termux CLI</span>
                 <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
@@ -1228,7 +1359,10 @@
             </div>
 
             <div class="action-group" data-actions="macos">
-              <a class="apple-pill" href="https://xmum-att.vercel.app/dl/XMUM-Attendance-macOS.dmg">Download for Mac</a>
+              <a class="apple-pill apple-pill--icon" href="https://xmum-att.vercel.app/dl/XMUM-Attendance-macOS.dmg">
+                <svg class="btn-dl-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.25v7.75"/><path d="M4.75 7.25 8 10.5l3.25-3.25"/><path d="M2.75 13h10.5"/></svg>
+                <span>Download for Mac</span>
+              </a>
               <button class="apple-link" type="button" data-copy="curl -fsSL https://xmum-att.vercel.app/mac.sh | bash">
                 <span>Copy Terminal installer</span>
                 <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
@@ -1236,7 +1370,10 @@
             </div>
 
             <div class="action-group" data-actions="windows">
-              <a class="apple-pill" href="https://xmum-att.vercel.app/dl/XMUM-Attendance-Windows.exe">Download for Windows</a>
+              <a class="apple-pill apple-pill--icon" href="https://xmum-att.vercel.app/dl/XMUM-Attendance-Windows.exe">
+                <svg class="btn-dl-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.25v7.75"/><path d="M4.75 7.25 8 10.5l3.25-3.25"/><path d="M2.75 13h10.5"/></svg>
+                <span>Download for Windows</span>
+              </a>
               <button class="apple-link" type="button" data-open-sheet="windows">
                 <span>First-run notes</span>
                 <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
@@ -1246,12 +1383,39 @@
         </div>
 
         <div class="stage-plinth">
-          <div class="device-frame" id="device-frame" data-form="desktop" aria-label="Interactive XMUM Attendance preview">
+          <div class="device-frame" id="device-frame" data-form="desktop" data-os="macos" aria-label="Interactive XMUM Attendance preview">
             <div class="device-chrome">
-              <div class="mac-dots" aria-hidden="true"><span></span><span></span><span></span></div>
+              <div class="mac-dots" aria-hidden="true">
+                <span class="mac-dot mac-dot--close">
+                  <svg viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2.6 2.6 7.4 7.4M7.4 2.6 2.6 7.4"/></svg>
+                </span>
+                <span class="mac-dot mac-dot--min">
+                  <svg viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2.2 5h5.6"/></svg>
+                </span>
+                <span class="mac-dot mac-dot--max">
+                  <svg viewBox="0 0 10 10" fill="currentColor"><path d="M2.2 2.2h3.4L2.2 5.6V2.2zm5.6 5.6H4.4l3.4-3.4v3.4z"/></svg>
+                </span>
+              </div>
+              <div class="win-brand" aria-hidden="true">
+                <img src="icon.png" alt="" width="16" height="16" />
+                <span>XMUM Attendance</span>
+              </div>
               <span class="phone-time" aria-hidden="true">10:02</span>
               <span class="device-title">XMUM Attendance</span>
-              <span class="wifi-chip"><span class="wifi-dot" aria-hidden="true"></span>Student-5G</span>
+              <div class="chrome-right">
+                <span class="wifi-chip"><span class="wifi-dot" aria-hidden="true"></span>Student-5G</span>
+                <div class="win-controls" aria-hidden="true">
+                  <span class="win-btn win-btn--min">
+                    <svg viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.1"><path d="M0.5 5h9"/></svg>
+                  </span>
+                  <span class="win-btn win-btn--max">
+                    <svg viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.1"><rect x="1" y="1" width="8" height="8" rx="0.6"/></svg>
+                  </span>
+                  <span class="win-btn win-btn--close">
+                    <svg viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round"><path d="M1.2 1.2 8.8 8.8M8.8 1.2 1.2 8.8"/></svg>
+                  </span>
+                </div>
+              </div>
             </div>
             <div class="device-body">
               <div class="mini-seg" role="tablist" aria-label="Schedule day">
@@ -1464,6 +1628,7 @@
         actionGroups.forEach(function (g) { g.classList.toggle("active", g.getAttribute("data-actions") === name); });
         stepPanels.forEach(function (p) { p.classList.toggle("active", p.getAttribute("data-steps") === name); });
         deviceFrame.setAttribute("data-form", name === "ios" || name === "android" ? "phone" : "desktop");
+        deviceFrame.setAttribute("data-os", name);
         placeThumb(activeBtn, instant);
       }
 
