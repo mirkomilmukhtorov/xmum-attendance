@@ -6,7 +6,7 @@
 // Runs directly on your iPhone over Campus Wi-Fi (Student / Student-5G) with iOS Keychain credentials.
 // Supports Smart Wi-Fi AP Refresh + post-refresh Room-AP Recheck via Apple Shortcuts.
 
-const SCRIPT_VERSION = "1.7.1";
+const SCRIPT_VERSION = "1.7.2";
 const REPO_SLUG = "mirkomilmukhtorov/xmum-attendance";
 const RELEASES_API_URL = `https://api.github.com/repos/${REPO_SLUG}/releases/latest`;
 const CAS_BASE = "https://cas.xmu.edu.my/lyuapServer";

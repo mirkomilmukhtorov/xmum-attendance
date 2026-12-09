@@ -3034,16 +3034,54 @@ const expectedRsa = process.argv[2];
         picked = select_best_visible_room_ap(parsed, ["aa:bb:cc:dd:ee:11", "aa:bb:cc:dd:ee:12"])
         self.assertEqual([p["bssid"] for p in picked], ["aa:bb:cc:dd:ee:12", "aa:bb:cc:dd:ee:11"])
 
-        # Near-tie prefers 5 GHz (Student-5G +3 dB tie-break)
+        # Near-tie prefers 5 GHz (Student-5G +3 dB tie-break) and keeps ultra-weak signals (>= -120 dBm / >= 1%)
         near_tie = select_best_visible_room_ap(
             [
                 {"ssid": "Student", "bssid": "aa:bb:cc:dd:ee:12", "rssi_dbm": -66},
                 {"ssid": "Student-5G", "bssid": "aa:bb:cc:dd:ee:11", "rssi_dbm": -68},
-                {"ssid": "Student-5G", "bssid": "aa:bb:cc:dd:ee:13", "rssi_dbm": -90},  # below -85 floor
+                {"ssid": "Student-5G", "bssid": "aa:bb:cc:dd:ee:13", "rssi_dbm": -96},  # very weak, still tried
             ],
             ["aa:bb:cc:dd:ee:11", "aa:bb:cc:dd:ee:12", "aa:bb:cc:dd:ee:13"],
         )
-        self.assertEqual([p["bssid"] for p in near_tie], ["aa:bb:cc:dd:ee:11", "aa:bb:cc:dd:ee:12"])
+        self.assertEqual(
+            [p["bssid"] for p in near_tie],
+            ["aa:bb:cc:dd:ee:11", "aa:bb:cc:dd:ee:12", "aa:bb:cc:dd:ee:13"],
+        )
+
+        # Even 1% Windows signal is tried (while 0% is ignored)
+        weak_win = select_best_visible_room_ap(
+            [
+                {"ssid": "Student-5G", "bssid": "aa:bb:cc:dd:ee:14", "signal_pct": 1},
+                {"ssid": "Student-5G", "bssid": "aa:bb:cc:dd:ee:15", "signal_pct": 0},
+            ],
+            ["aa:bb:cc:dd:ee:14", "aa:bb:cc:dd:ee:15"],
+        )
+        self.assertEqual([p["bssid"] for p in weak_win], ["aa:bb:cc:dd:ee:14"])
+
+        # Very weak 1% classroom AP uses fast 8s timeout cap so fallback stays snappy
+        weak_scan_out = (
+            "SSID 1 : Student-5G\n"
+            "    BSSID 1 : aa:bb:cc:dd:ee:14\n"
+            "         Signal : 1%\n"
+        )
+        weak_waits = []
+        with mock.patch(
+            "xmum_attendance.wifi._wait_for_campus_network",
+            side_effect=lambda **kw: (weak_waits.append(kw["timeout"]) or (True, "10.68.102.2", False)),
+        ):
+            res_weak_1pct = _connect_windows_bssid(
+                target_bssids=["aa:bb:cc:dd:ee:14"],
+                saved_profiles=["Student-5G"],
+                candidates=["Student-5G", "Student"],
+                timeout=18.0,
+                lookup_fn=lambda _: "10.68.102.2",
+                run_fn=lambda cmd: (0, weak_scan_out, ""),
+                sleep_fn=lambda _: None,
+                wlan_connect_fn=lambda prof, mac, sleep_fn=None: (True, ""),
+            )
+        self.assertTrue(res_weak_1pct["targeted"])
+        self.assertEqual(res_weak_1pct["targeted_bssid"], "aa:bb:cc:dd:ee:14")
+        self.assertEqual(weak_waits, [8.0])
 
         # 4. Win32 DOT11_BSSID_LIST binary layout verification (cross-platform)
         b_one = build_windows_bssid_list(["aa:bb:cc:dd:ee:11"])

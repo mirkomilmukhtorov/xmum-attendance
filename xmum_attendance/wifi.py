@@ -13,8 +13,21 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 DEFAULT_STUDENT_SSIDS = ["Student-5G", "student 5g", "Student", "student"]
 CAMPUS_HOST = "acad.xmu.edu.my"
 _FORBIDDEN_MAC_BYTES = (b"\x00" * 6, b"\xff" * 6)
-_MIN_TARGET_RSSI_DBM = -85
-_MIN_TARGET_SIGNAL_PCT = 24
+_MIN_TARGET_RSSI_DBM = -120
+_MIN_TARGET_SIGNAL_PCT = 1
+_WEAK_SIGNAL_RSSI_DBM = -85
+_WEAK_SIGNAL_PCT = 24
+_WEAK_TARGET_TIMEOUT_SEC = 8.0
+
+
+def _is_weak_ap_signal(ap: Dict[str, Any]) -> bool:
+    rssi_raw = ap.get("rssi_dbm")
+    if isinstance(rssi_raw, (int, float)) and -120 <= float(rssi_raw) < 0:
+        return float(rssi_raw) < float(_WEAK_SIGNAL_RSSI_DBM)
+    sig_raw = ap.get("signal_pct")
+    if isinstance(sig_raw, (int, float)) and 0 <= float(sig_raw) <= 100:
+        return float(sig_raw) < float(_WEAK_SIGNAL_PCT)
+    return False
 
 
 def is_campus_ip(ip: str) -> bool:
@@ -552,8 +565,13 @@ def _connect_windows_bssid(
             "error": err,
         }
 
+    wait_timeout = (
+        min(float(timeout), _WEAK_TARGET_TIMEOUT_SEC)
+        if _is_weak_ap_signal(best)
+        else float(timeout)
+    )
     on_campus, last_ip, _ = _wait_for_campus_network(
-        timeout=timeout,
+        timeout=wait_timeout,
         lookup_fn=lookup_fn,
         sleep_fn=sleep_fn,
         iface_ip_fn=None,
@@ -737,8 +755,9 @@ def _connect_macos_bssid(
                     "error": err_desc,
                 }
 
+            max_wait = _WEAK_TARGET_TIMEOUT_SEC if _is_weak_ap_signal(best) else 14.0
             on_campus, last_ip, _ = _wait_for_campus_network(
-                timeout=min(14.0, max(4.0, float(timeout))),
+                timeout=min(max_wait, max(4.0, float(timeout))),
                 lookup_fn=lookup_fn,
                 sleep_fn=sleep_fn,
                 iface_ip_fn=iface_ip_fn,

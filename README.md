@@ -21,7 +21,11 @@
 XMUM's Academic Portal (`acad.xmu.edu.my`) verifies classroom presence by checking your device's **Campus Wi-Fi IP (`10.x.x.x`)** and blocks third-party web requests with CORS.  
 This app runs **directly on your own laptop or phone** in the classroom:
 
-- **Auto-switches & multi-pass refreshes Campus Wi-Fi (`Student` / `Student-5G`)** (Windows 10/11 & macOS, Per-Monitor HiDPI on Win 10/11) before signing in — skips refreshing when already on the classroom AP, or automatically re-refreshes & rechecks Room APs (up to 3 passes) to drop sticky corridor APs once you walk into class.
+- **Targeted Classroom-AP Locking + Multi-Pass Campus Wi-Fi Refresh (`Student` / `Student-5G`):**
+  - On **macOS & Windows**, skips Wi-Fi toggling when already on the classroom's mapped AP. When on a corridor/hallway AP (or off-campus Wi-Fi), scans nearby campus APs and **locks directly onto the classroom's known BSSID** whenever it is visible in scan range (even down to **1% signal**, with a fast 8-second fallback cap on ultra-weak signals):
+    - **Windows 10/11:** Triggers an active `WlanScan` if cached scan misses the room AP, then connects directly to the classroom BSSID via native `wlanapi.dll` (`WlanConnect` + `DOT11_BSSID_LIST`) using your saved `Student-5G` / `Student` profile.
+    - **macOS 12+:** Scans visible APs via CoreWLAN (`scanForNetworksWithName:error:`) once Location Services is allowed for `Attendance.app`, and associates directly to the classroom `CWNetwork` via `associateToEnterpriseNetwork` using your saved XMUM 802.1X login.
+  - Automatically falls back to standard multi-pass Wi-Fi refresh (up to 3 passes, excluding any rejected AP) if no known classroom AP is in range or targeted association fails.
 - **Yesterday / Today / Tomorrow Schedule View:** Browse past attendance, today's live slots, and tomorrow's upcoming classes & rooms directly inside the app (or via `--date tomorrow`).
 - **In-App Open-Attendance Alerts (No Background Daemon):** While the app is open, polls every 8 seconds from **10 minutes before each class** until it ends (rolling seamlessly across back-to-back classes), sleeps deeply between classes, and fires a desktop notification without blindly auto-submitting from a corridor. Closing the app stops watching immediately with zero background processes left running.
 - **Saves your CAS login once** securely outside the app bundle (**Windows DPAPI** in `%APPDATA%\XMUM-Attendance\`, **macOS / iOS Keychain**, **Android Keystore AES-256-GCM**, or `chmod 600` in `~/.xmum-attendance.env` on Linux/Termux) — **100% preserved across every app update**.
@@ -38,7 +42,7 @@ This app runs **directly on your own laptop or phone** in the classroom:
 1. Download **`XMUM-Attendance-Windows.exe`** from the [**Latest Release**](https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest).
 2. Double-click it *(if Windows SmartScreen shows "Windows protected your PC" because the open-source binary isn't EV-signed, click **More info → Run anyway** once)*.
 3. Enter your XMUM Student ID (`e.g. CST2309001`) and CAS password once (encrypted with **Windows DPAPI**).
-4. Pin it to your Desktop or Taskbar. In class, click once — it auto-connects to `Student` / `Student-5G` and checks you in. Includes built-in **1-click auto-updates** starting from `v1.1.0`.
+4. Pin it to your Desktop or Taskbar. In class (or right outside the door), click once — it locks directly onto the classroom's `Student` / `Student-5G` AP when visible, falls back cleanly if needed, and checks you in. Includes built-in **1-click auto-updates**.
 
 ---
 
@@ -48,19 +52,21 @@ This app runs **directly on your own laptop or phone** in the classroom:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/installers/install-mac.sh | bash
 ```
-Or download `XMUM-Attendance-macOS.dmg` from [**Releases**](https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest), open it, and drag `Attendance.app` to `Applications`. Starting from `v1.1.0`, the app checks GitHub Releases automatically and lets you install future updates in 1 click.
+Or download `XMUM-Attendance-macOS.dmg` from the [**Download Page**](https://xmum-att.vercel.app) or [**Releases**](https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest), open it, and drag `Attendance.app` to `Applications`. Allow **Location Services** once when prompted so `Attendance.app` can read & lock directly onto classroom Wi-Fi BSSIDs. Includes built-in 1-click auto-updates.
 
 > **Why does macOS say `"Attendance" Not Opened` / Unverified Developer for the `.dmg`?**  
 > Apple Gatekeeper warns on any app downloaded in a browser unless it is signed & notarized with a paid \$99/year Apple Developer ID certificate. Open-source builds use free ad-hoc signing instead. To allow it once: open **System Settings → Privacy & Security → Open Anyway**, run `xattr -cr /Applications/Attendance.app` in Terminal, or use the `install-mac.sh` command above.
 
 ---
 
-### iPhone (iOS Scriptable + 1-Tap Apple Shortcut — Zero Copy-Paste)
+### iPhone (iOS Scriptable + Single Self-Installing Shortcut)
+
+Open [**https://xmum-att.vercel.app**](https://xmum-att.vercel.app) in Safari on your iPhone and tap **Set Up iPhone**:
 
 1. Install [**Scriptable**](https://apps.apple.com/app/scriptable/id1405459188) (free on the App Store) and open it once.
-2. On your iPhone in Safari, tap [**`XMUM-Attendance-Setup.shortcut`**](https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/mobile/ios/XMUM-Attendance-Setup.shortcut) → **Add Shortcut** → run it once. It automatically installs `XMUM Attendance.js` into Scriptable and asks for your XMUM ID & CAS password (saved in **iOS Keychain**). *(Manual fallback: save [`XMUM-Attendance-Scriptable.js`](https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/mobile/ios/XMUM-Attendance-Scriptable.js) as `XMUM Attendance` in Scriptable.)*
-3. Tap [**`XMUM-Attendance.shortcut`**](https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/mobile/ios/XMUM-Attendance.shortcut) → **Add Shortcut** → **⋯ → Add to Home Screen** *(optional: use [`assets/icon.png`](assets/icon.png) as the icon)*.
-   - **How it works:** Automatically checks if you're already on the classroom's Wi-Fi AP (0 Wi-Fi toggles when matched). If you're on a sticky corridor AP or off Campus Wi-Fi, it cycles Wi-Fi, waits for `Student`, **rechecks the Room AP** (up to 3 passes so a sticky AP reconnect gets retried automatically), signs in, verifies, and syncs the room AP.
+2. Add [**`XMUM Attendance.shortcut`**](https://xmum-att.vercel.app/dl/XMUM%20Attendance.shortcut) — one single shortcut installs `XMUM Attendance.js` into Scriptable, saves your XMUM login in **iOS Keychain**, and runs check-in.
+3. Add to your Home Screen directly from **Shortcuts → ⋯ → Share → Add to Home Screen** (runs completely in the background with a single native notification) or install the optional Web Clip profile from the download page.
+   - **How it works:** Automatically checks if you're already on the classroom's Wi-Fi AP (0 Wi-Fi toggles when matched). If you're on a corridor AP or off Campus Wi-Fi, it cycles Wi-Fi, waits for `Student`, **rechecks the Room AP** (up to 3 passes), signs in, verifies, and syncs the room AP.
    - **Auto-Updates:** Checks GitHub Releases once per day after check-in (or anytime by passing `"update"`) and updates the Scriptable script automatically while keeping your iOS Keychain login preserved.
    - *Tip:* Add a **Shortcuts Automation → Wi-Fi → When I join `Student`** → **Run Shortcut (`XMUM Attendance`)** to auto-run when you walk into class!
    - *Simple fallback:* Running `XMUM Attendance` directly in Scriptable (with no Shortcut parameter) still works anytime without Wi-Fi auto-refresh.
@@ -131,5 +137,5 @@ python3 app_entry.py --cli --reset            # Clear saved credentials
 - **Optional Community Room-AP Registry & Anonymous Usage Counter (`https://xmum-ap.149-118-48-80.sslip.io`):**
   - After a verified classroom sign-in, Room-AP sync is enabled by default in the app (disable via `--no-ap-sync` in CLI or `syncAp: false` on iOS) and shares **only** the anonymous classroom name, Wi-Fi AP BSSID, SSID/band, and signal % (`{roomName, bssid, ssid, band, signalPct}`) — **never** your Student ID, password, or identity.
   - Once per 24 hours (unless `--no-ap-sync` / `syncAp: false` is set), the app sends an anonymous active-install heartbeat (`{installId, platform, appVersion}` using a random local UUID — **never** your Student ID, password, or IP) so aggregate active install counts can be seen at `/api/v1/stats`.
-  - Before check-in (Desktop & iOS Smart Shortcut), it checks whether your device is already on the classroom's mapped AP or needs a Wi-Fi AP refresh once seated. *(Note: macOS Sonoma/Sequoia hides BSSIDs unless Location Services access is granted, so Windows 10/11 and iOS 17+ contribute most room APs.)*
+  - Before check-in, Desktop & Mobile check whether you are already on the classroom's mapped AP. On **Windows & macOS**, if a known classroom AP is visible in scan range (even at very weak 1% signal), the app attempts direct targeted BSSID association first (with an 8s fast fallback on weak signals); new room APs are only *recorded* after a verified check-in at `≥ 55%` signal so weak corridor bleed-through never pollutes the shared map. *(On macOS, grant Location Services once when prompted so `Attendance.app` can read & target Wi-Fi BSSIDs.)*
 - Pure Python standard library + zero third-party runtime packages — every line is auditable in [`xmum_attendance/`](xmum_attendance/) and [`server/`](server/).

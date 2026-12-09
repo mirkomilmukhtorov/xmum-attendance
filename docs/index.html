@@ -1305,7 +1305,7 @@
       <nav class="nav-links" aria-label="Primary">
         <a href="#setup">Install</a>
         <a href="#privacy">Privacy</a>
-        <span id="version-label">v1.7.1</span>
+        <span id="version-label">v1.7.2</span>
       </nav>
     </div>
   </header>
@@ -1520,7 +1520,7 @@
         <article class="bento-tile">
           <div>
             <h2>Campus Wi-Fi verified.</h2>
-            <p>Refreshes hallway routers before submitting in class.</p>
+            <p>Locks onto your classroom router and refreshes hallway APs automatically.</p>
           </div>
           <div class="ap-pill-demo">
             <span class="wifi-dot" aria-hidden="true"></span>
@@ -1752,11 +1752,11 @@
           render: renderIosSetupSheet
         },
         macos: {
-          title: "Mac Terminal installer",
+          title: "Mac first-run notes",
           html:
             '<div>Paste into Terminal to install without Gatekeeper prompts:</div>' +
             '<div class="sheet-cmd"><code>curl -fsSL https://xmum-att.vercel.app/mac.sh | bash</code><button class="sheet-copy" type="button" data-copy="curl -fsSL https://xmum-att.vercel.app/mac.sh | bash">Copy</button></div>' +
-            '<div>For the DMG download, open <strong>System Settings → Privacy &amp; Security → Open Anyway</strong> on first launch.</div>'
+            '<div>For the DMG download, open <strong>System Settings → Privacy &amp; Security → Open Anyway</strong> on first launch, and allow <strong>Location Services</strong> once so Mac can lock directly onto classroom Wi-Fi APs.</div>'
         },
         ios: {
           title: "Auto-run on campus Wi-Fi",
