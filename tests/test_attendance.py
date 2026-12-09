@@ -1240,13 +1240,16 @@ class TestAttendance(unittest.TestCase):
         def styled_entries(root):
             return [w for w in walk_widgets(root) if hasattr(w, "get_value") and hasattr(w, "set_value")]
 
-        def run_gui_scenario(cred_store, checkin_fn, fetch_date_fn, driver_fn, askyesno_answers=None, *, bg_installed=False):
+        def run_gui_scenario(cred_store, checkin_fn, fetch_date_fn, driver_fn, askyesno_answers=None, *, bg_installed=False, initial_prefs=None):
             created_roots = []
             tray_events = []
             confirm_prompts = []
             watcher_events = []
             bg_events = []
+            saved_prefs = []
+            ap_reports = []
             answers = list(askyesno_answers or [])
+            prefs_data = dict(initial_prefs or {"refresh_wifi": True, "watch_enabled": True, "sync_room_ap": True})
 
             class FakeTkLocal(FakeTk):
                 def __init__(self):
@@ -1360,11 +1363,11 @@ class TestAttendance(unittest.TestCase):
                 mock.patch("xmum_attendance.background.enable_background_watch", side_effect=lambda *a, **kw: bg_events.append("enable")),
                 mock.patch("xmum_attendance.app.is_background_watch_installed", return_value=bg_installed),
                 mock.patch("xmum_attendance.app.disable_background_watch", side_effect=lambda *a, **kw: bg_events.append("disable")),
-                mock.patch("xmum_attendance.app.load_prefs", return_value={"refresh_wifi": True, "watch_enabled": True, "sync_room_ap": True}),
-                mock.patch("xmum_attendance.app.save_prefs"),
+                mock.patch("xmum_attendance.app.load_prefs", side_effect=lambda: dict(prefs_data)),
+                mock.patch("xmum_attendance.app.save_prefs", side_effect=lambda p: saved_prefs.append(dict(p))),
                 mock.patch("xmum_attendance.app.ensure_campus_wifi", return_value={"already_on_campus": True, "on_campus": True}),
                 mock.patch("xmum_attendance.app.should_skip_wifi_refresh", return_value=(True, "On campus")),
-                mock.patch("xmum_attendance.app.report_verified_room_ap"),
+                mock.patch("xmum_attendance.app.report_verified_room_ap", side_effect=lambda room, *_a, **kw: ap_reports.append((room, kw.get("sync_enabled")))),
                 mock.patch("xmum_attendance.app.load_credentials", side_effect=fake_load_creds),
                 mock.patch("xmum_attendance.app.save_credentials", side_effect=fake_save_creds),
                 mock.patch("xmum_attendance.app.list_saved_accounts", side_effect=fake_list_accounts),
@@ -1384,7 +1387,7 @@ class TestAttendance(unittest.TestCase):
                 self.assertEqual(bg_events, ["disable"])
             else:
                 self.assertEqual(bg_events, [])
-            return created_roots[0], tray_events, confirm_prompts, watcher_events
+            return created_roots[0], tray_events, confirm_prompts, watcher_events, saved_prefs, ap_reports
 
         # Scenario 1: PASSERROR -> inline Update Password & Retry -> success -> Yesterday/Tomorrow tabs -> Switch Account + Update
         store_1 = {"active": "CST2309001", "accounts": {"CST2309001": "wrong_pw", "DSC2502221": "other_pw"}}
@@ -1481,12 +1484,25 @@ class TestAttendance(unittest.TestCase):
             login_entries[1].set_value("new_other_pw")
             click_button(root, "Save & Check In")
             self.assertEqual(store_1["accounts"]["DSC2502221"], "new_other_pw")
-            self.assertIn("Already Signed In", label_texts(root))
+            signed_labels = label_texts(root)
+            self.assertIn("Already Signed In", signed_labels)
+            self.assertIn("Refresh Wi-Fi", signed_labels)
+            self.assertNotIn("Sync APs", signed_labels)
 
             click_button(root, "Close")
 
-        _, trays_1, confirms_1, watchers_1 = run_gui_scenario(store_1, checkin_1, fetch_date_1, driver_1, askyesno_answers=[True], bg_installed=True)
+        _, trays_1, confirms_1, watchers_1, saved_prefs_1, ap_reports_1 = run_gui_scenario(
+            store_1,
+            checkin_1,
+            fetch_date_1,
+            driver_1,
+            askyesno_answers=[True],
+            bg_installed=True,
+            initial_prefs={"refresh_wifi": True, "watch_enabled": True, "sync_room_ap": False},
+        )
         self.assertEqual(len(confirms_1), 1)  # Asked only during normal Switch Account, not AuthError
+        self.assertTrue(saved_prefs_1 and saved_prefs_1[-1].get("sync_room_ap") is True)
+        self.assertIn(("A1#G08", True), ap_reports_1)
         self.assertIn(("CAS Login Rejected", "exclamationmark.triangle"), trays_1)
         from xmum_attendance.app import send_notification as app_send_notification
         self.assertIn(("start", "CST2309001", "good_pw", app_send_notification), watchers_1)
@@ -1545,7 +1561,7 @@ class TestAttendance(unittest.TestCase):
 
             click_button(root, "Close")
 
-        _, _, confirms_2, _ = run_gui_scenario(store_2, checkin_2, fetch_date_2, driver_2)
+        _, _, confirms_2, _, _, _ = run_gui_scenario(store_2, checkin_2, fetch_date_2, driver_2)
         self.assertEqual(confirms_2, [])
 
         # Scenario 3: Connection Error keeps Check Again primary; Edit Student ID / Manage Accounts + USERDISABLED + >3 accounts

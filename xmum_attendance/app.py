@@ -269,7 +269,7 @@ def run_cli(args: argparse.Namespace) -> int:
     if not args.no_wifi_switch and not status_mode:
         prefs = load_prefs()
         do_refresh = (not args.no_wifi_refresh) and bool(prefs.get("refresh_wifi", True))
-        sync_on = (not args.no_ap_sync) and bool(prefs.get("sync_room_ap", True))
+        sync_on = not args.no_ap_sync
         _safe_print("Checking campus Wi-Fi...")
         try:
             wifi, prefetched = _prepare_campus_connection(
@@ -318,7 +318,7 @@ def run_cli(args: argparse.Namespace) -> int:
         title = " ".join(p for p in (c.get("courseCode"), c.get("courseName")) if p)
         _safe_print(f"Already signed in for {title} ({c.get('roomName') or 'Campus'})!")
         try:
-            sync_on = (not args.no_ap_sync) and bool(load_prefs().get("sync_room_ap", True))
+            sync_on = not args.no_ap_sync
             report_verified_room_ap(c.get("roomName") or "", get_current_wifi_info(), sync_enabled=sync_on)
         except Exception:
             pass
@@ -328,7 +328,7 @@ def run_cli(args: argparse.Namespace) -> int:
         _safe_print(_format_classes_lines(outcome["classes"]))
         return 0
     if st == "signed_in":
-        sync_on = (not args.no_ap_sync) and bool(load_prefs().get("sync_room_ap", True))
+        sync_on = not args.no_ap_sync
         for r in outcome["results"]:
             title = " ".join(p for p in (r.get("courseCode"), r.get("courseName")) if p)
             _safe_print(f"Signed in & verified: {title} ({r.get('roomName') or 'Campus'})")
@@ -953,8 +953,14 @@ def run_gui(args: argparse.Namespace) -> int:
     footer_slot.pack(fill="x", pady=(sc(10), 0))
 
     prefs: Dict[str, Any] = load_prefs()
+    prefs_changed = False
     if not prefs.get("watch_enabled", True):
         prefs["watch_enabled"] = True
+        prefs_changed = True
+    if not prefs.get("sync_room_ap", True):
+        prefs["sync_room_ap"] = True
+        prefs_changed = True
+    if prefs_changed:
         save_prefs(prefs)
     watcher_ref: List[Optional[AttendanceWatcher]] = [None]
     session_ref: List[Optional[Dict[str, Any]]] = [None]
@@ -1162,7 +1168,7 @@ def run_gui(args: argparse.Namespace) -> int:
         room = str(course.get("roomName") or "").strip()
         if not room:
             return
-        sync_on = (not args.no_ap_sync) and bool(prefs.get("sync_room_ap", True))
+        sync_on = not args.no_ap_sync
 
         def bg() -> None:
             try:
@@ -1191,7 +1197,6 @@ def run_gui(args: argparse.Namespace) -> int:
         ctrl_row.pack(fill="x")
 
         make_checkbox(ctrl_row, "Refresh Wi-Fi", "refresh_wifi", True).pack(side="left")
-        make_checkbox(ctrl_row, "Sync APs", "sync_room_ap", True).pack(side="left", padx=(sc(14), 0))
 
         RoundedButton(
             footer_slot, text="Check Again", command=lambda: show_status_screen(),
@@ -1540,7 +1545,7 @@ def run_gui(args: argparse.Namespace) -> int:
         lbl_ap.pack(fill="x", pady=(sc(4), 0))
 
         def check_ap_bg() -> None:
-            sync_on = (not args.no_ap_sync) and bool(prefs.get("sync_room_ap", True))
+            sync_on = not args.no_ap_sync
             res = check_room_ap_match(str(room), sync_enabled=sync_on)
             st = res.get("status", "unknown")
             msg = str(res.get("message") or "")
@@ -1600,7 +1605,7 @@ def run_gui(args: argparse.Namespace) -> int:
         def worker() -> None:
             wifi: Dict[str, Any] = {}
             prefetched: Optional[Dict[str, Any]] = None
-            sync_on = (not args.no_ap_sync) and bool(prefs.get("sync_room_ap", True))
+            sync_on = not args.no_ap_sync
             try:
                 if not args.no_wifi_switch and not args.status:
                     wifi, prefetched = _prepare_campus_connection(

@@ -108,6 +108,6 @@ python3 app_entry.py --cli --reset            # Clear saved credentials
   - **macOS / iOS:** Stored locally in Apple **Keychain** (`xmum-attendance` on macOS; iOS Keychain on iPhone).
   - **Android / Linux:** Stored locally in `~/.xmum-attendance.env` with `chmod 600`.
 - **Optional Community Room-AP Registry (`https://xmum-ap.149-118-48-80.sslip.io`):**
-  - After a verified classroom sign-in, if **Sync APs** is enabled (default ON in GUI; disable anytime via the **Sync APs** checkbox, `--no-ap-sync`, or `syncAp: false` on iOS), the app shares **only** the anonymous classroom name, Wi-Fi AP BSSID, SSID/band, and signal % (`{roomName, bssid, ssid, band, signalPct}`) — **never** your Student ID, password, or identity.
+  - After a verified classroom sign-in, Room-AP sync is enabled by default in the app (disable via `--no-ap-sync` in CLI or `syncAp: false` on iOS) and shares **only** the anonymous classroom name, Wi-Fi AP BSSID, SSID/band, and signal % (`{roomName, bssid, ssid, band, signalPct}`) — **never** your Student ID, password, or identity.
   - Before check-in (Desktop & iOS Smart Shortcut), it checks whether your device is already on the classroom's mapped AP or needs a Wi-Fi AP refresh once seated. *(Note: macOS Sonoma/Sequoia hides BSSIDs unless Location Services access is granted, so Windows 10/11 and iOS 17+ contribute most room APs.)*
 - Pure Python standard library + zero third-party runtime packages — every line is auditable in [`xmum_attendance/`](xmum_attendance/) and [`server/`](server/).
