@@ -2468,11 +2468,12 @@ const expectedRsa = process.argv[2];
         clip = plistlib.loads(clip_path.read_bytes())
         wc = clip["PayloadContent"][0]
         self.assertEqual(wc["Label"], "XMUM Attendance")
-        self.assertEqual(wc["URL"], "shortcuts://run-shortcut?name=XMUM%20Attendance")
-        self.assertFalse(wc["FullScreen"])
+        self.assertEqual(wc["URL"], "https://xmum-att.vercel.app/run")
+        self.assertTrue(wc["FullScreen"])
         self.assertTrue(wc["Precomposed"])
         self.assertTrue(wc["IsRemovable"])
         self.assertTrue(isinstance(wc["Icon"], bytes) and wc["Icon"].startswith(b"\x89PNG"))
+        self.assertTrue((root / "docs" / "run.html").is_file())
 
         gradle_path = root / "mobile" / "android" / "xmum-app" / "app" / "build.gradle.kts"
         self.assertTrue(gradle_path.is_file())

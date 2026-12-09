@@ -394,30 +394,31 @@ def build_setup_shortcut_dict(
     }
 
 
-_WEBCLIP_PAYLOAD_UUID = "7A4B2E11-8C3D-4F2A-9D1E-10A2B3C4D5E6"
+_WEBCLIP_PAYLOAD_UUID = "8B6C4E22-9D4E-4F3B-AE2F-31C4D5E6F708"
 _WEBCLIP_PROFILE_UUID = "9C5D3F22-1A2B-4C3D-8E4F-20B3C4D5E6F7"
+WEBCLIP_LAUNCH_URL = "https://xmum-att.vercel.app/run"
 
 
 def build_webclip_mobileconfig(
     *,
     label: str = SCRIPT_NAME,
-    shortcut_name: str = SCRIPT_NAME,
+    launch_url: str = WEBCLIP_LAUNCH_URL,
 ) -> Dict[str, Any]:
     """Return an iOS .mobileconfig Web Clip that installs the XMUM Attendance icon + logo onto the Home Screen."""
-    encoded_name = shortcut_name.replace(" ", "%20")
     webclip_payload: Dict[str, Any] = {
-        "FullScreen": False,
-        "IgnoreManifestScope": False,
+        "FullScreen": True,
+        "IgnoreManifestScope": True,
         "IsRemovable": True,
         "Label": label,
         "PayloadDescription": f"Adds the {label} one-tap icon to your Home Screen.",
         "PayloadDisplayName": f"{label} Home Icon",
-        "PayloadIdentifier": "com.xmum.attendance.webclip",
+        "PayloadEnabled": True,
+        "PayloadIdentifier": f"com.xmum.attendance.webclip.{_WEBCLIP_PAYLOAD_UUID}",
         "PayloadType": "com.apple.webClip.managed",
         "PayloadUUID": _WEBCLIP_PAYLOAD_UUID,
         "PayloadVersion": 1,
         "Precomposed": True,
-        "URL": f"shortcuts://run-shortcut?name={encoded_name}",
+        "URL": launch_url,
     }
     icon_path = Path(__file__).resolve().parent.parent.parent / "assets" / "icon-180.png"
     if icon_path.is_file():
@@ -426,6 +427,7 @@ def build_webclip_mobileconfig(
         "PayloadContent": [webclip_payload],
         "PayloadDescription": f"Adds the {label} icon and logo straight to your iPhone Home Screen.",
         "PayloadDisplayName": label,
+        "PayloadEnabled": True,
         "PayloadIdentifier": "com.xmum.attendance.profile",
         "PayloadOrganization": label,
         "PayloadRemovalDisallowed": False,

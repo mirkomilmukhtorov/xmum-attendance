@@ -6,7 +6,7 @@
 	<array>
 		<dict>
 			<key>FullScreen</key>
-			<false/>
+			<true/>
 			<key>Icon</key>
 			<data>
 			iVBORw0KGgoAAAANSUhEUgAAALQAAAC0CAYAAAA9zQYyAAAAAXNS
@@ -343,7 +343,7 @@
 			AnEE4gjEEYgjEEcgjkDTisD/AyRsGjZJ2s4kAAAAAElFTkSuQmCC
 			</data>
 			<key>IgnoreManifestScope</key>
-			<false/>
+			<true/>
 			<key>IsRemovable</key>
 			<true/>
 			<key>Label</key>
@@ -352,24 +352,28 @@
 			<string>Adds the XMUM Attendance one-tap icon to your Home Screen.</string>
 			<key>PayloadDisplayName</key>
 			<string>XMUM Attendance Home Icon</string>
+			<key>PayloadEnabled</key>
+			<true/>
 			<key>PayloadIdentifier</key>
-			<string>com.xmum.attendance.webclip</string>
+			<string>com.xmum.attendance.webclip.8B6C4E22-9D4E-4F3B-AE2F-31C4D5E6F708</string>
 			<key>PayloadType</key>
 			<string>com.apple.webClip.managed</string>
 			<key>PayloadUUID</key>
-			<string>7A4B2E11-8C3D-4F2A-9D1E-10A2B3C4D5E6</string>
+			<string>8B6C4E22-9D4E-4F3B-AE2F-31C4D5E6F708</string>
 			<key>PayloadVersion</key>
 			<integer>1</integer>
 			<key>Precomposed</key>
 			<true/>
 			<key>URL</key>
-			<string>shortcuts://run-shortcut?name=XMUM%20Attendance</string>
+			<string>https://xmum-att.vercel.app/run</string>
 		</dict>
 	</array>
 	<key>PayloadDescription</key>
 	<string>Adds the XMUM Attendance icon and logo straight to your iPhone Home Screen.</string>
 	<key>PayloadDisplayName</key>
 	<string>XMUM Attendance</string>
+	<key>PayloadEnabled</key>
+	<true/>
 	<key>PayloadIdentifier</key>
 	<string>com.xmum.attendance.profile</string>
 	<key>PayloadOrganization</key>
