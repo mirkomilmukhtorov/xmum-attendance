@@ -15,6 +15,13 @@
         { "key": "Content-Type", "value": "application/x-apple-shortcut" },
         { "key": "Content-Disposition", "value": "inline; filename=\"Install XMUM Attendance.shortcut\"" }
       ]
+    },
+    {
+      "source": "/dl/XMUM%20Attendance.mobileconfig",
+      "headers": [
+        { "key": "Content-Type", "value": "application/x-apple-aspen-config" },
+        { "key": "Content-Disposition", "value": "inline; filename=\"XMUM Attendance.mobileconfig\"" }
+      ]
     }
   ],
   "redirects": [

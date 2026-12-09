@@ -374,6 +374,59 @@ def build_setup_shortcut_dict(
     }
 
 
+_WEBCLIP_PAYLOAD_UUID = "7A4B2E11-8C3D-4F2A-9D1E-10A2B3C4D5E6"
+_WEBCLIP_PROFILE_UUID = "9C5D3F22-1A2B-4C3D-8E4F-20B3C4D5E6F7"
+
+
+def build_webclip_mobileconfig(
+    *,
+    label: str = SCRIPT_NAME,
+    shortcut_name: str = SCRIPT_NAME,
+) -> Dict[str, Any]:
+    """Return an iOS .mobileconfig Web Clip that installs the XMUM Attendance icon + logo onto the Home Screen."""
+    encoded_name = shortcut_name.replace(" ", "%20")
+    webclip_payload: Dict[str, Any] = {
+        "FullScreen": False,
+        "IgnoreManifestScope": False,
+        "IsRemovable": True,
+        "Label": label,
+        "PayloadDescription": f"Adds the {label} one-tap icon to your Home Screen.",
+        "PayloadDisplayName": f"{label} Home Icon",
+        "PayloadIdentifier": "com.xmum.attendance.webclip",
+        "PayloadType": "com.apple.webClip.managed",
+        "PayloadUUID": _WEBCLIP_PAYLOAD_UUID,
+        "PayloadVersion": 1,
+        "Precomposed": True,
+        "URL": f"shortcuts://run-shortcut?name={encoded_name}",
+    }
+    icon_path = Path(__file__).resolve().parent.parent.parent / "assets" / "icon-180.png"
+    if icon_path.is_file():
+        webclip_payload["Icon"] = icon_path.read_bytes()
+    return {
+        "PayloadContent": [webclip_payload],
+        "PayloadDescription": f"Adds the {label} icon and logo straight to your iPhone Home Screen.",
+        "PayloadDisplayName": label,
+        "PayloadIdentifier": "com.xmum.attendance.profile",
+        "PayloadOrganization": label,
+        "PayloadRemovalDisallowed": False,
+        "PayloadType": "Configuration",
+        "PayloadUUID": _WEBCLIP_PROFILE_UUID,
+        "PayloadVersion": 1,
+    }
+
+
+def write_webclip_mobileconfig(output_path: Path) -> Path:
+    """Write the XML plist iOS .mobileconfig Home Screen icon profile."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(output_path, "wb") as fh:
+        plistlib.dump(build_webclip_mobileconfig(), fh, fmt=plistlib.FMT_XML)
+    try:
+        os.chmod(output_path, 0o644)
+    except Exception:
+        pass
+    return output_path
+
+
 def write_shortcut(
     output_path: Path,
     *,
@@ -417,7 +470,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Build (and sign on macOS) XMUM Attendance iOS Shortcuts")
     parser.add_argument("--output", "-o", type=Path, default=default_out, help="Output .shortcut path")
     parser.add_argument("--setup", action="store_true", help="Build the 1-tap Scriptable installer Shortcut")
-    parser.add_argument("--all", action="store_true", help="Build both check-in and 1-tap installer Shortcuts")
+    parser.add_argument("--webclip", action="store_true", help="Build the iOS Home Screen icon .mobileconfig profile")
+    parser.add_argument("--all", action="store_true", help="Build check-in Shortcut, installer Shortcut, and Home Screen Web Clip")
     parser.add_argument("--unsigned", action="store_true", help="Write unsigned binary plist instead of signing")
     parser.add_argument("--mode", default="anyone", choices=("anyone", "people-who-know-me"), help="macOS signing mode")
     args = parser.parse_args(argv)
@@ -429,8 +483,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             sign_mode=args.mode,
             workflow_dict=build_setup_shortcut_dict(),
         )
+        out_clip = write_webclip_mobileconfig(ios_dir / "XMUM-Attendance.mobileconfig")
         print(f"Wrote {out_main} ({out_main.stat().st_size} bytes)")
         print(f"Wrote {out_setup} ({out_setup.stat().st_size} bytes)")
+        print(f"Wrote {out_clip} ({out_clip.stat().st_size} bytes)")
+        return 0
+    if args.webclip:
+        target = (ios_dir / "XMUM-Attendance.mobileconfig") if args.output == default_out else args.output
+        out_clip = write_webclip_mobileconfig(target)
+        print(f"Wrote {out_clip} ({out_clip.stat().st_size} bytes)")
         return 0
     wf = build_setup_shortcut_dict() if args.setup else build_shortcut_dict()
     target = (ios_dir / "XMUM-Attendance-Setup.shortcut") if (args.setup and args.output == default_out) else args.output

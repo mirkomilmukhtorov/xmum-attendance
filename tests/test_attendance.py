@@ -2446,6 +2446,11 @@ const expectedRsa = process.argv[2];
             "XMUM-Attendance-Android.apk",
             "Install%20XMUM%20Attendance.shortcut",
             "XMUM%20Attendance.shortcut",
+            "XMUM%20Attendance.mobileconfig",
+            "icons/apple.svg",
+            "icons/ios.svg",
+            "icons/android.svg",
+            "icons/windows.svg",
         ):
             self.assertIn(expected_asset, html)
 
@@ -2455,6 +2460,18 @@ const expectedRsa = process.argv[2];
         ):
             self.assertTrue(web_shortcut.is_file())
             self.assertTrue(web_shortcut.read_bytes().startswith(b"AEA1"))
+
+        import plistlib
+        clip_path = root / "docs" / "dl" / "XMUM Attendance.mobileconfig"
+        self.assertTrue(clip_path.is_file())
+        clip = plistlib.loads(clip_path.read_bytes())
+        wc = clip["PayloadContent"][0]
+        self.assertEqual(wc["Label"], "XMUM Attendance")
+        self.assertEqual(wc["URL"], "shortcuts://run-shortcut?name=XMUM%20Attendance")
+        self.assertFalse(wc["FullScreen"])
+        self.assertTrue(wc["Precomposed"])
+        self.assertTrue(wc["IsRemovable"])
+        self.assertTrue(isinstance(wc["Icon"], bytes) and wc["Icon"].startswith(b"\x89PNG"))
 
         gradle_path = root / "mobile" / "android" / "xmum-app" / "app" / "build.gradle.kts"
         self.assertTrue(gradle_path.is_file())

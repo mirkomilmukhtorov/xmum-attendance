@@ -294,7 +294,7 @@
       border: 0;
       background: transparent;
       min-height: 40px;
-      padding: 0 20px;
+      padding: 0 18px;
       border-radius: 999px;
       font-family: var(--font-body);
       font-size: 0.875rem;
@@ -302,6 +302,10 @@
       color: var(--apple-muted);
       cursor: pointer;
       white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
       transition: color 150ms ease, transform 90ms ease-out;
     }
 
@@ -317,6 +321,33 @@
       color: var(--apple-ink);
       font-weight: 600;
     }
+
+    .plat-ic {
+      display: inline-block;
+      flex-shrink: 0;
+      opacity: 0.78;
+      transition: opacity 150ms ease;
+    }
+
+    .apple-seg-btn:hover .plat-ic,
+    .apple-seg-btn[aria-selected="true"] .plat-ic {
+      opacity: 1;
+    }
+
+    .plat-ic--apple { width: 13px; height: 16px; transform: translateY(-1px); }
+    .plat-ic--ios { width: 15px; height: 15px; }
+    .plat-ic--android { width: 17px; height: 10px; }
+    .plat-ic--windows { width: 13px; height: 13px; }
+
+    .chip-ic {
+      display: inline-block;
+      flex-shrink: 0;
+    }
+
+    .chip-ic--apple { width: 12px; height: 14px; transform: translateY(-0.5px); }
+    .chip-ic--ios { width: 22px; height: 11px; }
+    .chip-ic--android { width: 16px; height: 9.5px; }
+    .chip-ic--windows { width: 12px; height: 12px; }
 
     /* Apple Primary Pill CTA + Quiet Chevron Link */
     .hero-actions {
@@ -722,8 +753,9 @@
     .spec-chip {
       display: inline-flex;
       align-items: center;
-      min-height: 32px;
-      padding: 0 12px;
+      gap: 7px;
+      min-height: 34px;
+      padding: 0 13px;
       border-radius: 999px;
       background: var(--apple-white);
       box-shadow: var(--shadow-pill);
@@ -933,9 +965,15 @@
       }
 
       .apple-seg-btn {
-        padding: 0 14px;
-        font-size: 0.84rem;
+        padding: 0 10px;
+        gap: 5px;
+        font-size: 0.8125rem;
       }
+
+      .plat-ic--apple { width: 11px; height: 14px; }
+      .plat-ic--ios { width: 13px; height: 13px; }
+      .plat-ic--android { width: 14px; height: 8.5px; }
+      .plat-ic--windows { width: 11px; height: 11px; }
 
       .sheet-backdrop {
         align-items: flex-end;
@@ -1004,10 +1042,22 @@
 
           <div class="apple-seg" id="platform-seg" role="tablist" aria-label="Device">
             <div class="apple-seg-thumb" id="seg-thumb" aria-hidden="true"></div>
-            <button class="apple-seg-btn" type="button" role="tab" data-platform="ios" aria-selected="false">iPhone</button>
-            <button class="apple-seg-btn" type="button" role="tab" data-platform="android" aria-selected="false">Android</button>
-            <button class="apple-seg-btn" type="button" role="tab" data-platform="macos" aria-selected="false">Mac</button>
-            <button class="apple-seg-btn" type="button" role="tab" data-platform="windows" aria-selected="false">Windows</button>
+            <button class="apple-seg-btn" type="button" role="tab" data-platform="ios" aria-selected="false">
+              <img class="plat-ic plat-ic--ios" src="icons/ui-smartphone.svg" alt="" width="15" height="15" aria-hidden="true" />
+              <span>iPhone</span>
+            </button>
+            <button class="apple-seg-btn" type="button" role="tab" data-platform="android" aria-selected="false">
+              <img class="plat-ic plat-ic--android" src="icons/android.svg" alt="" width="17" height="10" aria-hidden="true" />
+              <span>Android</span>
+            </button>
+            <button class="apple-seg-btn" type="button" role="tab" data-platform="macos" aria-selected="false">
+              <img class="plat-ic plat-ic--apple" src="icons/apple.svg" alt="" width="13" height="16" aria-hidden="true" />
+              <span>Mac</span>
+            </button>
+            <button class="apple-seg-btn" type="button" role="tab" data-platform="windows" aria-selected="false">
+              <img class="plat-ic plat-ic--windows" src="icons/windows.svg" alt="" width="13" height="13" aria-hidden="true" />
+              <span>Windows</span>
+            </button>
           </div>
 
           <div class="hero-actions">
@@ -1017,8 +1067,8 @@
                 <span>Add Shortcut</span>
                 <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
               </a>
-              <a class="apple-link" href="https://apps.apple.com/app/scriptable/id1405459188" target="_blank" rel="noopener">
-                <span>Get Scriptable</span>
+              <a class="apple-link" href="https://xmum-att.vercel.app/dl/XMUM%20Attendance.mobileconfig">
+                <span>Add Home Icon</span>
                 <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
               </a>
             </div>
@@ -1079,9 +1129,9 @@
         <div class="step-panel" data-steps="ios">
           <h2 class="band-heading">Set up on iPhone.</h2>
           <ol class="step-grid">
-            <li><p class="step-title">Get Scriptable</p><p class="step-line">Install free from the App Store and open once.</p></li>
-            <li><p class="step-title">Install Script</p><p class="step-line">Tap Install Script, add it, and run once to save login.</p></li>
-            <li><p class="step-title">Add Shortcut</p><p class="step-line">Place XMUM Attendance on your Home Screen.</p></li>
+            <li><p class="step-title">Install Script</p><p class="step-line">Get <a href="https://apps.apple.com/app/scriptable/id1405459188" target="_blank" rel="noopener" style="color:var(--action);font-weight:500">Scriptable</a> first, then tap Install Script and run once.</p></li>
+            <li><p class="step-title">Add Shortcut</p><p class="step-line">Tap Add Shortcut to save XMUM Attendance.</p></li>
+            <li><p class="step-title">Add Home Icon</p><p class="step-line">Tap Add Home Icon, then Settings → Profile Downloaded → Install.</p></li>
           </ol>
           <div class="steps-foot">
             <button class="apple-link" type="button" data-open-sheet="ios">
@@ -1146,10 +1196,10 @@
             <p>Your CAS login stays encrypted on your device.</p>
           </div>
           <div class="chip-row">
-            <span class="spec-chip">macOS Keychain</span>
-            <span class="spec-chip">iOS Keychain</span>
-            <span class="spec-chip">Android Keystore</span>
-            <span class="spec-chip">Windows DPAPI</span>
+            <span class="spec-chip"><img class="chip-ic chip-ic--apple" src="icons/apple.svg" alt="" width="12" height="14" aria-hidden="true" />macOS Keychain</span>
+            <span class="spec-chip"><img class="chip-ic chip-ic--ios" src="icons/ios.svg" alt="iOS" width="22" height="11" />Keychain</span>
+            <span class="spec-chip"><img class="chip-ic chip-ic--android" src="icons/android.svg" alt="" width="16" height="10" aria-hidden="true" />Android Keystore</span>
+            <span class="spec-chip"><img class="chip-ic chip-ic--windows" src="icons/windows.svg" alt="" width="12" height="12" aria-hidden="true" />Windows DPAPI</span>
           </div>
         </article>
 
@@ -1170,7 +1220,7 @@
 
   <footer>
     <div class="wrap footer-row">
-      <span>XMUM Attendance</span>
+      <span>XMUM Attendance · Product names and logos are trademarks of their owners.</span>
       <div class="footer-nav">
         <a href="#main">Download</a>
         <button type="button" data-open-sheet="current">First-run help</button>
@@ -1393,7 +1443,7 @@
           title: "iPhone tips",
           html:
             '<div><strong>Auto-run on campus Wi-Fi:</strong> Open <strong>Shortcuts → Automation → Wi-Fi</strong>, pick <strong>Student</strong>, and choose <strong>Run Shortcut: XMUM Attendance</strong>.</div>' +
-            '<div><strong>Custom Home Screen logo:</strong> <a href="icon.png" download="XMUM-Attendance-Logo.png" style="color:var(--action);font-weight:600">Save XMUM logo</a>, then in Shortcuts tap <strong>⋯ → Add to Home Screen → Tap icon → Choose Photo</strong>.</div>'
+            '<div><strong>Home Screen icon:</strong> Tapping <strong>Add Home Icon</strong> installs an Apple Web Clip profile with the XMUM logo (Settings → Profile Downloaded → Install). Apple blocks websites from placing Home Screen icons silently.</div>'
         },
         android: {
           title: "Android options",
