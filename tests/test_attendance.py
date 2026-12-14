@@ -3886,6 +3886,73 @@ const expectedRsa = process.argv[2];
         self.assertTrue(wifi_af["auth_failed"])
         self.assertEqual(len(authfail_wifi_calls), 1)
 
+        # 9H. Expired Wi-Fi session holding stale 10.x.x.x IP raises PortalError("Network error: ...")
+        #     -> automatically forgets & re-signs into Wi-Fi (both do_refresh=False and do_refresh=True) -> SUCCESS!
+        exp_nr_calls = []
+        exp_nr_reauthed = {"done": False}
+
+        def fake_wifi_exp_nr(**kw):
+            exp_nr_calls.append(kw)
+            if kw.get("forget_and_reauth"):
+                exp_nr_reauthed["done"] = True
+                return {"switched": True, "reauthenticated": True, "provisioned": True, "ssid": "Student-5G", "on_campus": True}
+            return {"already_on_campus": True, "on_campus": True}
+
+        def fake_checkin_exp_nr(**kw):
+            if not exp_nr_reauthed["done"]:
+                raise PortalError("Network error: timed out")
+            return {"status": "signed_in", "results": signed_cls, "classes": signed_cls, "session": {"t": 2}, "semester_id": "2026/09"}
+
+        with (
+            mock.patch("xmum_attendance.app.ensure_campus_wifi", side_effect=fake_wifi_exp_nr),
+            mock.patch("xmum_attendance.app.load_last_wifi_user", return_value="CST2309001"),
+            mock.patch("xmum_attendance.app.save_last_wifi_user"),
+            mock.patch("xmum_attendance.app._checkin_with_retry", side_effect=fake_checkin_exp_nr),
+        ):
+            out_exp_nr, wifi_exp_nr = _run_checkin_with_ap_refresh("CST2309001", "pw", do_refresh=False, retry_pause_sec=0.0)
+        self.assertEqual(out_exp_nr["status"], "signed_in")
+        self.assertTrue(wifi_exp_nr["reauthenticated"])
+        self.assertEqual(len(exp_nr_calls), 2)
+        self.assertTrue(exp_nr_calls[1]["forget_and_reauth"])
+
+        exp_rf_calls = []
+        exp_rf_reauthed = {"done": False}
+
+        def fake_wifi_exp_rf(**kw):
+            exp_rf_calls.append(kw)
+            if kw.get("forget_and_reauth"):
+                exp_rf_reauthed["done"] = True
+                return {"switched": True, "refreshed": True, "reauthenticated": True, "provisioned": True, "ssid": "Student-5G", "on_campus": True}
+            if not kw.get("force_refresh"):
+                return {"already_on_campus": True, "on_campus": True}
+            return {"switched": True, "refreshed": True, "ssid": "Student-5G", "on_campus": True}
+
+        def fake_checkin_exp_rf(**kw):
+            if not exp_rf_reauthed["done"]:
+                raise PortalError("Network error: connection reset")
+            return {"status": "signed_in", "results": signed_cls, "classes": signed_cls, "session": {"t": 2}, "semester_id": "2026/09"}
+
+        with (
+            mock.patch("xmum_attendance.app.ensure_campus_wifi", side_effect=fake_wifi_exp_rf),
+            mock.patch("xmum_attendance.app.load_last_wifi_user", return_value="CST2309001"),
+            mock.patch("xmum_attendance.app.save_last_wifi_user"),
+            mock.patch("xmum_attendance.app._checkin_with_retry", side_effect=fake_checkin_exp_rf),
+        ):
+            out_exp_rf, wifi_exp_rf = _run_checkin_with_ap_refresh("CST2309001", "pw", do_refresh=True, retry_pause_sec=0.0)
+        self.assertEqual(out_exp_rf["status"], "signed_in")
+        self.assertTrue(wifi_exp_rf["reauthenticated"])
+        self.assertEqual(len([c for c in exp_rf_calls if c.get("forget_and_reauth")]), 1)
+
+        # Non-network PortalError (e.g. HTTP 500 from portal) must NOT forget Wi-Fi
+        http500_calls = []
+        with (
+            mock.patch("xmum_attendance.app.ensure_campus_wifi", side_effect=lambda **kw: (http500_calls.append(kw) or {"already_on_campus": True, "on_campus": True})),
+            mock.patch("xmum_attendance.app._checkin_with_retry", side_effect=PortalError("Academic API HTTP 500")),
+        ):
+            with self.assertRaises(PortalError):
+                _run_checkin_with_ap_refresh("CST2309001", "pw", do_refresh=False, retry_pause_sec=0.0)
+        self.assertEqual([c for c in http500_calls if c.get("forget_and_reauth")], [])
+
 
 if __name__ == "__main__":
     unittest.main()

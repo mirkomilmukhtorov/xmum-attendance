@@ -515,17 +515,34 @@ def _run_checkin_with_ap_refresh(
             on_detail("Connected to campus network")
         if on_status:
             on_status(f"Signing in as {username}...")
-        outcome = _checkin_with_retry(
-            attempts=3,
-            on_retry=on_retry,
-            username=username,
-            password=password,
-            code=code,
-            status_only=False,
-            date_iso=date_iso,
-            session=cur_session,
-            semester_id=cur_sem,
-        )
+        try:
+            outcome = _checkin_with_retry(
+                attempts=3,
+                on_retry=on_retry,
+                username=username,
+                password=password,
+                code=code,
+                status_only=False,
+                date_iso=date_iso,
+                session=cur_session,
+                semester_id=cur_sem,
+            )
+        except PortalError as exc:
+            if (
+                str(exc).startswith("Network error:")
+                and (not wifi.get("provisioned"))
+                and (not reauth_attempted)
+            ):
+                re_out, re_wifi = _attempt_forget_and_reauth(
+                    f"Campus Wi-Fi session appears expired — re-signing into Wi-Fi as {clean_user}..."
+                )
+                if is_cancelled and is_cancelled():
+                    return None, re_wifi
+                if re_out is not None:
+                    if re_out["status"] in ("signed_in", "already_signed_in"):
+                        _record_last_wifi_user(clean_user)
+                    return re_out, re_wifi
+            raise
         cur_session = outcome.get("session") or cur_session
         cur_sem = outcome.get("semester_id") or cur_sem
         if outcome.get("classes"):
@@ -729,18 +746,38 @@ def _run_checkin_with_ap_refresh(
 
         if on_status:
             on_status(f"Signing in as {username}...")
-        outcome = _checkin_with_retry(
-            attempts=3,
-            on_retry=on_retry,
-            username=username,
-            password=password,
-            code=code,
-            status_only=False,
-            date_iso=date_iso,
-            session=cur_session,
-            semester_id=cur_sem,
-            prefetched=None,
-        )
+        try:
+            outcome = _checkin_with_retry(
+                attempts=3,
+                on_retry=on_retry,
+                username=username,
+                password=password,
+                code=code,
+                status_only=False,
+                date_iso=date_iso,
+                session=cur_session,
+                semester_id=cur_sem,
+                prefetched=None,
+            )
+        except PortalError as exc:
+            if (
+                str(exc).startswith("Network error:")
+                and wifi.get("on_campus")
+                and (not wifi.get("provisioned"))
+                and (not reauth_attempted)
+            ):
+                re_out, re_wifi = _attempt_forget_and_reauth(
+                    f"Campus Wi-Fi session appears expired — re-signing into Wi-Fi as {clean_user}..."
+                )
+                if is_cancelled and is_cancelled():
+                    return None, re_wifi
+                if re_out is not None:
+                    outcome = re_out
+                    wifi = re_wifi
+                else:
+                    raise
+            else:
+                raise
         cur_session = outcome.get("session") or cur_session
         cur_sem = outcome.get("semester_id") or cur_sem
         if outcome.get("classes"):
