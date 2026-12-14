@@ -3360,6 +3360,532 @@ const expectedRsa = process.argv[2];
         self.assertTrue(any("Locked onto classroom AP (aa:bb:cc:dd:ee:11)" in d for d in details))
         self.assertTrue(any("Locked onto classroom AP (aa:bb:cc:dd:ee:12)" in d for d in details))
 
+    def test_wifi_first_time_autoconnect_and_wrong_student_recovery(self):
+        import xml.etree.ElementTree as ET
+        from xmum_attendance.app import _is_wifi_account_mismatch_error, _run_checkin_with_ap_refresh
+        from xmum_attendance.wifi import (
+            build_windows_eap_user_xml,
+            build_windows_enterprise_profile_xml,
+            load_last_wifi_user,
+            save_last_wifi_user,
+            select_best_visible_campus_aps,
+        )
+
+        # 1. Windows WPA2-Enterprise PEAP-MSCHAPv2 profile XML & EAP credential XML validation
+        prof_xml = build_windows_enterprise_profile_xml("Student-5G")
+        root_prof = ET.fromstring(prof_xml)
+        self.assertTrue(root_prof.tag.endswith("WLANProfile"))
+        self.assertIn("<hex>53747564656E742D3547</hex>", prof_xml)
+        self.assertIn("<authentication>WPA2</authentication>", prof_xml)
+        self.assertIn("<useOneX>true</useOneX>", prof_xml)
+        self.assertIn("<UseWinLogonCredentials>false</UseWinLogonCredentials>", prof_xml)
+        self.assertIn("<DisableUserPromptForServerValidation>false</DisableUserPromptForServerValidation>", prof_xml)
+
+        user_xml = build_windows_eap_user_xml("CST2309001", 'P&ss<word>"123')
+        root_user = ET.fromstring(user_xml)
+        self.assertTrue(root_user.tag.endswith("EapHostUserCredentials"))
+        self.assertIn("<MsChapV2:Username>CST2309001</MsChapV2:Username>", user_xml)
+        self.assertIn('<MsChapV2:Password>P&amp;ss&lt;word&gt;"123</MsChapV2:Password>', user_xml)
+
+        # 2. Visible campus AP selector ranks strongest & excludes non-campus SSIDs
+        ranked = select_best_visible_campus_aps([
+            {"ssid": "Student@APU", "bssid": "aa:bb:cc:dd:ee:01", "signal_pct": 99},
+            {"ssid": "Student", "bssid": "aa:bb:cc:dd:ee:02", "signal_pct": 64},
+            {"ssid": "Student-5G", "bssid": "aa:bb:cc:dd:ee:03", "signal_pct": 62},
+        ])
+        self.assertEqual([r["ssid"] for r in ranked], ["Student-5G", "Student"])
+
+        # 3. Last Wi-Fi user persistence (never stores passwords; chmod 600 on POSIX)
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "wifi_state.json"
+            self.assertEqual(load_last_wifi_user(state_path=sp, platform="darwin"), "")
+            save_last_wifi_user("cst2309001", state_path=sp, platform="darwin")
+            self.assertEqual(load_last_wifi_user(state_path=sp, platform="darwin"), "CST2309001")
+            if os.name == "posix":
+                self.assertEqual(os.stat(sp).st_mode & 0o777, 0o600)
+
+        # 4. Portal wrong-student / Wi-Fi account mismatch classifier (EN + ZH, excludes PIN)
+        self.assertTrue(_is_wifi_account_mismatch_error("This IP is already used by another student"))
+        self.assertTrue(_is_wifi_account_mismatch_error("该IP已被其他学生签到"))
+        self.assertTrue(_is_wifi_account_mismatch_error("当前账号不一致，请使用本人Wi-Fi"))
+        self.assertFalse(_is_wifi_account_mismatch_error("Invalid PIN code"))
+        self.assertFalse(_is_wifi_account_mismatch_error("Not in classroom range"))
+
+        # 5. Windows first-time auto-connect (no saved Student profile -> scans, provisions with creds, connects)
+        win_scan_campus = (
+            "SSID 1 : Student-5G\n"
+            "    BSSID 1 : aa:bb:cc:dd:ee:11\n"
+            "         Signal : 82%\n"
+            "SSID 2 : Student@APU\n"
+            "    BSSID 1 : aa:bb:cc:dd:ee:99\n"
+            "         Signal : 95%\n"
+        )
+        win_ft_cmds = []
+        win_ft_provisions = []
+        ft_lookups = iter(["129.221.154.149", "10.68.102.2"])
+
+        def mock_win_first_time(cmd):
+            win_ft_cmds.append(cmd)
+            if cmd == ["netsh", "wlan", "show", "profiles"]:
+                return 0, "    All User Profile     : HomeWiFi\n    All User Profile     : Student@APU\n", ""
+            if cmd == ["netsh", "wlan", "show", "networks", "mode=bssid"]:
+                return 0, win_scan_campus, ""
+            return 0, "Connection request was completed successfully.", ""
+
+        res_win_ft = ensure_campus_wifi(
+            lookup_fn=lambda _: next(ft_lookups, "10.68.102.2"),
+            run_fn=mock_win_first_time,
+            sleep_fn=lambda _: None,
+            platform="win32",
+            wifi_username="CST2309001",
+            wifi_password="my-cas-password",
+            provision_profile_fn=lambda ssid, u, p: (win_ft_provisions.append((ssid, u, p)) or (True, "")),
+        )
+        self.assertTrue(res_win_ft["on_campus"])
+        self.assertTrue(res_win_ft["provisioned"])
+        self.assertEqual(res_win_ft["ssid"], "Student-5G")
+        self.assertEqual(win_ft_provisions, [("Student-5G", "CST2309001", "my-cas-password")])
+        self.assertIn(["netsh", "wlan", "connect", "name=Student-5G"], win_ft_cmds)
+
+        # Windows first-time off-campus (at home): does NOT provision orphan profile when no campus SSID visible
+        win_home_provisions = []
+        res_win_home = ensure_campus_wifi(
+            lookup_fn=lambda _: "129.221.154.149",
+            run_fn=lambda cmd: (
+                (0, "    All User Profile     : HomeWiFi\n", "")
+                if cmd == ["netsh", "wlan", "show", "profiles"]
+                else (0, "SSID 1 : HomeWiFi\n    BSSID 1 : 11:22:33:44:55:66\n         Signal : 90%\n", "")
+            ),
+            sleep_fn=lambda _: None,
+            platform="win32",
+            wifi_username="CST2309001",
+            wifi_password="my-cas-password",
+            provision_profile_fn=lambda ssid, u, p: (win_home_provisions.append((ssid, u, p)) or (True, "")),
+        )
+        self.assertFalse(res_win_home["on_campus"])
+        self.assertEqual(res_win_home["error"], "Campus Wi-Fi not in range")
+        self.assertEqual(win_home_provisions, [])
+
+        # 6. Windows forget_and_reauth: deletes ONLY campus profiles, re-provisions with current student's creds
+        win_re_cmds = []
+        win_re_provisions = []
+
+        def mock_win_reauth(cmd):
+            win_re_cmds.append(cmd)
+            if cmd == ["netsh", "wlan", "show", "profiles"]:
+                return (
+                    0,
+                    "    All User Profile     : HomeWiFi\n"
+                    "    All User Profile     : Student-5G\n"
+                    "    All User Profile     : Student\n"
+                    "    All User Profile     : Student@APU\n",
+                    "",
+                )
+            if cmd == ["netsh", "wlan", "show", "networks", "mode=bssid"]:
+                return 0, win_scan_campus, ""
+            return 0, "", ""
+
+        res_win_re = ensure_campus_wifi(
+            lookup_fn=lambda _: "10.68.102.2",  # Already on campus (signed in as Student A!)
+            run_fn=mock_win_reauth,
+            sleep_fn=lambda _: None,
+            platform="win32",
+            force_refresh=True,
+            forget_and_reauth=True,
+            wifi_username="DSC2502221",
+            wifi_password="student-b-pw",
+            provision_profile_fn=lambda ssid, u, p: (win_re_provisions.append((ssid, u, p)) or (True, "")),
+        )
+        self.assertTrue(res_win_re["on_campus"])
+        self.assertTrue(res_win_re["reauthenticated"])
+        self.assertTrue(res_win_re["provisioned"])
+        self.assertEqual(res_win_re["forgotten"], ["Student-5G", "Student"])
+        self.assertIn(["netsh", "wlan", "disconnect"], win_re_cmds)
+        self.assertIn(["netsh", "wlan", "delete", "profile", "name=Student-5G"], win_re_cmds)
+        self.assertIn(["netsh", "wlan", "delete", "profile", "name=Student"], win_re_cmds)
+        self.assertNotIn(["netsh", "wlan", "delete", "profile", "name=HomeWiFi"], win_re_cmds)
+        self.assertNotIn(["netsh", "wlan", "delete", "profile", "name=Student@APU"], win_re_cmds)
+        self.assertEqual(win_re_provisions, [("Student-5G", "DSC2502221", "student-b-pw")])
+        self.assertIn(["netsh", "wlan", "connect", "name=Student-5G"], win_re_cmds)
+
+        # Windows existing saved profile fails connect -> forgets stale profile, re-provisions & connects
+        win_stale_cmds = []
+        win_stale_provs = []
+        stale_connect_count = {"n": 0}
+        stale_lookups = iter(["129.221.154.149", "10.68.102.2"])
+
+        def mock_win_stale(cmd):
+            win_stale_cmds.append(cmd)
+            if cmd == ["netsh", "wlan", "show", "profiles"]:
+                return 0, "    All User Profile     : Student-5G\n", ""
+            if cmd == ["netsh", "wlan", "show", "networks", "mode=bssid"]:
+                return 0, win_scan_campus, ""
+            if cmd[:3] == ["netsh", "wlan", "connect"]:
+                stale_connect_count["n"] += 1
+                if stale_connect_count["n"] == 1:
+                    return 1, "", "Profile failed"
+                return 0, "OK", ""
+            return 0, "", ""
+
+        res_win_stale = ensure_campus_wifi(
+            lookup_fn=lambda _: next(stale_lookups, "10.68.102.2"),
+            run_fn=mock_win_stale,
+            sleep_fn=lambda _: None,
+            platform="win32",
+            wifi_username="CST2309001",
+            wifi_password="pw",
+            provision_profile_fn=lambda ssid, u, p: (win_stale_provs.append((ssid, u, p)) or (True, "")),
+        )
+        self.assertTrue(res_win_stale["on_campus"])
+        self.assertTrue(res_win_stale["provisioned"])
+        self.assertEqual(win_stale_provs, [("Student-5G", "CST2309001", "pw")])
+        self.assertIn(["netsh", "wlan", "delete", "profile", "name=Student-5G"], win_stale_cmds)
+
+        # 7. macOS first-time auto-connect (no saved Student preferred network -> CoreWLAN 802.1X directly)
+        mac_ft_cmds = []
+        mac_ft_calls = []
+
+        def mock_mac_no_saved(cmd):
+            mac_ft_cmds.append(cmd)
+            if cmd == ["networksetup", "-listallhardwareports"]:
+                return 0, "Hardware Port: Wi-Fi\nDevice: en0\n", ""
+            if cmd == ["networksetup", "-listpreferredwirelessnetworks", "en0"]:
+                return 0, "Preferred networks on en0:\n\tHomeWiFi\n\tStudent@APU\n", ""
+            return 0, "", ""
+
+        res_mac_ft = ensure_campus_wifi(
+            lookup_fn=lambda _: "129.221.154.149",
+            run_fn=mock_mac_no_saved,
+            sleep_fn=lambda _: None,
+            platform="darwin",
+            wifi_username="CST2309001",
+            wifi_password="my-cas-password",
+            enterprise_connect_fn=lambda **kw: (
+                mac_ft_calls.append(kw)
+                or {
+                    "connected": True,
+                    "switched": True,
+                    "provisioned": True,
+                    "ssid": "Student-5G",
+                    "on_campus": True,
+                    "address": "10.72.213.240",
+                }
+            ),
+        )
+        self.assertTrue(res_mac_ft["on_campus"])
+        self.assertTrue(res_mac_ft["provisioned"])
+        self.assertEqual(len(mac_ft_calls), 1)
+        self.assertFalse(mac_ft_calls[0]["forget_first"])
+        self.assertEqual(mac_ft_calls[0]["wifi_username"], "CST2309001")
+        self.assertEqual(mac_ft_calls[0]["wifi_password"], "my-cas-password")
+        self.assertNotIn(["networksetup", "-setairportnetwork", "en0", "Student-5G"], mac_ft_cmds)
+
+        # macOS first-time off-campus (no campus AP visible) returns cleanly without hanging
+        res_mac_home = ensure_campus_wifi(
+            lookup_fn=lambda _: "129.221.154.149",
+            run_fn=mock_mac_no_saved,
+            sleep_fn=lambda _: None,
+            platform="darwin",
+            wifi_username="CST2309001",
+            wifi_password="my-cas-password",
+            enterprise_connect_fn=lambda **kw: {"connected": False, "on_campus": False, "reason": "no_campus_network_visible"},
+        )
+        self.assertFalse(res_mac_home["on_campus"])
+        self.assertEqual(res_mac_home["error"], "Campus Wi-Fi not in range")
+
+        # 8. macOS forget_and_reauth: removes ONLY saved campus SSIDs & re-authenticates via CoreWLAN
+        mac_re_cmds = []
+        mac_re_calls = []
+
+        def mock_mac_saved(cmd):
+            mac_re_cmds.append(cmd)
+            if cmd == ["networksetup", "-listallhardwareports"]:
+                return 0, "Hardware Port: Wi-Fi\nDevice: en0\n", ""
+            if cmd == ["networksetup", "-listpreferredwirelessnetworks", "en0"]:
+                return 0, "Preferred networks on en0:\n\tHomeWiFi\n\tStudent-5G\n\tStudent\n\tStudent@APU\n", ""
+            return 0, "", ""
+
+        res_mac_re = ensure_campus_wifi(
+            lookup_fn=lambda _: "10.68.102.2",  # Already on campus (signed in as Student A!)
+            run_fn=mock_mac_saved,
+            sleep_fn=lambda _: None,
+            platform="darwin",
+            force_refresh=True,
+            forget_and_reauth=True,
+            target_bssids=["aa:bb:cc:dd:ee:11"],
+            wifi_username="DSC2502221",
+            wifi_password="student-b-pw",
+            enterprise_connect_fn=lambda **kw: (
+                mac_re_calls.append(kw)
+                or {
+                    "connected": True,
+                    "switched": True,
+                    "provisioned": True,
+                    "reauthenticated": True,
+                    "targeted": True,
+                    "targeted_bssid": "aa:bb:cc:dd:ee:11",
+                    "ssid": "Student-5G",
+                    "on_campus": True,
+                    "address": "10.72.213.241",
+                }
+            ),
+        )
+        self.assertTrue(res_mac_re["on_campus"])
+        self.assertTrue(res_mac_re["reauthenticated"])
+        self.assertEqual(res_mac_re["forgotten"], ["Student-5G", "Student"])
+        self.assertIn(["networksetup", "-removepreferredwirelessnetwork", "en0", "Student-5G"], mac_re_cmds)
+        self.assertIn(["networksetup", "-removepreferredwirelessnetwork", "en0", "Student"], mac_re_cmds)
+        self.assertNotIn(["networksetup", "-removepreferredwirelessnetwork", "en0", "HomeWiFi"], mac_re_cmds)
+        self.assertNotIn(["networksetup", "-removepreferredwirelessnetwork", "en0", "Student@APU"], mac_re_cmds)
+        self.assertEqual(len(mac_re_calls), 1)
+        self.assertTrue(mac_re_calls[0]["forget_first"])
+        self.assertEqual(mac_re_calls[0]["wifi_username"], "DSC2502221")
+        self.assertEqual(mac_re_calls[0]["wifi_password"], "student-b-pw")
+        self.assertEqual(mac_re_calls[0]["target_bssids"], ["aa:bb:cc:dd:ee:11"])
+
+        # 9. End-to-end check-in flows in _run_checkin_with_ap_refresh
+        open_cls = [{
+            "courseCode": "MAT315",
+            "courseName": "Time Series",
+            "roomName": "A2#G11",
+            "roomNumber": "211",
+            "startClassTime": "10:00",
+            "endClassTime": "12:00",
+            "settingId": "s1",
+            "attendanceStatus": "0",
+        }]
+        signed_cls = [dict(open_cls[0], attendanceStatus="1")]
+
+        # 9A. Connected to Wi-Fi -> sign in SUCCESS (never forgets Wi-Fi, records last_wifi_user)
+        ok_wifi_calls = []
+        saved_users = []
+
+        def fake_wifi_ok(**kw):
+            ok_wifi_calls.append(kw)
+            return {"already_on_campus": True, "on_campus": True}
+
+        with (
+            mock.patch("xmum_attendance.app.ensure_campus_wifi", side_effect=fake_wifi_ok),
+            mock.patch("xmum_attendance.app.should_skip_wifi_refresh", return_value=(True, "Already on classroom AP (A2#G11)")),
+            mock.patch("xmum_attendance.app.check_room_ap_match", return_value={"status": "matched", "bssid": "aa:bb:cc:dd:ee:11", "known_bssids": ["aa:bb:cc:dd:ee:11"]}),
+            mock.patch("xmum_attendance.app.load_last_wifi_user", return_value="CST2309001"),
+            mock.patch("xmum_attendance.app.save_last_wifi_user", side_effect=saved_users.append),
+            mock.patch(
+                "xmum_attendance.app._checkin_with_retry",
+                side_effect=lambda **kw: (
+                    {"status": "status_only", "classes": open_cls, "session": {"t": 1}, "semester_id": "2026/09"}
+                    if kw.get("status_only")
+                    else {"status": "signed_in", "results": signed_cls, "classes": signed_cls, "session": {"t": 1}, "semester_id": "2026/09"}
+                ),
+            ),
+        ):
+            out_ok, _ = _run_checkin_with_ap_refresh("CST2309001", "pw", do_refresh=True, retry_pause_sec=0.0)
+        self.assertEqual(out_ok["status"], "signed_in")
+        self.assertEqual(len(ok_wifi_calls), 1)
+        self.assertFalse(ok_wifi_calls[0].get("forget_and_reauth", False))
+        self.assertEqual(saved_users, ["CST2309001"])
+
+        # 9B. Connected to Wi-Fi (another student!) -> sign in FAILS with mismatch error
+        #     -> immediately forgets Wi-Fi & re-signs in with student's own creds (preserving room BSSID & fresh session=None) -> SUCCESS!
+        reauth_wifi_calls = []
+        reauth_sessions = []
+        reauth_saved = []
+        reauth_details = []
+
+        def fake_wifi_reauth_flow(**kw):
+            reauth_wifi_calls.append(kw)
+            if kw.get("forget_and_reauth"):
+                return {
+                    "switched": True,
+                    "refreshed": True,
+                    "reauthenticated": True,
+                    "provisioned": True,
+                    "forgotten": ["Student-5G"],
+                    "ssid": "Student-5G",
+                    "on_campus": True,
+                }
+            return {"already_on_campus": True, "on_campus": True}
+
+        def fake_checkin_wrong_student(**kw):
+            if kw.get("status_only"):
+                return {"status": "status_only", "classes": open_cls, "session": {"t": 1}, "semester_id": "2026/09"}
+            reauth_sessions.append(kw.get("session"))
+            if len(reauth_sessions) == 1:
+                return {"status": "failed", "message": "This IP is already used by another student", "classes": open_cls, "session": {"t": 1}, "semester_id": "2026/09"}
+            return {"status": "signed_in", "results": signed_cls, "classes": signed_cls, "session": {"t": 2}, "semester_id": "2026/09"}
+
+        with (
+            mock.patch("xmum_attendance.app.ensure_campus_wifi", side_effect=fake_wifi_reauth_flow),
+            mock.patch("xmum_attendance.app.should_skip_wifi_refresh", side_effect=lambda cls, sync_enabled=True, check_ap_fn=None: (check_ap_fn(cls[0]["roomName"], sync_enabled=sync_enabled)["status"] == "matched", "Already on classroom AP (A2#G11)")),
+            mock.patch("xmum_attendance.app.check_room_ap_match", return_value={"status": "matched", "bssid": "aa:bb:cc:dd:ee:11", "known_bssids": ["aa:bb:cc:dd:ee:11"]}),
+            mock.patch("xmum_attendance.app.load_last_wifi_user", return_value=""),
+            mock.patch("xmum_attendance.app.save_last_wifi_user", side_effect=reauth_saved.append),
+            mock.patch("xmum_attendance.app._checkin_with_retry", side_effect=fake_checkin_wrong_student),
+        ):
+            out_re, wifi_re = _run_checkin_with_ap_refresh(
+                "DSC2502221", "student-b-pw", do_refresh=True, retry_pause_sec=0.0, on_detail=reauth_details.append
+            )
+        self.assertEqual(out_re["status"], "signed_in")
+        self.assertTrue(wifi_re["reauthenticated"])
+        self.assertEqual(len(reauth_wifi_calls), 2)
+        self.assertTrue(reauth_wifi_calls[1]["forget_and_reauth"])
+        self.assertEqual(reauth_wifi_calls[1]["wifi_username"], "DSC2502221")
+        self.assertEqual(reauth_wifi_calls[1]["wifi_password"], "student-b-pw")
+        # Must NOT exclude the valid classroom BSSID when switching Wi-Fi credentials!
+        self.assertEqual(reauth_wifi_calls[1]["target_bssids"], ["aa:bb:cc:dd:ee:11"])
+        # Retry after Wi-Fi re-auth must establish a fresh portal session (session=None)
+        self.assertEqual(reauth_sessions, [{"t": 1}, None])
+        self.assertEqual(reauth_saved, ["DSC2502221"])
+        self.assertTrue(any("forgetting Wi-Fi" in d for d in reauth_details))
+
+        # 9C. Account switched (last_wifi_user == CST2309001, current == DSC2502221) + generic portal failure
+        #     -> immediately forgets Wi-Fi & re-signs in with DSC2502221's credentials -> SUCCESS!
+        sw_wifi_calls = []
+        sw_submits = []
+
+        def fake_checkin_sw(**kw):
+            if kw.get("status_only"):
+                return {"status": "status_only", "classes": open_cls, "session": {"t": 1}, "semester_id": "2026/09"}
+            sw_submits.append(kw.get("session"))
+            if len(sw_submits) == 1:
+                return {"status": "failed", "message": "Sign-in failed", "classes": open_cls, "session": {"t": 1}, "semester_id": "2026/09"}
+            return {"status": "signed_in", "results": signed_cls, "classes": signed_cls, "session": {"t": 2}, "semester_id": "2026/09"}
+
+        with (
+            mock.patch("xmum_attendance.app.ensure_campus_wifi", side_effect=lambda **kw: (sw_wifi_calls.append(kw) or ({"switched": True, "reauthenticated": True, "provisioned": True, "ssid": "Student-5G", "on_campus": True} if kw.get("forget_and_reauth") else {"already_on_campus": True, "on_campus": True}))),
+            mock.patch("xmum_attendance.app.should_skip_wifi_refresh", return_value=(True, "Matched")),
+            mock.patch("xmum_attendance.app.check_room_ap_match", return_value={"status": "matched", "bssid": "aa:bb:cc:dd:ee:11", "known_bssids": ["aa:bb:cc:dd:ee:11"]}),
+            mock.patch("xmum_attendance.app.load_last_wifi_user", return_value="CST2309001"),
+            mock.patch("xmum_attendance.app.save_last_wifi_user"),
+            mock.patch("xmum_attendance.app._checkin_with_retry", side_effect=fake_checkin_sw),
+        ):
+            out_sw, _ = _run_checkin_with_ap_refresh("DSC2502221", "student-b-pw", do_refresh=True, retry_pause_sec=0.0)
+        self.assertEqual(out_sw["status"], "signed_in")
+        self.assertEqual(len(sw_wifi_calls), 2)
+        self.assertTrue(sw_wifi_calls[1]["forget_and_reauth"])
+
+        # 9D. Connected to Wi-Fi (do_refresh=False) -> fails because of another student -> forgets & re-signs in -> SUCCESS!
+        nr_wifi_calls = []
+        nr_submits = []
+
+        def fake_checkin_nr(**kw):
+            nr_submits.append(kw.get("session"))
+            if len(nr_submits) == 1:
+                return {"status": "failed", "message": "该IP已被其他学生使用", "classes": open_cls, "session": {"t": 1}, "semester_id": "2026/09"}
+            return {"status": "signed_in", "results": signed_cls, "classes": signed_cls, "session": {"t": 2}, "semester_id": "2026/09"}
+
+        with (
+            mock.patch("xmum_attendance.app.ensure_campus_wifi", side_effect=lambda **kw: (nr_wifi_calls.append(kw) or ({"switched": True, "reauthenticated": True, "provisioned": True, "ssid": "Student-5G", "on_campus": True} if kw.get("forget_and_reauth") else {"already_on_campus": True, "on_campus": True}))),
+            mock.patch("xmum_attendance.app.load_last_wifi_user", return_value=""),
+            mock.patch("xmum_attendance.app.save_last_wifi_user"),
+            mock.patch("xmum_attendance.app._checkin_with_retry", side_effect=fake_checkin_nr),
+        ):
+            out_nr, wifi_nr = _run_checkin_with_ap_refresh("DSC2502221", "student-b-pw", do_refresh=False, retry_pause_sec=0.0)
+        self.assertEqual(out_nr["status"], "signed_in")
+        self.assertTrue(wifi_nr["reauthenticated"])
+        self.assertEqual(len(nr_wifi_calls), 2)
+        self.assertTrue(nr_wifi_calls[1]["forget_and_reauth"])
+
+        # 9E. Unknown last_wifi_user + generic failure on matched AP (after normal refresh passes fail)
+        #     -> final recovery forgets Wi-Fi & re-signs in once with student's own creds -> SUCCESS!
+        gen_wifi_calls = []
+        gen_reauthed = {"done": False}
+
+        def fake_wifi_gen(**kw):
+            gen_wifi_calls.append(kw)
+            if kw.get("forget_and_reauth"):
+                gen_reauthed["done"] = True
+                return {"switched": True, "refreshed": True, "reauthenticated": True, "provisioned": True, "ssid": "Student-5G", "on_campus": True}
+            if not kw.get("force_refresh"):
+                return {"already_on_campus": True, "on_campus": True}
+            return {"switched": True, "refreshed": True, "ssid": "Student-5G", "on_campus": True}
+
+        def fake_checkin_gen(**kw):
+            if kw.get("status_only"):
+                return {"status": "status_only", "classes": open_cls, "session": {"t": 1}, "semester_id": "2026/09"}
+            if not gen_reauthed["done"]:
+                return {"status": "failed", "message": "Not in classroom range", "classes": open_cls, "session": {"t": 1}, "semester_id": "2026/09"}
+            return {"status": "signed_in", "results": signed_cls, "classes": signed_cls, "session": {"t": 2}, "semester_id": "2026/09"}
+
+        with (
+            mock.patch("xmum_attendance.app.ensure_campus_wifi", side_effect=fake_wifi_gen),
+            mock.patch("xmum_attendance.app.should_skip_wifi_refresh", side_effect=lambda cls, sync_enabled=True, check_ap_fn=None: (check_ap_fn(cls[0]["roomName"], sync_enabled=sync_enabled)["status"] == "matched", "Matched")),
+            mock.patch("xmum_attendance.app.check_room_ap_match", return_value={"status": "matched", "bssid": "aa:bb:cc:dd:ee:11", "known_bssids": ["aa:bb:cc:dd:ee:11"]}),
+            mock.patch("xmum_attendance.app.load_last_wifi_user", return_value=""),
+            mock.patch("xmum_attendance.app.save_last_wifi_user"),
+            mock.patch("xmum_attendance.app._checkin_with_retry", side_effect=fake_checkin_gen),
+        ):
+            out_gen, wifi_gen = _run_checkin_with_ap_refresh(
+                "DSC2502221", "student-b-pw", do_refresh=True, max_refresh_attempts=2, retry_pause_sec=0.0
+            )
+        self.assertEqual(out_gen["status"], "signed_in")
+        self.assertTrue(wifi_gen["reauthenticated"])
+        reauth_calls = [c for c in gen_wifi_calls if c.get("forget_and_reauth")]
+        self.assertEqual(len(reauth_calls), 1)
+        self.assertEqual(reauth_calls[0]["target_bssids"], ["aa:bb:cc:dd:ee:11"])
+
+        # 9F. First-time user (not on campus yet) -> initial auto-connect provisions Wi-Fi & checks in immediately (0 extra refreshes!)
+        ft_wifi_calls = []
+
+        def fake_wifi_ft_e2e(**kw):
+            ft_wifi_calls.append(kw)
+            return {"switched": True, "provisioned": True, "ssid": "Student-5G", "on_campus": True, "address": "10.68.102.2"}
+
+        with (
+            mock.patch("xmum_attendance.app.ensure_campus_wifi", side_effect=fake_wifi_ft_e2e),
+            mock.patch("xmum_attendance.app.should_skip_wifi_refresh", return_value=(False, "")),
+            mock.patch("xmum_attendance.app.check_room_ap_match", return_value={"status": "unknown"}),
+            mock.patch("xmum_attendance.app.load_last_wifi_user", return_value=""),
+            mock.patch("xmum_attendance.app.save_last_wifi_user"),
+            mock.patch(
+                "xmum_attendance.app._checkin_with_retry",
+                side_effect=lambda **kw: (
+                    {"status": "status_only", "classes": open_cls, "session": {"t": 1}, "semester_id": "2026/09"}
+                    if kw.get("status_only")
+                    else {"status": "signed_in", "results": signed_cls, "classes": signed_cls, "session": {"t": 1}, "semester_id": "2026/09"}
+                ),
+            ),
+        ):
+            out_ft, wifi_ft = _run_checkin_with_ap_refresh("CST2309001", "pw", do_refresh=True, retry_pause_sec=0.0)
+        self.assertEqual(out_ft["status"], "signed_in")
+        self.assertTrue(wifi_ft["provisioned"])
+        # Exactly 1 Wi-Fi call: did NOT disconnect the freshly provisioned connection!
+        self.assertEqual(len(ft_wifi_calls), 1)
+        self.assertEqual(ft_wifi_calls[0]["wifi_username"], "CST2309001")
+        self.assertEqual(ft_wifi_calls[0]["wifi_password"], "pw")
+
+        # 9G. Single-attempt cap & auth_failed guard (no infinite loop / no RADIUS spam)
+        cap_wifi_calls = []
+        with (
+            mock.patch("xmum_attendance.app.ensure_campus_wifi", side_effect=lambda **kw: (cap_wifi_calls.append(kw) or ({"switched": True, "reauthenticated": True, "provisioned": True, "ssid": "Student-5G", "on_campus": True} if kw.get("forget_and_reauth") else {"already_on_campus": True, "on_campus": True}))),
+            mock.patch("xmum_attendance.app.should_skip_wifi_refresh", return_value=(True, "Matched")),
+            mock.patch("xmum_attendance.app.check_room_ap_match", return_value={"status": "matched", "bssid": "aa:bb:cc:dd:ee:11", "known_bssids": ["aa:bb:cc:dd:ee:11"]}),
+            mock.patch("xmum_attendance.app.load_last_wifi_user", return_value="CST2309001"),
+            mock.patch("xmum_attendance.app.save_last_wifi_user"),
+            mock.patch(
+                "xmum_attendance.app._checkin_with_retry",
+                side_effect=lambda **kw: (
+                    {"status": "status_only", "classes": open_cls, "session": {"t": 1}, "semester_id": "2026/09"}
+                    if kw.get("status_only")
+                    else {"status": "failed", "message": "This IP is already used by another student", "classes": open_cls, "session": {"t": 1}, "semester_id": "2026/09"}
+                ),
+            ),
+        ):
+            out_cap, _ = _run_checkin_with_ap_refresh("DSC2502221", "pw", do_refresh=True, max_refresh_attempts=2, retry_pause_sec=0.0)
+        self.assertEqual(out_cap["status"], "failed")
+        self.assertEqual(len([c for c in cap_wifi_calls if c.get("forget_and_reauth")]), 1)
+
+        # First-time 802.1X auth_failed must not retry ensure_campus_wifi again
+        authfail_wifi_calls = []
+        with (
+            mock.patch("xmum_attendance.app.ensure_campus_wifi", side_effect=lambda **kw: (authfail_wifi_calls.append(kw) or {"switched": False, "on_campus": False, "auth_failed": True, "error": "802.1X rejected"})),
+            mock.patch("xmum_attendance.app._checkin_with_retry", return_value={"status": "failed", "message": "Not on campus", "classes": open_cls}),
+        ):
+            out_af, wifi_af = _run_checkin_with_ap_refresh("CST2309001", "wrong-pw", do_refresh=True, max_refresh_attempts=3, retry_pause_sec=0.0)
+        self.assertEqual(out_af["status"], "failed")
+        self.assertTrue(wifi_af["auth_failed"])
+        self.assertEqual(len(authfail_wifi_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
