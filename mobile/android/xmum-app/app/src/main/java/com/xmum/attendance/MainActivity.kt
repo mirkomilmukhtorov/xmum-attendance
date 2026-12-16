@@ -34,6 +34,7 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
@@ -66,10 +67,10 @@ class MainActivity : AppCompatActivity() {
     private var currentSemester: String? = null
     private var activeDayKey = "today"
     private var activeDayOffset = 0L
-    private val scheduleCache = HashMap<String, List<ClassSession>>()
+    private val scheduleCache = ConcurrentHashMap<String, List<ClassSession>>()
     private var statsCache: AttendanceSummary? = null
     private var calendarCache: AcademicCalendar? = null
-    private var calendarLoading = false
+    private var prewarmRunning = false
     private var lastTodayOutcome: CheckinOutcome? = null
     private var reducedMotion = false
 
@@ -573,7 +574,7 @@ class MainActivity : AppCompatActivity() {
         scheduleCache.clear()
         statsCache = null
         calendarCache = null
-        calendarLoading = false
+        prewarmRunning = false
         lastTodayOutcome = null
         segContainer.visibility = View.GONE
         headerMeta.text = "v${currentVersionName()}"
@@ -798,18 +799,72 @@ class MainActivity : AppCompatActivity() {
         else -> "custom"
     }
 
+    private fun indexSemesterClasses(semClasses: List<ClassSession>, cal: AcademicCalendar?) {
+        if (semClasses.isEmpty()) return
+        val todayIso = AttendanceClient.getMytDateIso(0L)
+        val grouped = HashMap<String, MutableList<ClassSession>>()
+        for (cls in semClasses) {
+            val d = cls.arrangeDate.trim().take(10)
+            if (d.length == 10 && d != todayIso) {
+                grouped.getOrPut(d) { ArrayList() }.add(cls)
+            }
+        }
+        for ((d, rows) in grouped) {
+            rows.sortBy { it.startClassTime }
+            scheduleCache.putIfAbsent(d, rows)
+        }
+        if (cal != null) {
+            for (d in cal.weeksByDate.keys) {
+                if (d != todayIso) scheduleCache.putIfAbsent(d, emptyList())
+            }
+        }
+    }
+
     private fun ensureCalendarLoadedAsync(session: PortalSession?, semesterId: String?) {
-        if (session == null || semesterId.isNullOrBlank() || calendarCache != null || calendarLoading) return
-        calendarLoading = true
+        if (session == null || semesterId.isNullOrBlank() || prewarmRunning) return
+        val needCal = calendarCache == null
+        val needStats = statsCache == null
+        if (!needCal && !needStats) return
+        prewarmRunning = true
         executor.execute {
-            val cal = try {
-                AttendanceClient.fetchAcademicCalendar(session, semesterId)
-            } catch (_: Exception) {
+            val creds = credStore.load()
+            val calFut = if (needCal) {
+                executor.submit<AcademicCalendar?> {
+                    try {
+                        AttendanceClient.fetchAcademicCalendar(session, semesterId)
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+            } else {
                 null
             }
-            calendarLoading = false
+            val statsFut = if (needStats && creds != null) {
+                executor.submit<AttendanceSummary?> {
+                    try {
+                        AttendanceClient.fetchAttendanceSummary(
+                            username = creds.first,
+                            password = creds.second,
+                            existingSession = session,
+                            existingSemester = semesterId
+                        )
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+            } else {
+                null
+            }
+            val cal = try { calFut?.get() } catch (_: Exception) { null }
+            val stats = try { statsFut?.get() } catch (_: Exception) { null }
+            prewarmRunning = false
+
+            if (cal != null) calendarCache = cal
+            if (stats != null) {
+                statsCache = stats
+                indexSemesterClasses(stats.semesterClasses, cal ?: calendarCache)
+            }
             if (cal != null) {
-                calendarCache = cal
                 safeUi {
                     when {
                         activeDayKey == "stats" && statsCache != null -> renderStatsScreen(statsCache!!)
@@ -986,6 +1041,7 @@ class MainActivity : AppCompatActivity() {
                 currentSession = res.session
                 if (res.semesterId.isNotBlank()) currentSemester = res.semesterId
                 statsCache = res
+                indexSemesterClasses(res.semesterClasses, calendarCache)
                 safeUi {
                     if (reqId == activeReqId) renderStatsScreen(res)
                 }

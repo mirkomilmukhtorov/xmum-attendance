@@ -13,6 +13,9 @@ import java.time.ZoneOffset
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
 
 class AuthError(message: String, val casCode: String = "") : Exception(message)
 class PortalError(message: String) : Exception(message)
@@ -126,7 +129,8 @@ data class AttendanceSummary(
     val overallRatePercent: Int?,
     val atRiskCount: Int,
     val courses: List<CourseAttendanceStat>,
-    val session: PortalSession? = null
+    val session: PortalSession? = null,
+    val semesterClasses: List<ClassSession> = emptyList()
 )
 
 data class AcademicCalendar(
@@ -1022,6 +1026,10 @@ object AttendanceClient {
         )
     }
 
+    private val parallelPool = Executors.newCachedThreadPool { r ->
+        Thread(r, "xmum-http-worker").apply { isDaemon = true }
+    }
+
     fun fetchAttendanceSummary(
         username: String,
         password: String,
@@ -1032,15 +1040,23 @@ object AttendanceClient {
         var sem = existingSemester?.takeIf { it.isNotBlank() } ?: fetchCurrentSemester(sess)
 
         fun pull(s: PortalSession, semester: String): Pair<List<JSONObject>, List<ClassSession>> {
-            val recs = try {
-                fetchCourseAttendanceRecords(s, semester)
-            } catch (exc: PortalError) {
-                val msg = exc.message.orEmpty().lowercase()
-                if (msg.contains("expired") || msg.contains("401")) throw exc
-                emptyList()
+            val futRecs = parallelPool.submit(
+                Callable {
+                    try {
+                        fetchCourseAttendanceRecords(s, semester)
+                    } catch (exc: PortalError) {
+                        val msg = exc.message.orEmpty().lowercase()
+                        if (msg.contains("expired") || msg.contains("401")) throw exc
+                        emptyList()
+                    }
+                }
+            )
+            val futClasses = parallelPool.submit(Callable { fetchSemesterClasses(s, semester) })
+            try {
+                return Pair(futRecs.get(), futClasses.get())
+            } catch (exec: ExecutionException) {
+                throw (exec.cause ?: exec)
             }
-            val classes = fetchSemesterClasses(s, semester)
-            return Pair(recs, classes)
         }
 
         val (recs, classes) = try {
@@ -1051,7 +1067,10 @@ object AttendanceClient {
             sem = fetchCurrentSemester(sess)
             pull(sess, sem)
         }
-        return computeAttendanceSummary(recs, classes, semesterId = sem).copy(session = sess)
+        return computeAttendanceSummary(recs, classes, semesterId = sem).copy(
+            session = sess,
+            semesterClasses = classes
+        )
     }
 
     private val mySelangorHolidays: Map<String, String> = mapOf(

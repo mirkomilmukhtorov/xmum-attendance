@@ -1,15 +1,20 @@
 """Pure-stdlib XMUM CAS & Academic Portal HTTP client and attendance check-in engine."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import datetime as _dt
+import functools
+import gzip
+import http.client
 import http.cookiejar
 import json
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .cas_rsa import encrypt_cas_password
 
@@ -55,8 +60,9 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+@functools.lru_cache(maxsize=1)
 def build_ssl_context() -> ssl.SSLContext:
-    """Use bundled certifi CA bundle if available (critical for PyInstaller builds)."""
+    """Use bundled certifi CA bundle if available (cached once per process)."""
     try:
         import certifi  # type: ignore
 
@@ -244,18 +250,65 @@ def is_class_active_now(cls: Dict[str, Any], now_hhmm: str) -> bool:
     return (start_m - 5) <= now_m <= (end_m + 5)
 
 
+class _CookieResponseAdapter:
+    """Minimal adapter allowing http.cookiejar.CookieJar.extract_cookies on http.client responses."""
+
+    def __init__(self, msg: Any) -> None:
+        self._msg = msg
+
+    def info(self) -> Any:
+        return self._msg
+
+
 class HttpTransport:
-    """Thin urllib wrapper with persistent CookieJar and optional mockability."""
+    """Thread-safe HTTP/1.1 keep-alive transport with persistent CookieJar, gzip, and no auto-redirect."""
 
     def __init__(self, timeout: float = 15.0):
         self.timeout = timeout
         self.cookie_jar = http.cookiejar.CookieJar()
         self.ctx = build_ssl_context()
+        self._pool_lock = threading.Lock()
+        self._cookie_lock = threading.Lock()
+        self._pool: Dict[Tuple[str, str, int], List[http.client.HTTPConnection]] = {}
+        # Retained for backwards compatibility with any caller/test inspecting opener
         self.opener = urllib.request.build_opener(
             urllib.request.HTTPSHandler(context=self.ctx),
             urllib.request.HTTPCookieProcessor(self.cookie_jar),
             _NoRedirectHandler(),
         )
+
+    def _checkout(self, scheme: str, host: str, port: int) -> Tuple[http.client.HTTPConnection, bool]:
+        key = (scheme, host, port)
+        with self._pool_lock:
+            bucket = self._pool.get(key)
+            if bucket:
+                return bucket.pop(), True
+        if scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=self.timeout, context=self.ctx), False
+        return http.client.HTTPConnection(host, port, timeout=self.timeout), False
+
+    def _checkin(self, scheme: str, host: str, port: int, conn: http.client.HTTPConnection) -> None:
+        key = (scheme, host, port)
+        with self._pool_lock:
+            bucket = self._pool.setdefault(key, [])
+            if len(bucket) < 4:
+                bucket.append(conn)
+                return
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        with self._pool_lock:
+            buckets = list(self._pool.values())
+            self._pool.clear()
+        for bucket in buckets:
+            for conn in bucket:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def request(
         self,
@@ -264,24 +317,65 @@ class HttpTransport:
         headers: Optional[Dict[str, str]] = None,
         data: Optional[bytes] = None,
     ) -> tuple[int, Dict[str, str], bytes]:
-        req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
-        try:
-            with self.opener.open(req, timeout=self.timeout) as resp:
-                status = getattr(resp, "status", 200)
-                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-                body = resp.read()
-                return status, resp_headers, body
-        except urllib.error.HTTPError as err:
-            resp_headers = {k.lower(): v for k, v in (err.headers.items() if err.headers else [])}
-            body = err.read() if err.fp else b""
-            return err.code, resp_headers, body
-        except urllib.error.URLError as err:
-            raise PortalError(f"Network error: {err.reason}") from err
+        parsed = urllib.parse.urlsplit(url)
+        scheme = (parsed.scheme or "https").lower()
+        host = parsed.hostname or ""
+        if not host:
+            raise PortalError(f"Network error: invalid URL {url}")
+        port = parsed.port or (443 if scheme == "https" else 80)
+        target = parsed.path or "/"
+        if parsed.query:
+            target = f"{target}?{parsed.query}"
+
+        req_headers = dict(headers or {})
+        low_keys = {k.lower() for k in req_headers}
+        if "connection" not in low_keys:
+            req_headers["Connection"] = "keep-alive"
+        if "accept-encoding" not in low_keys:
+            req_headers["Accept-Encoding"] = "gzip"
+
+        cookie_req = urllib.request.Request(url, data=data, method=method, headers=req_headers)
+        with self._cookie_lock:
+            self.cookie_jar.add_cookie_header(cookie_req)
+        send_headers = dict(cookie_req.header_items())
+        if data is not None and "content-length" not in {k.lower() for k in send_headers}:
+            send_headers["Content-Length"] = str(len(data))
+
+        for attempt in range(2):
+            conn, reused = self._checkout(scheme, host, port)
+            try:
+                conn.request(method, target, body=data, headers=send_headers)
+                resp = conn.getresponse()
+                raw_body = resp.read()
+                status = int(resp.status)
+                resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                with self._cookie_lock:
+                    self.cookie_jar.extract_cookies(_CookieResponseAdapter(resp.msg), cookie_req)
+                if resp.will_close or resp_headers.get("connection", "").lower() == "close":
+                    conn.close()
+                else:
+                    self._checkin(scheme, host, port, conn)
+                if resp_headers.get("content-encoding", "").lower() == "gzip" and raw_body:
+                    try:
+                        raw_body = gzip.decompress(raw_body)
+                    except Exception:
+                        pass
+                return status, resp_headers, raw_body
+            except (http.client.HTTPException, ConnectionResetError, BrokenPipeError, OSError) as err:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if reused and attempt == 0:
+                    continue
+                raise PortalError(f"Network error: {err}") from err
+        raise PortalError("Network error: request failed")
 
     def get_cookie(self, name: str) -> str:
-        for cookie in self.cookie_jar:
-            if cookie.name == name and cookie.value and cookie.value != "deleteMe":
-                return cookie.value
+        with self._cookie_lock:
+            for cookie in self.cookie_jar:
+                if cookie.name == name and cookie.value and cookie.value != "deleteMe":
+                    return cookie.value
         return ""
 
 
@@ -1048,13 +1142,19 @@ def fetch_attendance_summary(
         sem = sem or fetch_current_semester(sess, now=now)
 
     def _pull(active_sess: Dict[str, Any], active_sem: str) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-        try:
-            course_recs = fetch_course_attendance_records(active_sess, semester_id=active_sem, now=now)
-        except PortalError as exc:
-            if "expired" in str(exc).lower() or "401" in str(exc):
-                raise
-            course_recs = []
-        sem_classes = fetch_semester_classes(active_sess, semester_id=active_sem, now=now)
+        def _load_records() -> List[Dict[str, Any]]:
+            try:
+                return fetch_course_attendance_records(active_sess, semester_id=active_sem, now=now)
+            except PortalError as exc:
+                if "expired" in str(exc).lower() or "401" in str(exc):
+                    raise
+                return []
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_recs = pool.submit(_load_records)
+            fut_sem = pool.submit(fetch_semester_classes, active_sess, semester_id=active_sem, now=now)
+            course_recs = fut_recs.result()
+            sem_classes = fut_sem.result()
         return course_recs, sem_classes
 
     try:
@@ -1070,6 +1170,7 @@ def fetch_attendance_summary(
 
     summary = compute_attendance_summary(course_recs, sem_classes, semester_id=sem, now=now)
     summary["session"] = sess
+    summary["semesterClasses"] = sem_classes
     return summary
 
 

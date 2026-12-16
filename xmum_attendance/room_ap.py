@@ -163,49 +163,81 @@ def is_ap_hud_enabled(
         return False
 
 
+_COREWLAN_CTX: Optional[Dict[str, Any]] = None
+_MACOS_WIFI_DEV_CACHE: str = ""
+
+
+def _get_corewlan_ctx() -> Optional[Dict[str, Any]]:
+    global _COREWLAN_CTX
+    if _COREWLAN_CTX is not None:
+        return _COREWLAN_CTX
+    objc = ctypes.cdll.LoadLibrary("/usr/lib/libobjc.A.dylib")
+    ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreWLAN.framework/CoreWLAN")
+    objc.objc_getClass.restype = ctypes.c_void_p
+    objc.objc_getClass.argtypes = [ctypes.c_char_p]
+    objc.sel_registerName.restype = ctypes.c_void_p
+    objc.sel_registerName.argtypes = [ctypes.c_char_p]
+
+    cls_client = objc.objc_getClass(b"CWWiFiClient")
+    if not cls_client:
+        return None
+    _COREWLAN_CTX = {
+        "cls_client": cls_client,
+        "msg_obj": ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc)),
+        "msg_int": ctypes.PYFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc)),
+        "msg_dbl": ctypes.PYFUNCTYPE(ctypes.c_double, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc)),
+        "msg_cstr": ctypes.PYFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc)),
+        "sel_utf8": objc.sel_registerName(b"UTF8String"),
+        "sel_shared": objc.sel_registerName(b"sharedWiFiClient"),
+        "sel_iface": objc.sel_registerName(b"interface"),
+        "sel_rssi": objc.sel_registerName(b"rssiValue"),
+        "sel_noise": objc.sel_registerName(b"noiseMeasurement"),
+        "sel_tx": objc.sel_registerName(b"transmitRate"),
+        "sel_ssid": objc.sel_registerName(b"ssid"),
+        "sel_bssid": objc.sel_registerName(b"bssid"),
+        "sel_chan": objc.sel_registerName(b"wlanChannel"),
+        "sel_cnum": objc.sel_registerName(b"channelNumber"),
+        "sel_cband": objc.sel_registerName(b"channelBand"),
+    }
+    return _COREWLAN_CTX
+
+
 def get_macos_corewlan_info() -> Dict[str, Any]:
     """Read live macOS Wi-Fi RSSI, noise, band, channel, tx rate, and (when permitted) SSID/BSSID via CoreWLAN."""
     if sys.platform != "darwin":
         return {}
     try:
-        objc = ctypes.cdll.LoadLibrary("/usr/lib/libobjc.A.dylib")
-        ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreWLAN.framework/CoreWLAN")
-        objc.objc_getClass.restype = ctypes.c_void_p
-        objc.objc_getClass.argtypes = [ctypes.c_char_p]
-        objc.sel_registerName.restype = ctypes.c_void_p
-        objc.sel_registerName.argtypes = [ctypes.c_char_p]
-
-        msg_obj = ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-        msg_int = ctypes.PYFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-        msg_dbl = ctypes.PYFUNCTYPE(ctypes.c_double, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-        msg_cstr = ctypes.PYFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+        ctx = _get_corewlan_ctx()
+        if not ctx:
+            return {}
+        msg_obj = ctx["msg_obj"]
+        msg_int = ctx["msg_int"]
+        msg_dbl = ctx["msg_dbl"]
+        msg_cstr = ctx["msg_cstr"]
 
         def _nsstr(ptr: Any) -> str:
             if not ptr:
                 return ""
-            raw = msg_cstr(ptr, objc.sel_registerName(b"UTF8String"))
+            raw = msg_cstr(ptr, ctx["sel_utf8"])
             return raw.decode("utf-8", errors="ignore").strip() if raw else ""
 
-        cls_client = objc.objc_getClass(b"CWWiFiClient")
-        if not cls_client:
-            return {}
-        client = msg_obj(cls_client, objc.sel_registerName(b"sharedWiFiClient"))
-        iface = msg_obj(client, objc.sel_registerName(b"interface")) if client else None
+        client = msg_obj(ctx["cls_client"], ctx["sel_shared"])
+        iface = msg_obj(client, ctx["sel_iface"]) if client else None
         if not iface:
             return {}
 
-        rssi_raw = int(msg_int(iface, objc.sel_registerName(b"rssiValue")))
-        noise_raw = int(msg_int(iface, objc.sel_registerName(b"noiseMeasurement")))
-        tx_raw = float(msg_dbl(iface, objc.sel_registerName(b"transmitRate")))
-        ssid = _nsstr(msg_obj(iface, objc.sel_registerName(b"ssid")))
-        bssid = normalize_bssid(_nsstr(msg_obj(iface, objc.sel_registerName(b"bssid"))))
+        rssi_raw = int(msg_int(iface, ctx["sel_rssi"]))
+        noise_raw = int(msg_int(iface, ctx["sel_noise"]))
+        tx_raw = float(msg_dbl(iface, ctx["sel_tx"]))
+        ssid = _nsstr(msg_obj(iface, ctx["sel_ssid"]))
+        bssid = normalize_bssid(_nsstr(msg_obj(iface, ctx["sel_bssid"])))
 
         ch_num: Optional[int] = None
         band = ""
-        ch_obj = msg_obj(iface, objc.sel_registerName(b"wlanChannel"))
+        ch_obj = msg_obj(iface, ctx["sel_chan"])
         if ch_obj:
-            c_val = int(msg_int(ch_obj, objc.sel_registerName(b"channelNumber")))
-            b_val = int(msg_int(ch_obj, objc.sel_registerName(b"channelBand")))
+            c_val = int(msg_int(ch_obj, ctx["sel_cnum"]))
+            b_val = int(msg_int(ch_obj, ctx["sel_cband"]))
             if c_val > 0:
                 ch_num = c_val
             band = {1: "2.4 GHz", 2: "5 GHz", 3: "6 GHz"}.get(b_val, "")
@@ -285,11 +317,17 @@ def get_current_wifi_info(
             if rc == 0:
                 return parse_windows_wifi_interface(out)
         elif plat == "darwin":
+            global _MACOS_WIFI_DEV_CACHE
             cw: Dict[str, Any] = get_macos_corewlan_info() if (run_fn is _default_run and sys.platform == "darwin") else {}
             if cw.get("bssid"):
                 return cw
-            _, ports_out, _ = run_fn(["networksetup", "-listallhardwareports"])
-            dev = parse_macos_wifi_device(ports_out)
+            if run_fn is _default_run and _MACOS_WIFI_DEV_CACHE:
+                dev = _MACOS_WIFI_DEV_CACHE
+            else:
+                _, ports_out, _ = run_fn(["networksetup", "-listallhardwareports"])
+                dev = parse_macos_wifi_device(ports_out)
+                if run_fn is _default_run and dev:
+                    _MACOS_WIFI_DEV_CACHE = dev
             rc, sum_out, _ = run_fn(["ipconfig", "getsummary", dev])
             parsed = parse_macos_wifi_summary(sum_out) if rc == 0 else {}
             if cw:
@@ -755,8 +793,14 @@ def _get_iface_ip(
     plat = platform or sys.platform
     try:
         if plat == "darwin":
-            _, ports_out, _ = run_fn(["networksetup", "-listallhardwareports"])
-            dev = parse_macos_wifi_device(ports_out)
+            global _MACOS_WIFI_DEV_CACHE
+            if run_fn is _default_run and _MACOS_WIFI_DEV_CACHE:
+                dev = _MACOS_WIFI_DEV_CACHE
+            else:
+                _, ports_out, _ = run_fn(["networksetup", "-listallhardwareports"])
+                dev = parse_macos_wifi_device(ports_out)
+                if run_fn is _default_run and dev:
+                    _MACOS_WIFI_DEV_CACHE = dev
             rc, out, _ = run_fn(["ipconfig", "getifaddr", dev])
             if rc == 0:
                 return str(out or "").strip()

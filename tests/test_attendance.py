@@ -4793,6 +4793,82 @@ console.log("IOS_PARITY_OK");
             proc = subprocess.run([node_bin, "-e", js_test, str(script_path)], capture_output=True, text=True, check=True)
             self.assertIn("IOS_PARITY_OK", proc.stdout)
 
+    def test_http_keepalive_gzip_and_desktop_cache_prewarm(self):
+        import gzip
+        import http.server
+        from xmum_attendance.client import HttpTransport, build_ssl_context, parse_academic_calendar
+        from xmum_attendance.desktop_bridge import DesktopController
+
+        # 1. SSLContext is singleton-cached
+        self.assertIs(build_ssl_context(), build_ssl_context())
+
+        # 2. HttpTransport reuses HTTP/1.1 keep-alive connection and decompresses gzip
+        conn_ids = set()
+
+        class _GzipHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                conn_ids.add(id(self.connection))
+                payload = gzip.compress(b'{"ok":true,"n":1}')
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(payload)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _GzipHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        tr = HttpTransport(timeout=5.0)
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}/ping"
+            st1, _, b1 = tr.request(url)
+            st2, _, b2 = tr.request(url)
+            self.assertEqual((st1, st2), (200, 200))
+            self.assertEqual(json.loads(b1.decode()), {"ok": True, "n": 1})
+            self.assertEqual(json.loads(b2.decode()), {"ok": True, "n": 1})
+            self.assertEqual(len(conn_ids), 1)
+        finally:
+            tr.close()
+            srv.shutdown()
+            srv.server_close()
+
+        # 3. DesktopController get_state() uses cached account metadata (no repeated Keychain calls)
+        cred_calls = []
+        args = argparse.Namespace(reset=False, no_ap_sync=True, no_wifi_refresh=True, no_wifi_switch=True, status=True, code="", ap_hud=False)
+        ctrl = DesktopController(
+            args,
+            load_creds_fn=lambda: (cred_calls.append(1) or ("CST2309001", "pw")),
+            list_accounts_fn=lambda: ["CST2309001"],
+            load_prefs_fn=lambda: {"refresh_wifi": True, "auto_checkin_ap": False},
+            save_prefs_fn=lambda _p: None,
+            enable_background_threads=False,
+        )
+        initial_calls = len(cred_calls)
+        for _ in range(10):
+            s = ctrl.get_state()
+            self.assertEqual(s["activeUser"], "CST2309001")
+        self.assertEqual(len(cred_calls), initial_calls)
+
+        # 4. Semester class indexing populates non-today days and empty holiday days without touching today
+        cal = parse_academic_calendar(
+            [{"week": 13, "yearMonth": "2026-12", "thursday": "24", "friday": "25"}],
+            semester_id="2026/09",
+            today_iso="2026-12-16",
+        )
+        sem_rows = [{"arrangeDate": "2026-12-24", "courseCode": "MAT203", "startClassTime": "10:00", "endClassTime": "12:00"}]
+        with ctrl._cond:
+            ctrl._calendar_cache = cal
+            ctrl._index_semester_classes_locked(sem_rows, calendar=cal)
+        self.assertEqual(len(ctrl._schedule_cache["2026-12-24"]["classes"]), 1)
+        self.assertEqual(ctrl._schedule_cache["2026-12-25"]["classes"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

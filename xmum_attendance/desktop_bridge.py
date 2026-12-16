@@ -253,14 +253,17 @@ class DesktopController:
         self._schedule_cache: Dict[str, Dict[str, Any]] = {}
         self._stats_cache: Optional[Dict[str, Any]] = None
         self._calendar_cache: Optional[Dict[str, Any]] = None
-        self._calendar_loading: bool = False
+        self._prewarm_running: bool = False
         self._last_today: Dict[str, Any] = {}
+        self._active_user_cache: str = ""
+        self._saved_accounts_cache: List[str] = []
         self._active_req_id = 0
         self._active_offset = 0
         self._auto_checked_ids: set[str] = set()
         self._watcher: Optional[Any] = None
         self._bg_watch_cleaned = False
         self._update_raw: Optional[Dict[str, Any]] = None
+        self._refresh_account_cache()
 
         self._view: Dict[str, Any] = {
             "screen": "loading",
@@ -297,16 +300,22 @@ class DesktopController:
             except Exception:
                 pass
 
+    def _refresh_account_cache(self) -> Tuple[str, str]:
+        try:
+            u, p = self._load_creds()
+        except Exception:
+            u, p = "", ""
+        try:
+            saved = list(self._list_accounts())
+        except Exception:
+            saved = []
+        with self._cond:
+            self._active_user_cache = str(u or "")
+            self._saved_accounts_cache = saved
+        return str(u or ""), str(p or "")
+
     def get_state(self) -> Dict[str, Any]:
         with self._cond:
-            try:
-                active_user, _ = self._load_creds()
-            except Exception:
-                active_user = ""
-            try:
-                saved = list(self._list_accounts())
-            except Exception:
-                saved = []
             return {
                 "seq": self._seq,
                 "version": __version__,
@@ -316,8 +325,8 @@ class DesktopController:
                     "refresh_wifi": bool(self._prefs.get("refresh_wifi", True)),
                     "auto_checkin_ap": bool(self._prefs.get("auto_checkin_ap", False)),
                 },
-                "activeUser": active_user,
-                "savedAccounts": saved,
+                "activeUser": self._active_user_cache,
+                "savedAccounts": list(self._saved_accounts_cache),
                 "view": dict(self._view),
                 "wifiChip": dict(self._wifi_chip),
                 "hud": dict(self._hud_snap) if self._hud_snap is not None else None,
@@ -422,41 +431,113 @@ class DesktopController:
         raw_cls = list(self._last_today.get("raw_classes") or [])
         return str(get_date_calendar_info(today_iso, calendar=self._calendar_cache, classes=raw_cls).get("weekLabel") or "")
 
+    def _index_semester_classes_locked(
+        self,
+        sem_classes: Optional[List[Dict[str, Any]]],
+        *,
+        calendar: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        if not sem_classes:
+            return
+        today_iso = get_kl_now()[0]
+        grouped: Dict[str, List[Dict[str, Any]]] = {}
+        for cls in sem_classes:
+            d = str((cls or {}).get("arrangeDate") or "").strip()[:10]
+            if len(d) == 10 and d != today_iso:
+                grouped.setdefault(d, []).append(cls)
+        for d, rows in grouped.items():
+            if d not in self._schedule_cache:
+                rows.sort(key=lambda r: str(r.get("startClassTime") or ""))
+                self._schedule_cache[d] = {
+                    "date_iso": d,
+                    "classes": rows,
+                    "semester_id": self._semester_id,
+                    "session": self._session,
+                }
+        cal = calendar or self._calendar_cache
+        if isinstance(cal, dict):
+            for d in (cal.get("weeksByDate") or {}):
+                if d != today_iso and d not in self._schedule_cache:
+                    self._schedule_cache[d] = {
+                        "date_iso": d,
+                        "classes": [],
+                        "semester_id": self._semester_id,
+                        "session": self._session,
+                    }
+
     def _ensure_calendar_bg(self, session: Optional[Dict[str, Any]], semester_id: Optional[str]) -> None:
+        """Background-prewarm Academic Calendar, Stats, and full semester day cache in parallel."""
         if not self._enable_bg or session is None or self._stop_event.is_set():
             return
         with self._cond:
-            if self._calendar_cache is not None or self._calendar_loading:
+            need_cal = self._calendar_cache is None
+            need_stats = self._stats_cache is None
+            if (not need_cal and not need_stats) or self._prewarm_running:
                 return
-            self._calendar_loading = True
+            self._prewarm_running = True
 
         def bg() -> None:
+            cal: Optional[Dict[str, Any]] = None
+            stats_res: Optional[Dict[str, Any]] = None
             try:
-                cal = self._fetch_calendar_fn(session, semester_id=semester_id)
-            except Exception:
-                cal = None
-            with self._cond:
-                self._calendar_loading = False
-                if not isinstance(cal, dict) or self._stop_event.is_set():
-                    return
-                self._calendar_cache = cal
-                # Hydrate currently visible view and cached today view with week & holiday metadata
-                if self._last_today.get("view"):
-                    tv = self._last_today["view"]
-                    tmeta = get_date_calendar_info(tv.get("dateIso", ""), calendar=cal, classes=self._last_today.get("raw_classes"))
-                    tv["weekLabel"] = tmeta["weekLabel"]
-                    tv["holiday"] = tmeta["holiday"]
-                scr = self._view.get("screen")
-                if scr in ("today", "schedule") and self._view.get("dateIso"):
-                    raw_c = self._last_today.get("raw_classes") if scr == "today" else None
-                    meta = get_date_calendar_info(self._view["dateIso"], calendar=cal, classes=raw_c)
-                    self._view["weekLabel"] = meta["weekLabel"]
-                    self._view["holiday"] = meta["holiday"]
-                    self._emit_locked()
-                elif scr == "stats":
-                    wk = cal.get("currentWeek")
-                    if wk is not None:
-                        self._view["weekLabel"] = f"W{wk}"
+                u, p = self._load_creds()
+                def _do_cal() -> Optional[Dict[str, Any]]:
+                    if not need_cal:
+                        return None
+                    try:
+                        return self._fetch_calendar_fn(session, semester_id=semester_id)
+                    except Exception:
+                        return None
+
+                def _do_stats() -> Optional[Dict[str, Any]]:
+                    if not need_stats or not u or not p:
+                        return None
+                    try:
+                        return self._fetch_stats_fn(u, p, session=session, semester_id=semester_id)
+                    except Exception:
+                        return None
+
+                from concurrent.futures import ThreadPoolExecutor
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    f_cal = pool.submit(_do_cal)
+                    f_stats = pool.submit(_do_stats)
+                    cal = f_cal.result()
+                    stats_res = f_stats.result()
+            finally:
+                with self._cond:
+                    self._prewarm_running = False
+                    if self._stop_event.is_set():
+                        return
+                    changed = False
+                    if isinstance(cal, dict):
+                        self._calendar_cache = cal
+                        if self._last_today.get("view"):
+                            tv = self._last_today["view"]
+                            tmeta = get_date_calendar_info(tv.get("dateIso", ""), calendar=cal, classes=self._last_today.get("raw_classes"))
+                            tv["weekLabel"] = tmeta["weekLabel"]
+                            tv["holiday"] = tmeta["holiday"]
+                        scr = self._view.get("screen")
+                        if scr in ("today", "schedule") and self._view.get("dateIso"):
+                            raw_c = self._last_today.get("raw_classes") if scr == "today" else None
+                            meta = get_date_calendar_info(self._view["dateIso"], calendar=cal, classes=raw_c)
+                            self._view["weekLabel"] = meta["weekLabel"]
+                            self._view["holiday"] = meta["holiday"]
+                            changed = True
+                        elif scr == "stats" and cal.get("currentWeek") is not None:
+                            self._view["weekLabel"] = f"W{cal['currentWeek']}"
+                            changed = True
+                    if isinstance(stats_res, dict):
+                        payload = {
+                            "semesterId": str(stats_res.get("semesterId") or self._semester_id or ""),
+                            "thresholdPercent": int(stats_res.get("thresholdPercent") or 80),
+                            "overallRatePercent": stats_res.get("overallRatePercent"),
+                            "atRiskCount": int(stats_res.get("atRiskCount") or 0),
+                            "courses": list(stats_res.get("courses") or []),
+                        }
+                        self._stats_cache = dict(payload)
+                        self._index_semester_classes_locked(stats_res.get("semesterClasses"), calendar=cal or self._calendar_cache)
+                    if changed:
                         self._emit_locked()
 
         threading.Thread(target=bg, daemon=True).start()
@@ -479,13 +560,14 @@ class DesktopController:
             threading.Thread(target=self._poll_updates_bg, daemon=True).start()
             if self._sync_on:
                 threading.Thread(target=lambda: self._heartbeat_fn(sync_enabled=True), daemon=True).start()
-            threading.Thread(target=self._wifi_chip_loop, daemon=True).start()
             if self.hud_enabled:
                 threading.Thread(target=self._hud_loop, daemon=True).start()
+            else:
+                threading.Thread(target=self._wifi_chip_loop, daemon=True).start()
             if sys.platform == "darwin" and getattr(sys, "frozen", False):
                 threading.Timer(0.6, request_macos_location_access).start()
 
-        u, p = self._load_creds()
+        u, p = self._refresh_account_cache()
         if u and p:
             self.start_checkin()
         else:
@@ -579,6 +661,7 @@ class DesktopController:
             except Exception:
                 snap = None
             if isinstance(snap, dict) and not self._stop_event.is_set():
+                self._apply_wifi_chip(snap)
                 next_hud = {
                     "kind": str(snap.get("kind") or "neutral"),
                     "headline": str(snap.get("headline") or "Live Wi-Fi telemetry"),
@@ -602,7 +685,8 @@ class DesktopController:
     ) -> None:
         self._stop_watcher()
         clean_prefill = str(prefill_user or "").strip().upper()
-        saved = list(self._list_accounts())
+        self._refresh_account_cache()
+        saved = list(self._saved_accounts_cache)
         priority = clean_prefill or str(previous_user or "").strip().upper()
         if priority and priority in saved:
             saved = [priority] + [a for a in saved if a != priority]
@@ -615,7 +699,7 @@ class DesktopController:
             self._schedule_cache.clear()
             self._stats_cache = None
             self._calendar_cache = None
-            self._calendar_loading = False
+            self._prewarm_running = False
             self._last_today.clear()
             self._view = {
                 "screen": "login",
@@ -1164,6 +1248,7 @@ class DesktopController:
                         "courses": list(res.get("courses") or []),
                     }
                     self._stats_cache = dict(payload)
+                    self._index_semester_classes_locked(res.get("semesterClasses"))
                     self._view = {
                         "screen": "stats",
                         "activeDay": "stats",
@@ -1244,6 +1329,7 @@ class DesktopController:
                         self._emit_locked()
                 return {"ok": False, "error": "Enter Student ID and password."}
             self._save_creds(u, p)
+            self._refresh_account_cache()
             self.start_checkin()
             return {"ok": True}
 
@@ -1253,16 +1339,20 @@ class DesktopController:
             if not u or not p:
                 return {"ok": False, "error": "Enter CAS password."}
             self._save_creds(u, p)
+            self._refresh_account_cache()
             with self._cond:
                 self._session = None
                 self._semester_id = None
                 self._schedule_cache.clear()
+                self._stats_cache = None
+                self._calendar_cache = None
+                self._prewarm_running = False
                 self._last_today.clear()
             self.start_checkin()
             return {"ok": True}
 
         if action == "switch_account_open":
-            saved_u, _ = self._load_creds()
+            saved_u, _ = self._refresh_account_cache()
             prefill = str(payload.get("prefillUser") or "").strip().upper()
             focus_pw = bool(payload.get("focusPassword", False))
             self.show_login(previous_user=saved_u, prefill_user=prefill, focus_password=focus_pw)
@@ -1272,6 +1362,7 @@ class DesktopController:
             acct = str(payload.get("username") or "").strip().upper()
             if acct:
                 self._switch_account(acct)
+                self._refresh_account_cache()
                 self.start_checkin()
                 return {"ok": True}
             return {"ok": False, "error": "Missing account"}
@@ -1280,7 +1371,8 @@ class DesktopController:
             acct = str(payload.get("username") or "").strip().upper()
             if acct:
                 self._remove_account(acct)
-                if not self._list_accounts():
+                self._refresh_account_cache()
+                if not self._saved_accounts_cache:
                     self._stop_watcher()
                     if self._enable_bg and is_background_watch_installed():
                         threading.Thread(target=disable_background_watch, daemon=True).start()
@@ -1392,6 +1484,8 @@ class DesktopBridgeServer:
 
     def start(self) -> str:
         bridge = self
+        cached_html = self._html_path.read_text(encoding="utf-8")
+        cached_icon: Optional[bytes] = self._icon_path.read_bytes() if self._icon_path.is_file() else None
 
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -1430,8 +1524,8 @@ class DesktopBridgeServer:
                 q_tok = (qs.get("token") or [""])[0]
 
                 if parsed.path == "/assets/icon.png":
-                    if bridge._icon_path.is_file():
-                        self._send_bytes(200, "image/png", bridge._icon_path.read_bytes())
+                    if cached_icon is not None:
+                        self._send_bytes(200, "image/png", cached_icon)
                     else:
                         self._send_bytes(404, "text/plain", b"not found")
                     return
@@ -1441,11 +1535,10 @@ class DesktopBridgeServer:
                     return
 
                 if parsed.path in ("/", "/index.html"):
-                    html = bridge._html_path.read_text(encoding="utf-8")
                     boot = json.dumps({"token": bridge.token, "initialState": bridge.controller.get_state()}, ensure_ascii=False)
                     # Safe JSON-in-script escaping for '</'
                     boot_safe = boot.replace("</", "<\\/")
-                    rendered = html.replace("__XMUM_BOOT_JSON__", boot_safe)
+                    rendered = cached_html.replace("__XMUM_BOOT_JSON__", boot_safe)
                     self._send_bytes(200, "text/html; charset=utf-8", rendered.encode("utf-8"))
                     return
 

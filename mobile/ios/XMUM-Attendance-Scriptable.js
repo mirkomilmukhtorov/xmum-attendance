@@ -1864,12 +1864,13 @@ function computeAttendanceSummary(
 }
 
 async function fetchAttendanceSummaryScriptable(session, semesterId) {
-  let courseRecs = [];
-  try {
-    courseRecs = await fetchCourseAttendanceRecords(session, semesterId);
-  } catch {}
-  const semClasses = await fetchSemesterClasses(session, semesterId);
-  return computeAttendanceSummary(courseRecs, semClasses, { semesterId });
+  const [courseRecs, semClasses] = await Promise.all([
+    fetchCourseAttendanceRecords(session, semesterId).catch(() => []),
+    fetchSemesterClasses(session, semesterId),
+  ]);
+  const summary = computeAttendanceSummary(courseRecs, semClasses, { semesterId });
+  summary.semesterClasses = semClasses;
+  return summary;
 }
 
 function sfSymbolImage(name, size = 22) {
@@ -1990,6 +1991,20 @@ async function presentIosSheet(
               table.reload();
               try {
                 statsCache = await loadStats();
+                if (statsCache && Array.isArray(statsCache.semesterClasses) && statsCache.semesterClasses.length > 0) {
+                  const yISO = offsetDateISO(todayISO, -1);
+                  const tISO = offsetDateISO(todayISO, 1);
+                  if (!dayCache.yesterday) {
+                    dayCache.yesterday = statsCache.semesterClasses
+                      .filter((c) => String((c && c.arrangeDate) || "").slice(0, 10) === yISO)
+                      .sort((a, b) => String(a.startClassTime || "").localeCompare(String(b.startClassTime || "")));
+                  }
+                  if (!dayCache.tomorrow) {
+                    dayCache.tomorrow = statsCache.semesterClasses
+                      .filter((c) => String((c && c.arrangeDate) || "").slice(0, 10) === tISO)
+                      .sort((a, b) => String(a.startClassTime || "").localeCompare(String(b.startClassTime || "")));
+                  }
+                }
               } catch (e) {
                 statsError = String((e && e.message) || "Could not load rates.");
               }
@@ -2292,6 +2307,10 @@ async function executeAttendanceFlow(opts, deps) {
       sleepFn,
     });
     const semesterId = await fetchSemester(session);
+    const calPromise =
+      interactive && typeof deps.fetchAcademicCalendar === "function"
+        ? Promise.resolve(deps.fetchAcademicCalendar(session, semesterId)).catch(() => null)
+        : Promise.resolve(null);
     const classes = await withNetworkRetry(() => fetchClasses(session, semesterId), {
       attempts: netAttempts,
       baseDelayMs: 1200,
@@ -2342,10 +2361,7 @@ async function executeAttendanceFlow(opts, deps) {
       typeof deps.fetchAttendanceSummary === "function"
         ? () => deps.fetchAttendanceSummary(session, semesterId)
         : null;
-    const calendar =
-      interactive && typeof deps.fetchAcademicCalendar === "function"
-        ? await deps.fetchAcademicCalendar(session, semesterId).catch(() => null)
-        : null;
+    const calendar = await calPromise;
     const sheetMeta = {
       onSwitchAccount: deps.onSwitchAccount,
       wifiSsid: wifi.ssid || "",
@@ -2640,18 +2656,19 @@ async function runScriptable() {
 
   // Never slow down or interfere with intermediate REFRESH_WIFI passes
   if (!flowResult || flowResult.outcome !== "refresh_wifi") {
-    await sendActiveHeartbeat({
-      syncAp: opts.syncAp,
-      registryUrl: opts.registryUrl,
-      loadMeta: () => metaStore.load(),
-      saveMeta: (d) => metaStore.save(d),
-    }).catch(() => {});
-
-    const upd = await checkAndApplySelfUpdate({
-      force: false,
-      loadMeta: () => metaStore.load(),
-      saveMeta: (d) => metaStore.save(d),
-    }).catch(() => null);
+    const [, upd] = await Promise.all([
+      sendActiveHeartbeat({
+        syncAp: opts.syncAp,
+        registryUrl: opts.registryUrl,
+        loadMeta: () => metaStore.load(),
+        saveMeta: (d) => metaStore.save(d),
+      }).catch(() => {}),
+      checkAndApplySelfUpdate({
+        force: false,
+        loadMeta: () => metaStore.load(),
+        saveMeta: (d) => metaStore.save(d),
+      }).catch(() => null),
+    ]);
     if (upd && upd.updated) {
       const n = new Notification();
       n.title = "XMUM Attendance Updated";
