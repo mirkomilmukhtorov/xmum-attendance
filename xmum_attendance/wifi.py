@@ -2097,9 +2097,9 @@ def should_skip_wifi_refresh(
         except Exception:
             pass
 
-    from .client import is_open_for_student
+    from .client import select_open_classes
 
-    open_classes = [c for c in (classes or []) if is_open_for_student(c)]
+    open_classes = select_open_classes(classes)
     if not open_classes:
         return True, "No open class needing Wi-Fi refresh"
 

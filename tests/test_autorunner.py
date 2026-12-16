@@ -66,6 +66,15 @@ class AutoRunnerTest(unittest.TestCase):
         self.assertEqual(r.step()[0], "active")
         self.assertEqual(calls, [])
 
+    def test_skipped_earlier_class_ignored_in_favor_of_second_class(self):
+        skipped = dict(cls("10:00", "12:00", status="0", setting="s1"), arrangeDate="2026-12-10", studentCourseSign="2")
+        second = dict(cls("15:00", "17:00", status="0", setting="s2"), arrangeDate="2026-12-10", studentCourseSign="1")
+        r, calls, notes = self.make([skipped, second], "15:10", [{"status": "signed_in"}])
+        self.assertEqual(r.step()[0], "active")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(r.step()[0], "idle")
+
 
 if __name__ == "__main__":
     unittest.main()

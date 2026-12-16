@@ -14,8 +14,10 @@ from .client import (
     fetch_classes_for_date,
     get_kl_now,
     get_status_code,
+    is_class_ended,
     is_open_for_student,
     is_signed_in,
+    select_open_classes,
 )
 
 
@@ -119,7 +121,7 @@ def compute_next_poll_delay(
 ) -> Tuple[float, Optional[Dict[str, Any]]]:
     """Compute adaptive poll interval: 8s inside [start-10m, end], otherwise sleep until next start-10m (hourly resync) or overnight."""
     for c in classes or []:
-        if is_open_for_student(c):
+        if is_open_for_student(c, now_hhmm=now_hhmm):
             return float(active_interval), c
 
     now_m = _hhmm_to_minutes(now_hhmm)
@@ -128,7 +130,7 @@ def compute_next_poll_delay(
 
     unsigned = [
         c for c in (classes or [])
-        if not is_signed_in(c) and get_status_code(c) != "2"
+        if not is_signed_in(c) and get_status_code(c) != "2" and not is_class_ended(c, now_hhmm=now_hhmm)
     ]
 
     for c in unsigned:
@@ -238,7 +240,7 @@ class AttendanceWatcher:
         self._last_classes = classes
         date_iso = str(outcome.get("date_iso") or date_now)
 
-        open_list = [c for c in classes if is_open_for_student(c)]
+        open_list = select_open_classes(classes, today_iso=date_now, now_hhmm=now_hhmm)
         newly_opened: List[Dict[str, Any]] = []
         for c in open_list:
             key = f"{date_iso}:{c.get('settingId') or c.get('courseCode') or ''}"

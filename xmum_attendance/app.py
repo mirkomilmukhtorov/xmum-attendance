@@ -27,10 +27,12 @@ from .client import (
     fetch_classes_for_date,
     get_kl_now,
     get_status_code,
+    is_class_ended,
     is_open_for_student,
     is_signed_in,
     offset_date_iso,
     run_attendance_checkin,
+    select_open_classes,
 )
 from .credentials import (
     clear_credentials,
@@ -143,6 +145,8 @@ def _format_classes_lines(classes: List[Dict[str, Any]]) -> str:
             badge = "OPEN"
         elif get_status_code(c) == "2":
             badge = "N/A"
+        elif is_class_ended(c):
+            badge = "Absent" if c.get("settingId") else "Ended"
         else:
             badge = "Not Open"
         title = " ".join(p for p in (c.get("courseCode"), c.get("courseName")) if p)
@@ -271,13 +275,16 @@ def _record_last_wifi_user(username: str) -> None:
             pass
 
 
-def _open_room_names(classes: Optional[List[Dict[str, Any]]]) -> List[str]:
+def _open_room_names(
+    classes: Optional[List[Dict[str, Any]]],
+    *,
+    target_setting_id: Optional[str] = None,
+) -> List[str]:
     rooms: List[str] = []
-    for cls in classes or []:
-        if is_open_for_student(cls):
-            room = str(cls.get("roomName") or "").strip()
-            if room and room not in rooms:
-                rooms.append(room)
+    for cls in select_open_classes(classes, target_setting_id=target_setting_id):
+        room = str(cls.get("roomName") or "").strip()
+        if room and room not in rooms:
+            rooms.append(room)
     return rooms
 
 
@@ -393,6 +400,7 @@ def _run_checkin_with_ap_refresh(
     session: Optional[Dict[str, Any]] = None,
     semester_id: Optional[str] = None,
     date_iso: Optional[str] = None,
+    target_setting_id: Optional[str] = None,
     is_cancelled: Optional[Callable[[], bool]] = None,
     on_status: Optional[Callable[[str], None]] = None,
     on_detail: Optional[Callable[[str], None]] = None,
@@ -400,6 +408,8 @@ def _run_checkin_with_ap_refresh(
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
     """Run check-in with first-time 802.1X auto-connect, AP locking, and wrong-student Wi-Fi recovery."""
+    target_kw: Dict[str, Any] = {"target_setting_id": target_setting_id} if target_setting_id else {}
+
     if status_only or no_wifi_switch:
         if on_status:
             on_status(f"Signing in as {username}...")
@@ -413,6 +423,7 @@ def _run_checkin_with_ap_refresh(
             date_iso=date_iso,
             session=session,
             semester_id=semester_id,
+            **target_kw,
         )
         return outcome, {}
 
@@ -450,7 +461,7 @@ def _run_checkin_with_ap_refresh(
         if is_cancelled and is_cancelled():
             return None, wifi
 
-        open_rooms_re = _open_room_names(known_classes)
+        open_rooms_re = _open_room_names(known_classes, target_setting_id=target_setting_id)
         active_room_re = open_rooms_re[0] if open_rooms_re else ""
         reauth_targets = (
             _resolve_target_room_bssids(
@@ -500,6 +511,7 @@ def _run_checkin_with_ap_refresh(
             session=None,
             semester_id=cur_sem,
             prefetched=None,
+            **target_kw,
         )
         cur_session = outcome_re.get("session") or cur_session
         cur_sem = outcome_re.get("semester_id") or cur_sem
@@ -526,6 +538,7 @@ def _run_checkin_with_ap_refresh(
                 date_iso=date_iso,
                 session=cur_session,
                 semester_id=cur_sem,
+                **target_kw,
             )
         except PortalError as exc:
             if (
@@ -557,7 +570,7 @@ def _run_checkin_with_ap_refresh(
         if _is_pin_error(fail_msg):
             return outcome, wifi
 
-        open_rooms_nr = _open_room_names(known_classes)
+        open_rooms_nr = _open_room_names(known_classes, target_setting_id=target_setting_id)
         still_open_nr = bool(open_rooms_nr) or not known_classes
         if still_open_nr and (not wifi.get("provisioned")) and (not reauth_attempted):
             is_mismatch = _is_wifi_account_mismatch_error(fail_msg)
@@ -594,12 +607,17 @@ def _run_checkin_with_ap_refresh(
             cur_session = prefetched.get("session") or cur_session
             cur_sem = prefetched.get("semester_id") or cur_sem
             known_classes = list(prefetched.get("classes") or [])
+            skip_classes = (
+                select_open_classes(known_classes, target_setting_id=target_setting_id)
+                if target_setting_id
+                else known_classes
+            )
             skip, reason = should_skip_wifi_refresh(
-                known_classes,
+                skip_classes,
                 sync_enabled=sync_on,
                 check_ap_fn=_check_room_ap_tracked,
             )
-            open_rooms_pre = _open_room_names(known_classes)
+            open_rooms_pre = _open_room_names(known_classes, target_setting_id=target_setting_id)
             pre_ap_status = str((room_ap_hints.get(open_rooms_pre[0]) or {}).get("status") or "") if open_rooms_pre else ""
             if skip or (just_connected and pre_ap_status != "different_ap"):
                 if on_detail and reason:
@@ -619,6 +637,7 @@ def _run_checkin_with_ap_refresh(
                     session=cur_session,
                     semester_id=cur_sem,
                     prefetched=prefetched,
+                    **target_kw,
                 )
                 cur_session = outcome.get("session") or cur_session
                 cur_sem = outcome.get("semester_id") or cur_sem
@@ -627,7 +646,7 @@ def _run_checkin_with_ap_refresh(
                 if outcome["status"] in ("signed_in", "already_signed_in"):
                     _record_last_wifi_user(clean_user)
                     return outcome, wifi
-                still_open = bool(_open_room_names(known_classes))
+                still_open = bool(_open_room_names(known_classes, target_setting_id=target_setting_id))
                 fail_msg_pre = str(outcome.get("message") or "")
                 if outcome["status"] != "failed" or _is_pin_error(fail_msg_pre) or not still_open:
                     return outcome, wifi
@@ -649,7 +668,7 @@ def _run_checkin_with_ap_refresh(
                             outcome = dict(outcome, message=f"{base_msg} ({re_wifi['error']})")
                         return outcome, re_wifi
 
-                for rname in _open_room_names(known_classes):
+                for rname in _open_room_names(known_classes, target_setting_id=target_setting_id):
                     hint_bssid = str((room_ap_hints.get(rname) or {}).get("bssid") or "").strip().lower()
                     if hint_bssid:
                         rejected_bssids.add(hint_bssid)
@@ -665,7 +684,7 @@ def _run_checkin_with_ap_refresh(
         if is_cancelled and is_cancelled():
             return None, wifi
 
-        open_rooms = _open_room_names(known_classes)
+        open_rooms = _open_room_names(known_classes, target_setting_id=target_setting_id)
         active_room = open_rooms[0] if open_rooms else ""
         target_bssids = (
             _resolve_target_room_bssids(
@@ -724,7 +743,7 @@ def _run_checkin_with_ap_refresh(
         is_last_pass = (refresh_idx >= max_passes) or hard_off_campus
 
         if do_refresh and wifi.get("on_campus") and not is_last_pass:
-            open_rooms = _open_room_names(known_classes)
+            open_rooms = _open_room_names(known_classes, target_setting_id=target_setting_id)
             if open_rooms:
                 try:
                     ap_res = _check_room_ap_tracked(open_rooms[0], sync_enabled=sync_on)
@@ -758,6 +777,7 @@ def _run_checkin_with_ap_refresh(
                 session=cur_session,
                 semester_id=cur_sem,
                 prefetched=None,
+                **target_kw,
             )
         except PortalError as exc:
             if (
@@ -792,9 +812,9 @@ def _run_checkin_with_ap_refresh(
         if _is_pin_error(fail_msg):
             return outcome, wifi
 
-        still_open = bool(_open_room_names(outcome.get("classes") or known_classes)) or not (
-            outcome.get("classes") or known_classes
-        )
+        still_open = bool(
+            _open_room_names(outcome.get("classes") or known_classes, target_setting_id=target_setting_id)
+        ) or not (outcome.get("classes") or known_classes)
 
         # Immediate recovery when portal indicates Wi-Fi belongs to another student (or account switched)
         if (
@@ -814,9 +834,9 @@ def _run_checkin_with_ap_refresh(
                 fail_msg = str(outcome.get("message") or "")
                 if outcome["status"] != "failed" or _is_pin_error(fail_msg):
                     return outcome, re_wifi
-                still_open = bool(_open_room_names(outcome.get("classes") or known_classes)) or not (
-                    outcome.get("classes") or known_classes
-                )
+                still_open = bool(
+                    _open_room_names(outcome.get("classes") or known_classes, target_setting_id=target_setting_id)
+                ) or not (outcome.get("classes") or known_classes)
             elif not re_wifi.get("on_campus"):
                 if re_wifi.get("error"):
                     base_msg = fail_msg or "Ensure you are connected to Student / Student-5G Wi-Fi in class."
@@ -833,7 +853,7 @@ def _run_checkin_with_ap_refresh(
                 sleep_fn(retry_pause_sec)
             continue
 
-        open_rooms = _open_room_names(outcome.get("classes") or known_classes)
+        open_rooms = _open_room_names(outcome.get("classes") or known_classes, target_setting_id=target_setting_id)
         ap_res_final: Dict[str, Any] = {}
         if open_rooms:
             try:
@@ -2034,8 +2054,8 @@ def run_gui(args: argparse.Namespace) -> int:
             cached = schedule_cache.get(today_iso)
             if isinstance(cached, dict):
                 classes = list(cached.get("classes") or [])
-        for cls in classes:
-            if is_open_for_student(cls) and cls.get("roomName"):
+        for cls in select_open_classes(classes):
+            if cls.get("roomName"):
                 return str(cls["roomName"]).strip()
         _, now_hhmm, _, _ = get_kl_now()
         for cls in classes:
@@ -2164,7 +2184,7 @@ def run_gui(args: argparse.Namespace) -> int:
     def _class_badge_for_day(c: Dict[str, Any], day_key: str) -> tuple[str, str, str]:
         if is_signed_in(c):
             return "Signed In", C["SUCCESS_BG"], C["SUCCESS_FG"]
-        if is_open_for_student(c):
+        if day_key == "today" and is_open_for_student(c):
             return "OPEN", C["WARN_BG"], C["WARN_FG"]
         if get_status_code(c) == "2":
             return "N/A", C["NEUTRAL_BG"], C["NEUTRAL_FG"]
@@ -2172,6 +2192,8 @@ def run_gui(args: argparse.Namespace) -> int:
             return "Upcoming", C["NEUTRAL_BG"], C["NEUTRAL_FG"]
         if day_key == "yesterday":
             return "Absent / Past", C["NEUTRAL_BG"], C["NEUTRAL_FG"]
+        if is_class_ended(c):
+            return ("Absent" if c.get("settingId") else "Ended"), C["NEUTRAL_BG"], C["NEUTRAL_FG"]
         return "Not Open", C["NEUTRAL_BG"], C["NEUTRAL_FG"]
 
     def render_classes_list(classes: List[Dict[str, Any]], *, day_key: str = "today", max_rows: int = 4) -> None:
@@ -2212,7 +2234,8 @@ def run_gui(args: argparse.Namespace) -> int:
 
             if day_key == "today" and is_open_for_student(c):
                 RoundedButton(
-                    row, text="Check In", command=lambda: show_status_screen(),
+                    row, text="Check In",
+                    command=lambda sid=str(c.get("settingId") or ""): show_status_screen(target_setting_id=sid),
                     variant="primary", width=92, height=30, radius=15, font_size=9,
                     bg_parent=C["SURFACE"],
                 ).pack(side="right", padx=(sc(10), 0))
@@ -2387,7 +2410,7 @@ def run_gui(args: argparse.Namespace) -> int:
         today_classes = outcome_data.get("classes") or []
         render_classes_list(today_classes, day_key="today", max_rows=4)
         if tray_ref[0] is not None:
-            open_cls = next((c for c in today_classes if is_open_for_student(c)), None)
+            open_cls = next(iter(select_open_classes(today_classes)), None)
             if open_cls:
                 code_lbl = open_cls.get("courseCode") or open_cls.get("courseName") or "Class"
                 room_lbl = open_cls.get("roomName") or "Campus"
@@ -2511,6 +2534,7 @@ def run_gui(args: argparse.Namespace) -> int:
         is_auth_error: bool = False,
         auth_user: str = "",
         cas_code: str = "",
+        target_setting_id: str = "",
     ) -> None:
         clear_content()
         render_day_tabs("today")
@@ -2543,7 +2567,7 @@ def run_gui(args: argparse.Namespace) -> int:
             def submit_pin() -> None:
                 val = pin_entry.get_value().strip()
                 if val:
-                    show_status_screen(pin_code=val)
+                    show_status_screen(pin_code=val, target_setting_id=target_setting_id)
 
             pin_entry = StyledEntry(pin_row, placeholder="Enter PIN", on_submit=submit_pin)
             pin_entry.pack(side="left", ipadx=sc(24))
@@ -2684,7 +2708,8 @@ def run_gui(args: argparse.Namespace) -> int:
 
         cta_label = "Refresh Wi-Fi & Check In" if prefs.get("refresh_wifi", True) else "Check In Now"
         RoundedButton(
-            card, text=cta_label, command=lambda: show_status_screen(),
+            card, text=cta_label,
+            command=lambda sid=str(course.get("settingId") or ""): show_status_screen(target_setting_id=sid),
             variant="primary", width=464, height=42, radius=21, font_size=11,
             bg_parent=C["SURFACE"],
         ).pack(fill="x")
@@ -2694,7 +2719,7 @@ def run_gui(args: argparse.Namespace) -> int:
             code_lbl = course.get("courseCode") or course.get("courseName") or "Class"
             tray_ref[0].set_status(f"OPEN: {code_lbl} ({room})", symbol="exclamationmark.circle.fill")
 
-    def show_status_screen(pin_code: str = "") -> None:
+    def show_status_screen(pin_code: str = "", target_setting_id: str = "") -> None:
         auth_error_user_ref[0] = ""
         active_req_id[0] += 1
         req_id = active_req_id[0]
@@ -2743,6 +2768,7 @@ def run_gui(args: argparse.Namespace) -> int:
                     sync_on=sync_on,
                     session=session_ref[0],
                     semester_id=sem_ref[0],
+                    target_setting_id=target_setting_id or None,
                     is_cancelled=lambda r_id=req_id: (r_id != active_req_id[0]) or (not root.winfo_exists()),
                     on_detail=lambda msg: root.after(0, lambda r_id=req_id, m=msg: (
                         detail_var.set(m) if r_id == active_req_id[0] and root.winfo_exists() else None
@@ -2828,8 +2854,8 @@ def run_gui(args: argparse.Namespace) -> int:
                 else:
                     msg = outcome.get("message") or "Ensure you are connected to Student / Student-5G Wi-Fi in class."
                     needs_pin = _is_pin_error(msg)
-                    root.after(0, lambda r_id=req_id, m=msg, p=needs_pin: (
-                        show_error_card("Sign-In Failed", m, ask_pin=p)
+                    root.after(0, lambda r_id=req_id, m=msg, p=needs_pin, sid=target_setting_id: (
+                        show_error_card("Sign-In Failed", m, ask_pin=p, target_setting_id=sid)
                         if r_id == active_req_id[0] and root.winfo_exists() else None
                     ))
             except AuthError as exc:

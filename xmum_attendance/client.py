@@ -102,11 +102,127 @@ def is_signed_in(row: Optional[Dict[str, Any]]) -> bool:
     return get_status_code(row) == "1"
 
 
-def is_open_for_student(row: Optional[Dict[str, Any]]) -> bool:
+def _is_truthy_flag(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val != 0
+    return str(val or "").strip().lower() in ("1", "true", "yes", "y")
+
+
+def is_class_ended(
+    row: Optional[Dict[str, Any]],
+    *,
+    now: Optional[_dt.datetime] = None,
+    today_iso: Optional[str] = None,
+    now_hhmm: Optional[str] = None,
+) -> bool:
+    """Return True if the portal marked the class ended or its scheduled window has passed."""
+    if not row:
+        return False
+    if str(row.get("studentCourseSign") or "").strip() == "2":
+        return True
+    if _is_truthy_flag(row.get("isEnd")):
+        return True
+
+    arrange_date = str(row.get("arrangeDate") or "").strip()[:10]
+    has_explicit_time = (now is not None) or (today_iso is not None) or (now_hhmm is not None)
+    if not has_explicit_time and not arrange_date:
+        return False
+
+    cur_date, cur_hhmm, _, _ = get_kl_now(now)
+    ref_date = str(today_iso or cur_date).strip()[:10]
+    ref_hhmm = str(now_hhmm or cur_hhmm).strip()
+
+    if arrange_date and ref_date:
+        if arrange_date < ref_date:
+            return True
+        if arrange_date > ref_date:
+            return False
+
+    end_m = _to_minutes(row.get("endClassTime") or row.get("endTime") or "")
+    now_m = _to_minutes(ref_hhmm)
+    if end_m >= 0 and now_m >= 0 and now_m > (end_m + 5):
+        return True
+    return False
+
+
+def is_open_for_student(
+    row: Optional[Dict[str, Any]],
+    *,
+    now: Optional[_dt.datetime] = None,
+    today_iso: Optional[str] = None,
+    now_hhmm: Optional[str] = None,
+) -> bool:
     if not row or not row.get("settingId"):
         return False
     st = get_status_code(row)
-    return st not in ("1", "2")
+    if st in ("1", "2"):
+        return False
+    if _is_truthy_flag(row.get("teacherMarkedAbsentLocked")):
+        return False
+    if is_class_ended(row, now=now, today_iso=today_iso, now_hhmm=now_hhmm):
+        return False
+    arrange_date = str(row.get("arrangeDate") or "").strip()[:10]
+    if arrange_date:
+        ref_date = str(today_iso or get_kl_now(now)[0]).strip()[:10]
+        if ref_date and arrange_date > ref_date:
+            return False
+    return True
+
+
+def prioritize_open_classes(
+    open_classes: List[Dict[str, Any]],
+    now_hhmm: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Order open classes so currently in-progress sessions (latest start first) come before earlier/stale ones."""
+    items = list(open_classes or [])
+    if len(items) <= 1:
+        return items
+    ref_hhmm = now_hhmm if now_hhmm is not None else get_kl_now()[1]
+    now_m = _to_minutes(ref_hhmm)
+    if now_m < 0:
+        return items
+
+    def _sort_key(indexed: tuple[int, Dict[str, Any]]) -> tuple[int, int, int]:
+        idx, cls = indexed
+        start_m = _to_minutes(cls.get("startClassTime") or cls.get("startTime") or "")
+        end_m = _to_minutes(cls.get("endClassTime") or cls.get("endTime") or "")
+        if start_m >= 0 and end_m >= 0:
+            if start_m <= now_m <= end_m:
+                # Currently in progress: prefer the most recently started class (e.g. 12:00 over 10:00 at 12:00)
+                return (0, -start_m, idx)
+            if now_m < start_m:
+                # Opened slightly early before class starts: prefer the soonest starting class
+                return (1, start_m, idx)
+            # Past endClassTime (within grace): prefer the most recently ended class
+            return (2, -end_m, idx)
+        return (3, 0, idx)
+
+    return [cls for _, cls in sorted(enumerate(items), key=_sort_key)]
+
+
+def select_open_classes(
+    classes: Optional[List[Dict[str, Any]]],
+    *,
+    now: Optional[_dt.datetime] = None,
+    today_iso: Optional[str] = None,
+    now_hhmm: Optional[str] = None,
+    target_setting_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Filter classes currently open for check-in, optionally narrow to target_setting_id, and prioritize active ones."""
+    open_list = [
+        c
+        for c in (classes or [])
+        if is_open_for_student(c, now=now, today_iso=today_iso, now_hhmm=now_hhmm)
+    ]
+    clean_target = str(target_setting_id or "").strip()
+    if clean_target:
+        matched = [c for c in open_list if str(c.get("settingId") or "").strip() == clean_target]
+        if matched:
+            open_list = matched
+    ref_hhmm = now_hhmm if now_hhmm is not None else get_kl_now(now)[1]
+    return prioritize_open_classes(open_list, now_hhmm=ref_hhmm)
 
 
 def _to_minutes(hhmm: str) -> int:
@@ -394,7 +510,7 @@ def fetch_daily_classes(
     for raw in records:
         normalized.append(
             {
-                "arrangeDate": str(raw.get("arrangeDate") or "").strip(),
+                "arrangeDate": str(raw.get("arrangeDate") or target_date).strip(),
                 "courseCode": str(raw.get("courseCode") or "").strip(),
                 "courseName": str(raw.get("courseName") or raw.get("openGroupName") or "").strip(),
                 "roomName": str(raw.get("roomName") or raw.get("classroomName") or "").strip(),
@@ -404,6 +520,9 @@ def fetch_daily_classes(
                 "settingId": str(raw.get("settingId")) if raw.get("settingId") else None,
                 "attendanceStatus": str(raw.get("attendanceStatus") or "").strip(),
                 "signInStatus": str(raw.get("signInStatus") or "").strip(),
+                "studentCourseSign": str(raw.get("studentCourseSign") or "").strip(),
+                "isEnd": _is_truthy_flag(raw.get("isEnd")),
+                "teacherMarkedAbsentLocked": _is_truthy_flag(raw.get("teacherMarkedAbsentLocked")),
             }
         )
     normalized.sort(key=lambda r: r["startClassTime"])
@@ -501,6 +620,7 @@ def run_attendance_checkin(
     semester_id: Optional[str] = None,
     date_iso: Optional[str] = None,
     prefetched: Optional[Dict[str, Any]] = None,
+    target_setting_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Authenticate, check attendance for date_iso (default today), sign in if open, and verify confirmation."""
     today_iso, time_hhmm, _, _ = get_kl_now(now)
@@ -522,7 +642,12 @@ def run_attendance_checkin(
     if status_only:
         return fetched
 
-    open_classes = [c for c in classes if is_open_for_student(c)]
+    open_classes = select_open_classes(
+        classes,
+        today_iso=today_iso,
+        now_hhmm=time_hhmm,
+        target_setting_id=target_setting_id,
+    )
     if not open_classes:
         active_signed = next((c for c in classes if is_class_active_now(c, time_hhmm) and is_signed_in(c)), None)
         if active_signed:
@@ -596,14 +721,17 @@ def run_attendance_checkin(
         if matched and is_signed_in(matched):
             item["verified"] = True
 
-    all_ok = all(r["submitted"] or r["verified"] for r in results)
-    first_fail = next((r for r in results if not r["submitted"] and not r["verified"]), None)
+    succeeded = [r for r in results if r["submitted"] or r["verified"]]
+    failed = [r for r in results if not r["submitted"] and not r["verified"]]
+    any_ok = bool(succeeded)
+    ordered_results = succeeded + failed
+    first_fail = failed[0] if failed else None
     return {
-        "status": "signed_in" if all_ok else "failed",
+        "status": "signed_in" if any_ok else "failed",
         "date_iso": target_date,
         "semester_id": sem,
-        "results": results,
+        "results": ordered_results,
         "classes": refreshed or classes,
         "session": sess,
-        "message": first_fail["message"] if first_fail else "",
+        "message": "" if any_ok else (first_fail["message"] if first_fail else ""),
     }

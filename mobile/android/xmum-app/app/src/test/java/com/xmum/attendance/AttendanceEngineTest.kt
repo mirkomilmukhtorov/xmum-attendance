@@ -115,6 +115,37 @@ class AttendanceEngineTest {
     }
 
     @Test
+    fun skippedEarlierClassIsNotOpenAndActiveClassPrioritized() {
+        val parsed = AttendanceClient.parseQueryClassesResponse(
+            JSONObject(
+                """{"meta":{"success":true,"statusCode":200},"data":{"records":[""" +
+                    """{"arrangeDate":"2026-12-16","courseCode":"CST401*","courseName":"Software Engineering","roomName":"A1#213","startClassTime":"10:00","endClassTime":"12:00","settingId":"s_morning","attendanceStatus":"0","studentCourseSign":"2"},""" +
+                    """{"arrangeDate":"2026-12-16","courseCode":"MAT203","courseName":"Statistics","roomName":"A4#G10","startClassTime":"15:00","endClassTime":"17:00","settingId":"s_afternoon","attendanceStatus":"0","studentCourseSign":"1"}""" +
+                    """]}}"""
+            )
+        )
+        assertEquals(2, parsed.size)
+        val morning = parsed[0]
+        val afternoon = parsed[1]
+
+        assertTrue(morning.isEnded("2026-12-16", "15:12"))
+        assertFalse(morning.isOpenForStudentAt("2026-12-16", "15:12"))
+        assertFalse(afternoon.isEnded("2026-12-16", "15:12"))
+        assertTrue(afternoon.isOpenForStudentAt("2026-12-16", "15:12"))
+
+        // Time-based fallback when studentCourseSign is absent
+        val endedByTime = morning.copy(studentCourseSign = "")
+        assertTrue(endedByTime.isEnded("2026-12-16", "15:12"))
+        assertFalse(endedByTime.isOpenForStudentAt("2026-12-16", "15:12"))
+
+        // Back-to-back prioritization at 12:00 puts newly started 12:00 class before ending 10:00 class
+        val c10 = morning.copy(studentCourseSign = "1")
+        val c12 = afternoon.copy(startClassTime = "12:00", endClassTime = "14:00")
+        val ordered = AttendanceClient.prioritizeOpenClasses(listOf(c10, c12), "12:00")
+        assertEquals(listOf("s_afternoon", "s_morning"), ordered.map { it.settingId })
+    }
+
+    @Test
     fun updaterSemverAndHostAllowlist() {
         assertTrue(UpdateChecker.isNewerVersion("v1.7.0", "1.6.6"))
         assertFalse(UpdateChecker.isNewerVersion("v1.6.6", "1.6.6"))

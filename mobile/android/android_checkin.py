@@ -170,6 +170,75 @@ def _to_minutes(hhmm: str) -> int:
         return -1
 
 
+def _is_truthy_flag(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val != 0
+    return str(val or "").strip().lower() in ("1", "true", "yes", "y")
+
+
+def _is_class_ended(row: dict, today_iso: Optional[str] = None, now_hhmm: Optional[str] = None) -> bool:
+    if not row:
+        return False
+    if str(row.get("studentCourseSign") or "").strip() == "2" or _is_truthy_flag(row.get("isEnd")):
+        return True
+    arrange_date = str(row.get("arrangeDate") or "").strip()[:10]
+    if today_iso is None and now_hhmm is None and not arrange_date:
+        return False
+    now_kl = _dt.datetime.now(MYT_TZ)
+    ref_date = str(today_iso or now_kl.strftime("%Y-%m-%d")).strip()[:10]
+    ref_hhmm = str(now_hhmm or now_kl.strftime("%H:%M")).strip()
+    if arrange_date and ref_date:
+        if arrange_date < ref_date:
+            return True
+        if arrange_date > ref_date:
+            return False
+    end_m = _to_minutes(row.get("endClassTime") or row.get("endTime") or "")
+    now_m = _to_minutes(ref_hhmm)
+    return end_m >= 0 and now_m >= 0 and now_m > (end_m + 5)
+
+
+def _is_open_for_student(row: dict, today_iso: Optional[str] = None, now_hhmm: Optional[str] = None) -> bool:
+    if not row or not row.get("settingId"):
+        return False
+    if _status_code(row) in ("1", "2"):
+        return False
+    if _is_truthy_flag(row.get("teacherMarkedAbsentLocked")):
+        return False
+    if _is_class_ended(row, today_iso=today_iso, now_hhmm=now_hhmm):
+        return False
+    arrange_date = str(row.get("arrangeDate") or "").strip()[:10]
+    if arrange_date:
+        ref_date = str(today_iso or _dt.datetime.now(MYT_TZ).strftime("%Y-%m-%d")).strip()[:10]
+        if ref_date and arrange_date > ref_date:
+            return False
+    return True
+
+
+def _prioritize_open_classes(open_cls: List[dict], now_hhmm: str) -> List[dict]:
+    items = list(open_cls or [])
+    if len(items) <= 1:
+        return items
+    now_m = _to_minutes(now_hhmm)
+    if now_m < 0:
+        return items
+
+    def _key(indexed: Tuple[int, dict]) -> Tuple[int, int, int]:
+        idx, cls = indexed
+        start_m = _to_minutes(cls.get("startClassTime") or cls.get("startTime") or "")
+        end_m = _to_minutes(cls.get("endClassTime") or cls.get("endTime") or "")
+        if start_m >= 0 and end_m >= 0:
+            if start_m <= now_m <= end_m:
+                return (0, -start_m, idx)
+            if now_m < start_m:
+                return (1, start_m, idx)
+            return (2, -end_m, idx)
+        return (3, 0, idx)
+
+    return [c for _, c in sorted(enumerate(items), key=_key)]
+
+
 def _is_class_active_now(cls: dict, now_hhmm: str) -> bool:
     now_m = _to_minutes(now_hhmm)
     start_m = _to_minutes(cls.get("startClassTime") or cls.get("startTime") or "")
@@ -798,9 +867,12 @@ def main() -> int:
 
         wifi_info = get_termux_wifi_info()
         classes = query_classes()
-        open_cls = [c for c in classes if c.get("settingId") and _status_code(c) not in ("1", "2")]
+        now_hhmm = _dt.datetime.now(MYT_TZ).strftime("%H:%M")
+        open_cls = _prioritize_open_classes(
+            [c for c in classes if _is_open_for_student(c, today_iso=date_iso, now_hhmm=now_hhmm)],
+            now_hhmm,
+        )
         if not open_cls:
-            now_hhmm = _dt.datetime.now(MYT_TZ).strftime("%H:%M")
             active_signed = [c for c in classes if _is_class_active_now(c, now_hhmm) and _status_code(c) == "1"]
             if active_signed:
                 c = active_signed[0]
@@ -813,62 +885,84 @@ def main() -> int:
             maybe_bg_update()
             return 0
 
-        cls = open_cls[0]
-        label = f"{cls.get('courseCode') or ''} {cls.get('courseName') or 'Class'}".strip()
-        room_label = cls.get("roomName") or cls.get("roomNumber") or "Campus"
-        ap_match = check_room_ap_match(cls.get("roomName") or "", wifi_info, sync_enabled=not no_ap_sync)
+        ap_match = check_room_ap_match(open_cls[0].get("roomName") or "", wifi_info, sync_enabled=not no_ap_sync)
+        if len(open_cls) > 1 and ap_match.get("status") != "matched":
+            for i in range(1, len(open_cls)):
+                alt_match = check_room_ap_match(open_cls[i].get("roomName") or "", wifi_info, sync_enabled=not no_ap_sync)
+                if alt_match.get("status") == "matched":
+                    open_cls.insert(0, open_cls.pop(i))
+                    ap_match = alt_match
+                    break
 
-        body = {
-            "menuType": "4",
-            "settingId": str(cls["settingId"]),
-            "roomNumber": str(cls.get("roomNumber") or cls.get("roomIdRanges") or ""),
-            "studentId": username,
-            "attendanceStatus": "1",
-            "modifySource": "2",
-        }
-        if pin:
-            body["quickResponse"] = pin
+        primary_err = ""
+        primary_is_pin_err = False
+        primary_room_label = open_cls[0].get("roomName") or open_cls[0].get("roomNumber") or "Campus"
 
-        def submit_once() -> dict:
-            _, sub_raw = _open_req(
-                opener,
-                f"{ACAD_BASE}/mobile/api/jwxt-ktkq/mobile/attendanceStudent/updateStuAttendance?_t={int(time.time()*1000)}",
-                method="POST",
-                headers=api_headers,
-                data=json.dumps(body).encode("utf-8"),
-                retries=1,
-            )
-            return json.loads(sub_raw.decode("utf-8"))
+        for idx, cls in enumerate(open_cls):
+            label = f"{cls.get('courseCode') or ''} {cls.get('courseName') or 'Class'}".strip()
+            room_label = cls.get("roomName") or cls.get("roomNumber") or "Campus"
 
-        sub_json = submit_once()
-        meta = sub_json.get("meta") or {}
-        err_msg = str(meta.get("message") or "")
-        is_pin_err = any(k in err_msg.lower() for k in _PIN_KEYWORDS)
-        if (
-            (meta.get("success") is False or sub_json.get("data") is False)
-            and not pin
-            and sys.stdin
-            and sys.stdin.isatty()
-            and is_pin_err
-        ):
-            pin = input(f"Enter attendance PIN/code for {label}: ").strip()
+            body = {
+                "menuType": "4",
+                "settingId": str(cls["settingId"]),
+                "roomNumber": str(cls.get("roomNumber") or cls.get("roomIdRanges") or ""),
+                "studentId": username,
+                "attendanceStatus": "1",
+                "modifySource": "2",
+            }
             if pin:
                 body["quickResponse"] = pin
-                sub_json = submit_once()
-                meta = sub_json.get("meta") or {}
-                err_msg = str(meta.get("message") or "")
-                is_pin_err = any(k in err_msg.lower() for k in _PIN_KEYWORDS)
 
-        refreshed = query_classes()
-        verified = any(str(r.get("settingId") or "") == str(cls["settingId"]) and _status_code(r) == "1" for r in refreshed)
-        if verified or meta.get("success") is True or sub_json.get("data") is True:
-            report_verified_room_ap(cls.get("roomName") or "", wifi_info, sync_enabled=not no_ap_sync)
-            msg = f"Signed in: {label} ({room_label})"
-            print(msg)
-            termux_notify("XMUM Attendance", msg)
-            maybe_bg_update()
-            return 0
+            def submit_once() -> dict:
+                _, sub_raw = _open_req(
+                    opener,
+                    f"{ACAD_BASE}/mobile/api/jwxt-ktkq/mobile/attendanceStudent/updateStuAttendance?_t={int(time.time()*1000)}",
+                    method="POST",
+                    headers=api_headers,
+                    data=json.dumps(body).encode("utf-8"),
+                    retries=1,
+                )
+                return json.loads(sub_raw.decode("utf-8"))
 
+            sub_json = submit_once()
+            meta = sub_json.get("meta") or {}
+            err_msg = str(meta.get("message") or "")
+            is_pin_err = any(k in err_msg.lower() for k in _PIN_KEYWORDS)
+            if (
+                (meta.get("success") is False or sub_json.get("data") is False)
+                and not pin
+                and sys.stdin
+                and sys.stdin.isatty()
+                and is_pin_err
+            ):
+                pin = input(f"Enter attendance PIN/code for {label}: ").strip()
+                if pin:
+                    body["quickResponse"] = pin
+                    sub_json = submit_once()
+                    meta = sub_json.get("meta") or {}
+                    err_msg = str(meta.get("message") or "")
+                    is_pin_err = any(k in err_msg.lower() for k in _PIN_KEYWORDS)
+
+            refreshed = query_classes()
+            verified = any(str(r.get("settingId") or "") == str(cls["settingId"]) and _status_code(r) == "1" for r in refreshed)
+            if verified or meta.get("success") is True or sub_json.get("data") is True:
+                report_verified_room_ap(cls.get("roomName") or "", wifi_info, sync_enabled=not no_ap_sync)
+                msg = f"Signed in: {label} ({room_label})"
+                print(msg)
+                termux_notify("XMUM Attendance", msg)
+                maybe_bg_update()
+                return 0
+
+            if idx == 0 or is_pin_err:
+                primary_err = err_msg
+                primary_is_pin_err = is_pin_err
+                primary_room_label = room_label
+            if is_pin_err:
+                break
+
+        err_msg = primary_err
+        is_pin_err = primary_is_pin_err
+        room_label = primary_room_label
         if not is_pin_err and ap_match.get("status") == "different_ap":
             bssid_str = ap_match.get("bssid") or ""
             err_msg = (

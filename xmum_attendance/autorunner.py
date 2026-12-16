@@ -16,19 +16,27 @@ from .client import (
     fetch_classes_for_date,
     get_kl_now,
     get_status_code,
+    is_class_ended,
     is_open_for_student,
     is_signed_in,
+    select_open_classes,
 )
 from .notifier import _hhmm_to_minutes, send_notification
 
 SUCCESS_STATUSES = ("signed_in", "already_signed_in")
 
 
-def pending_classes(classes: List[Dict[str, Any]], now_m: int) -> List[Dict[str, Any]]:
+def pending_classes(
+    classes: List[Dict[str, Any]],
+    now_m: int,
+    *,
+    today_iso: Optional[str] = None,
+    now_hhmm: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     """Unsigned, non-cancelled classes that have not ended yet."""
     out: List[Dict[str, Any]] = []
     for c in classes or []:
-        if is_signed_in(c) or get_status_code(c) == "2":
+        if is_signed_in(c) or get_status_code(c) == "2" or is_class_ended(c, today_iso=today_iso, now_hhmm=now_hhmm):
             continue
         end_m = _hhmm_to_minutes(str(c.get("endClassTime") or ""))
         start_m = _hhmm_to_minutes(str(c.get("startClassTime") or ""))
@@ -113,7 +121,11 @@ class AutoCheckinRunner:
         self._session = outcome.get("session")
         self._semester_id = outcome.get("semester_id")
         classes = list(outcome.get("classes") or [])
-        pending = [c for c in pending_classes(classes, now_m) if self._key(date_now, c) not in self._done_keys]
+        pending = [
+            c
+            for c in pending_classes(classes, now_m, today_iso=date_now, now_hhmm=now_hhmm)
+            if self._key(date_now, c) not in self._done_keys
+        ]
 
         if not pending:
             return "idle", 0.0
@@ -123,7 +135,7 @@ class AutoCheckinRunner:
             wait = seconds_until_next_window(pending, now_m, self.lead_minutes)
             return "wait", float(wait if wait is not None else 3600.0)
 
-        if any(is_open_for_student(c) for c in active):
+        if select_open_classes(active, today_iso=date_now, now_hhmm=now_hhmm):
             self.log("Class open — signing in")
             result, _wifi = self.checkin_fn(self.username, self.password, date_iso=date_now)
             status = (result or {}).get("status")

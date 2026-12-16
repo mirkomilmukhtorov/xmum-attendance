@@ -26,7 +26,10 @@ data class ClassSession(
     val endClassTime: String,
     val settingId: String?,
     val attendanceStatus: String,
-    val signInStatus: String
+    val signInStatus: String,
+    val studentCourseSign: String = "",
+    val isEnd: Boolean = false,
+    val teacherMarkedAbsentLocked: Boolean = false
 ) {
     val title: String
         get() = listOf(courseCode, courseName).filter { it.isNotBlank() }.joinToString(" ").ifBlank { "Class" }
@@ -40,7 +43,37 @@ data class ClassSession(
         }
 
     val isSignedIn: Boolean get() = statusCode == "1"
-    val isOpenForStudent: Boolean get() = !settingId.isNullOrBlank() && statusCode != "1" && statusCode != "2"
+
+    fun isEnded(todayIso: String? = null, nowHHmm: String? = null): Boolean {
+        if (studentCourseSign.trim() == "2" || isEnd) return true
+        val dateStr = arrangeDate.trim().take(10)
+        val hasExplicitTime = (todayIso != null) || (nowHHmm != null)
+        if (!hasExplicitTime && dateStr.isEmpty()) return false
+
+        val refDate = (todayIso ?: AttendanceClient.getMytDateIso()).trim().take(10)
+        val refHHmm = (nowHHmm ?: AttendanceClient.getMytHHmm()).trim()
+        if (dateStr.isNotEmpty() && refDate.isNotEmpty()) {
+            if (dateStr < refDate) return true
+            if (dateStr > refDate) return false
+        }
+        val endM = AttendanceClient.toMinutes(endClassTime)
+        val nowM = AttendanceClient.toMinutes(refHHmm)
+        return endM >= 0 && nowM >= 0 && nowM > endM + 5
+    }
+
+    fun isOpenForStudentAt(todayIso: String? = null, nowHHmm: String? = null): Boolean {
+        if (settingId.isNullOrBlank() || statusCode == "1" || statusCode == "2") return false
+        if (teacherMarkedAbsentLocked) return false
+        if (isEnded(todayIso, nowHHmm)) return false
+        val dateStr = arrangeDate.trim().take(10)
+        if (dateStr.isNotEmpty()) {
+            val refDate = (todayIso ?: AttendanceClient.getMytDateIso()).trim().take(10)
+            if (refDate.isNotEmpty() && dateStr > refDate) return false
+        }
+        return true
+    }
+
+    val isOpenForStudent: Boolean get() = isOpenForStudentAt()
 }
 
 data class PortalSession(
@@ -103,12 +136,52 @@ object AttendanceClient {
         }
     }
 
-    private fun toMinutes(hhmm: String): Int {
+    internal fun toMinutes(hhmm: String): Int {
         val parts = hhmm.trim().split(":")
         if (parts.size < 2) return -1
         val h = parts[0].toIntOrNull() ?: return -1
         val m = parts[1].take(2).toIntOrNull() ?: return -1
         return h * 60 + m
+    }
+
+    private fun isTruthyFlag(raw: Any?): Boolean {
+        if (raw == null || raw == JSONObject.NULL) return false
+        if (raw is Boolean) return raw
+        if (raw is Number) return raw.toDouble() != 0.0
+        return raw.toString().trim().lowercase() in setOf("1", "true", "yes", "y")
+    }
+
+    fun prioritizeOpenClasses(open: List<ClassSession>, nowHHmm: String = getMytHHmm()): List<ClassSession> {
+        if (open.size <= 1) return open
+        val nowM = toMinutes(nowHHmm)
+        if (nowM < 0) return open
+        return open.withIndex()
+            .sortedWith(
+                compareBy<IndexedValue<ClassSession>>(
+                    { (_, cls) ->
+                        val startM = toMinutes(cls.startClassTime)
+                        val endM = toMinutes(cls.endClassTime)
+                        when {
+                            startM < 0 || endM < 0 -> 3
+                            nowM in startM..endM -> 0
+                            nowM < startM -> 1
+                            else -> 2
+                        }
+                    },
+                    { (_, cls) ->
+                        val startM = toMinutes(cls.startClassTime)
+                        val endM = toMinutes(cls.endClassTime)
+                        when {
+                            startM < 0 || endM < 0 -> 0
+                            nowM in startM..endM -> -startM
+                            nowM < startM -> startM
+                            else -> -endM
+                        }
+                    },
+                    { it.index }
+                )
+            )
+            .map { it.value }
     }
 
     fun isClassActiveNow(cls: ClassSession, nowHHmm: String): Boolean {
@@ -427,7 +500,10 @@ object AttendanceClient {
                     endClassTime = raw.optString("endClassTime").ifBlank { raw.optString("endTime") }.trim().take(5),
                     settingId = settingId,
                     attendanceStatus = raw.optString("attendanceStatus").trim(),
-                    signInStatus = raw.optString("signInStatus").trim()
+                    signInStatus = raw.optString("signInStatus").trim(),
+                    studentCourseSign = raw.optString("studentCourseSign").trim(),
+                    isEnd = isTruthyFlag(raw.opt("isEnd")),
+                    teacherMarkedAbsentLocked = isTruthyFlag(raw.opt("teacherMarkedAbsentLocked"))
                 )
             )
         }
@@ -459,7 +535,10 @@ object AttendanceClient {
         statusOnly: Boolean = false,
         dateIso: String = getMytDateIso(),
         existingSession: PortalSession? = null,
-        existingSemester: String? = null
+        existingSemester: String? = null,
+        targetSettingId: String? = null,
+        nowDateIso: String = getMytDateIso(),
+        nowHHmm: String = getMytHHmm()
     ): CheckinOutcome {
         var sess = existingSession ?: loginCas(username, password)
         var sem = existingSemester?.takeIf { it.isNotBlank() } ?: fetchCurrentSemester(sess)
@@ -476,9 +555,15 @@ object AttendanceClient {
             return CheckinOutcome("status_only", dateIso, sem, classes, session = sess)
         }
 
-        val open = classes.filter { it.isOpenForStudent }
+        var open = classes.filter { it.isOpenForStudentAt(nowDateIso, nowHHmm) }
+        val cleanTarget = targetSettingId?.trim().orEmpty()
+        if (cleanTarget.isNotEmpty()) {
+            val matched = open.filter { it.settingId?.trim() == cleanTarget }
+            if (matched.isNotEmpty()) open = matched
+        }
+        open = prioritizeOpenClasses(open, nowHHmm)
+
         if (open.isEmpty()) {
-            val nowHHmm = getMytHHmm()
             val activeSigned = classes.firstOrNull { isClassActiveNow(it, nowHHmm) && it.isSignedIn }
             if (activeSigned != null) {
                 return CheckinOutcome("already_signed_in", dateIso, sem, classes, primaryClass = activeSigned, session = sess)
@@ -486,70 +571,87 @@ object AttendanceClient {
             return CheckinOutcome("none_open", dateIso, sem, classes, session = sess)
         }
 
-        val cls = open.first()
-        val submitBody = JSONObject().apply {
-            put("menuType", "4")
-            put("settingId", cls.settingId)
-            put("roomNumber", cls.roomNumber)
-            put("studentId", username.trim().uppercase())
-            put("attendanceStatus", "1")
-            put("modifySource", "2")
-            if (code.trim().isNotEmpty()) put("quickResponse", code.trim())
+        var primaryFailCls = open.first()
+        var primaryFailMsg = ""
+        var primaryRefreshed: List<ClassSession> = emptyList()
+
+        for ((idx, cls) in open.withIndex()) {
+            val submitBody = JSONObject().apply {
+                put("menuType", "4")
+                put("settingId", cls.settingId)
+                put("roomNumber", cls.roomNumber)
+                put("studentId", username.trim().uppercase())
+                put("attendanceStatus", "1")
+                put("modifySource", "2")
+                if (code.trim().isNotEmpty()) put("quickResponse", code.trim())
+            }
+
+            var submitRes: JSONObject? = null
+            var submitErr = ""
+            try {
+                submitRes = acadRequest(
+                    sess,
+                    "/mobile/api/jwxt-ktkq/mobile/attendanceStudent/updateStuAttendance",
+                    method = "POST",
+                    body = submitBody
+                )
+            } catch (exc: Exception) {
+                submitErr = exc.message.orEmpty()
+            }
+
+            val meta = submitRes?.optJSONObject("meta")
+            val msg = meta?.optString("message").orEmpty().ifBlank { submitErr }
+            val submittedOk = submitRes != null &&
+                !(meta != null && meta.has("success") && !meta.optBoolean("success", true)) &&
+                submitRes.opt("data") != false &&
+                (meta?.optBoolean("success", false) == true ||
+                    submitRes.opt("data") == true ||
+                    meta?.optInt("statusCode", 0) == 200)
+
+            val refreshed = try {
+                fetchDailyClasses(sess, dateIso, sem)
+            } catch (_: Exception) {
+                emptyList()
+            }
+            val verified = refreshed.any {
+                ((cls.settingId != null && it.settingId == cls.settingId) ||
+                    (it.courseCode == cls.courseCode && it.startClassTime == cls.startClassTime)) &&
+                    it.isSignedIn
+            }
+
+            if (verified || submittedOk) {
+                return CheckinOutcome(
+                    status = "signed_in",
+                    dateIso = dateIso,
+                    semesterId = sem,
+                    classes = refreshed.ifEmpty { classes },
+                    primaryClass = cls,
+                    session = sess
+                )
+            }
+
+            if (idx == 0) {
+                primaryFailCls = cls
+                primaryFailMsg = msg
+                primaryRefreshed = refreshed
+            }
+            if (isPinError(msg)) {
+                primaryFailCls = cls
+                primaryFailMsg = msg
+                primaryRefreshed = refreshed
+                break
+            }
         }
 
-        var submitRes: JSONObject? = null
-        var submitErr = ""
-        try {
-            submitRes = acadRequest(
-                sess,
-                "/mobile/api/jwxt-ktkq/mobile/attendanceStudent/updateStuAttendance",
-                method = "POST",
-                body = submitBody
-            )
-        } catch (exc: Exception) {
-            submitErr = exc.message.orEmpty()
-        }
-
-        val meta = submitRes?.optJSONObject("meta")
-        val msg = meta?.optString("message").orEmpty().ifBlank { submitErr }
-        val submittedOk = submitRes != null &&
-            !(meta != null && meta.has("success") && !meta.optBoolean("success", true)) &&
-            submitRes.opt("data") != false &&
-            (meta?.optBoolean("success", false) == true ||
-                submitRes.opt("data") == true ||
-                meta?.optInt("statusCode", 0) == 200)
-
-        val refreshed = try {
-            fetchDailyClasses(sess, dateIso, sem)
-        } catch (_: Exception) {
-            emptyList()
-        }
-        val verified = refreshed.any {
-            ((cls.settingId != null && it.settingId == cls.settingId) ||
-                (it.courseCode == cls.courseCode && it.startClassTime == cls.startClassTime)) &&
-                it.isSignedIn
-        }
-
-        return if (verified || submittedOk) {
-            CheckinOutcome(
-                status = "signed_in",
-                dateIso = dateIso,
-                semesterId = sem,
-                classes = refreshed.ifEmpty { classes },
-                primaryClass = cls,
-                session = sess
-            )
-        } else {
-            CheckinOutcome(
-                status = "failed",
-                dateIso = dateIso,
-                semesterId = sem,
-                classes = refreshed.ifEmpty { classes },
-                primaryClass = cls,
-                message = msg.ifBlank { "Connect to Student / Student-5G Wi-Fi inside the classroom." },
-                needsPin = isPinError(msg),
-                session = sess
-            )
-        }
+        return CheckinOutcome(
+            status = "failed",
+            dateIso = dateIso,
+            semesterId = sem,
+            classes = primaryRefreshed.ifEmpty { classes },
+            primaryClass = primaryFailCls,
+            message = primaryFailMsg.ifBlank { "Connect to Student / Student-5G Wi-Fi inside the classroom." },
+            needsPin = isPinError(primaryFailMsg),
+            session = sess
+        )
     }
 }

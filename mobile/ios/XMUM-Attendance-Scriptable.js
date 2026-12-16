@@ -470,10 +470,73 @@ function getStatusCode(row) {
   return s;
 }
 
-function isOpenForStudent(row) {
+function isTruthyFlag(val) {
+  if (typeof val === "boolean") return val;
+  if (typeof val === "number") return val !== 0;
+  const s = String(val == null ? "" : val).trim().toLowerCase();
+  return s === "1" || s === "true" || s === "yes" || s === "y";
+}
+
+function isClassEnded(row, nowParts = null) {
+  if (!row) return false;
+  if (String(row.studentCourseSign == null ? "" : row.studentCourseSign).trim() === "2") return true;
+  if (isTruthyFlag(row.isEnd)) return true;
+
+  const arrangeDate = String(row.arrangeDate || "").trim().slice(0, 10);
+  if (!nowParts && !arrangeDate) return false;
+
+  const parts = nowParts || getMytParts();
+  const refDate = String((parts && parts.dateISO) || "").trim().slice(0, 10);
+  const refHHMM = String((parts && parts.timeHHMM) || "").trim();
+
+  if (arrangeDate && refDate) {
+    if (arrangeDate < refDate) return true;
+    if (arrangeDate > refDate) return false;
+  }
+
+  const endM = toMinutes(row.endClassTime || row.endTime);
+  const nowM = toMinutes(refHHMM);
+  if (endM >= 0 && nowM >= 0 && nowM > endM + 5) return true;
+  return false;
+}
+
+function isOpenForStudent(row, nowParts = null) {
   if (!row || !row.settingId) return false;
   const st = getStatusCode(row);
-  return st !== "1" && st !== "2";
+  if (st === "1" || st === "2") return false;
+  if (isTruthyFlag(row.teacherMarkedAbsentLocked)) return false;
+  if (isClassEnded(row, nowParts)) return false;
+  const arrangeDate = String(row.arrangeDate || "").trim().slice(0, 10);
+  if (arrangeDate) {
+    const parts = nowParts || getMytParts();
+    const refDate = String((parts && parts.dateISO) || "").trim().slice(0, 10);
+    if (refDate && arrangeDate > refDate) return false;
+  }
+  return true;
+}
+
+function prioritizeOpenClasses(openClasses, nowTimeHHMM = null) {
+  const items = Array.isArray(openClasses) ? openClasses.slice() : [];
+  if (items.length <= 1) return items;
+  const refHHMM = nowTimeHHMM || getMytParts().timeHHMM;
+  const nowM = toMinutes(refHHMM);
+  if (nowM < 0) return items;
+
+  const rankOf = (cls, idx) => {
+    const startM = toMinutes(cls && (cls.startClassTime || cls.startTime));
+    const endM = toMinutes(cls && (cls.endClassTime || cls.endTime));
+    if (startM >= 0 && endM >= 0) {
+      if (startM <= nowM && nowM <= endM) return [0, -startM, idx];
+      if (nowM < startM) return [1, startM, idx];
+      return [2, -endM, idx];
+    }
+    return [3, 0, idx];
+  };
+
+  return items
+    .map((cls, idx) => ({ cls, key: rankOf(cls, idx) }))
+    .sort((a, b) => a.key[0] - b.key[0] || a.key[1] - b.key[1] || a.key[2] - b.key[2])
+    .map((x) => x.cls);
 }
 
 function isSignedIn(row) {
@@ -1568,6 +1631,7 @@ async function presentIosSheet(
       cell.titleColor = muted;
       table.addRow(emptyRow);
     } else {
+      const nowParts = getMytParts();
       for (const c of activeClasses) {
         const row = new UITableRow();
         row.height = 64;
@@ -1582,7 +1646,8 @@ async function presentIosSheet(
         mainCell.subtitleColor = muted;
 
         const signed = isSignedIn(c);
-        const open = isOpenForStudent(c);
+        const open = activeDay === "today" && isOpenForStudent(c, nowParts);
+        const ended = isClassEnded(c, nowParts);
         const badge = signed
           ? "Signed In"
           : open
@@ -1592,7 +1657,13 @@ async function presentIosSheet(
           : activeDay === "tomorrow"
           ? "Upcoming"
           : activeDay === "yesterday"
-          ? "Past"
+          ? c.settingId
+            ? "Absent"
+            : "Past"
+          : ended
+          ? c.settingId
+            ? "Absent"
+            : "Ended"
           : "Not Open";
         const badgeCell = row.addText(badge);
         badgeCell.widthWeight = 28;
@@ -1755,10 +1826,14 @@ async function executeAttendanceFlow(opts, deps) {
       baseDelayMs: 1200,
       sleepFn,
     });
-    const open = classes.filter(isOpenForStudent);
+    const nowParts = getMytParts(nowDate());
+    const open = prioritizeOpenClasses(
+      classes.filter((c) => isOpenForStudent(c, nowParts)),
+      nowParts.timeHHMM
+    );
 
     if (isHudOnly) {
-      const { timeHHMM } = getMytParts(nowDate());
+      const { timeHHMM } = nowParts;
       const targetCls =
         open[0] ||
         classes.find((c) => isClassActiveNow(c, timeHHMM)) ||
@@ -1800,7 +1875,7 @@ async function executeAttendanceFlow(opts, deps) {
     };
 
     if (open.length === 0) {
-      const { timeHHMM } = getMytParts(nowDate());
+      const { timeHHMM } = nowParts;
       const activeSigned = classes.find((c) => isClassActiveNow(c, timeHHMM) && isSignedIn(c));
       if (activeSigned) {
         await reportVerifiedRoomAp(activeSigned.roomName || "", wifi, apDeps).catch(() => {});
@@ -1818,14 +1893,25 @@ async function executeAttendanceFlow(opts, deps) {
       return { outcome: "no_open_class", classes, output: `XMUM Attendance: ${body}` };
     }
 
-    const cls = open[0];
-    const courseLabel = `${cls.courseCode || ""} ${cls.courseName || "Class"}`.trim();
-    const roomLabel = cls.roomName || cls.roomNumber || "Campus";
-
+    let orderedOpen = open.slice();
     let apMatch = null;
     if (isSmart || hasWifiInfo) {
-      apMatch = await checkRoomApMatch(cls.roomName || "", wifi, apDeps);
+      apMatch = await checkRoomApMatch(orderedOpen[0].roomName || "", wifi, apDeps);
+      if (orderedOpen.length > 1 && (!apMatch || !apMatch.matched)) {
+        for (let i = 1; i < orderedOpen.length; i++) {
+          const altMatch = await checkRoomApMatch(orderedOpen[i].roomName || "", wifi, apDeps).catch(() => null);
+          if (altMatch && altMatch.matched) {
+            const [picked] = orderedOpen.splice(i, 1);
+            orderedOpen.unshift(picked);
+            apMatch = altMatch;
+            break;
+          }
+        }
+      }
     }
+
+    const cls = orderedOpen[0];
+    const roomLabel = cls.roomName || cls.roomNumber || "Campus";
 
     if (isSmart && apMatch) {
       if (!isFinalAttempt) {
@@ -1850,50 +1936,78 @@ async function executeAttendanceFlow(opts, deps) {
       }
     }
 
-    const submitPayload = {
-      menuType: "4",
-      settingId: String(cls.settingId),
-      roomNumber: String(cls.roomNumber || cls.roomIdRanges || ""),
-      studentId: creds.username,
-      attendanceStatus: "1",
-      modifySource: "2",
-    };
-    if (pinCode) submitPayload.quickResponse = pinCode;
-
-    let res = await submitAttendance(session, submitPayload);
-    let msg = (res && res.meta && res.meta.message) || "";
     const isRejected = (r) => !r || (r.meta && r.meta.success === false) || r.data === false;
+    let primaryMsg = "";
+    let primaryRefreshed = null;
+    let primaryRefreshedList = [];
 
-    if (isRejected(res) && !pinCode && interactive && PIN_ERROR_RE.test(msg) && promptPin) {
-      const entered = await promptPin(courseLabel);
-      if (entered) {
-        pinCode = entered;
-        submitPayload.quickResponse = pinCode;
-        res = await submitAttendance(session, submitPayload);
-        msg = (res && res.meta && res.meta.message) || "";
+    for (let idx = 0; idx < orderedOpen.length; idx++) {
+      const candidate = orderedOpen[idx];
+      const candCourseLabel = `${candidate.courseCode || ""} ${candidate.courseName || "Class"}`.trim();
+      const candRoomLabel = candidate.roomName || candidate.roomNumber || "Campus";
+      const submitPayload = {
+        menuType: "4",
+        settingId: String(candidate.settingId),
+        roomNumber: String(candidate.roomNumber || candidate.roomIdRanges || ""),
+        studentId: creds.username,
+        attendanceStatus: "1",
+        modifySource: "2",
+      };
+      if (pinCode) submitPayload.quickResponse = pinCode;
+
+      let res = await submitAttendance(session, submitPayload);
+      let msg = (res && res.meta && res.meta.message) || "";
+
+      if (isRejected(res) && !pinCode && interactive && PIN_ERROR_RE.test(msg) && promptPin) {
+        const entered = await promptPin(candCourseLabel);
+        if (entered) {
+          pinCode = entered;
+          submitPayload.quickResponse = pinCode;
+          res = await submitAttendance(session, submitPayload);
+          msg = (res && res.meta && res.meta.message) || "";
+        }
+      }
+
+      const refreshed = await fetchClasses(session, semesterId).catch(() => null);
+      const refreshedList = Array.isArray(refreshed) ? refreshed : [];
+      const verified = refreshedList.some((r) => String(r.settingId || "") === String(candidate.settingId) && isSignedIn(r));
+      const ok = verified || (res && res.meta && res.meta.success === true) || (res && res.data === true);
+
+      if (ok) {
+        await reportVerifiedRoomAp(candidate.roomName || "", wifi, apDeps).catch(() => {});
+        const okMatch =
+          idx === 0 && apMatch && apMatch.matched
+            ? apMatch
+            : { status: "matched", matched: true, roomName: candidate.roomName || "" };
+        const body = withHudLine(`Signed in: ${candCourseLabel} (${candRoomLabel})`, okMatch, candRoomLabel);
+        const finalList = refreshedList.length > 0 ? refreshedList : classes;
+        await notify("XMUM Attendance ✅", body, interactive, { classes: finalList, ...sheetMeta });
+        return { outcome: "signed_in", apMatch: okMatch, classes: finalList, output: `XMUM Attendance ✅: ${body}` };
+      }
+
+      if (idx === 0) {
+        primaryMsg = msg;
+        primaryRefreshed = refreshed;
+        primaryRefreshedList = refreshedList;
+      }
+      if (PIN_ERROR_RE.test(msg)) {
+        primaryMsg = msg;
+        primaryRefreshed = refreshed;
+        primaryRefreshedList = refreshedList;
+        break;
       }
     }
 
-    const refreshed = await fetchClasses(session, semesterId).catch(() => null);
-    const refreshedList = Array.isArray(refreshed) ? refreshed : [];
-    const verified = refreshedList.some((r) => String(r.settingId || "") === String(cls.settingId) && isSignedIn(r));
-    const ok = verified || (res && res.meta && res.meta.success === true) || (res && res.data === true);
-
-    if (ok) {
-      await reportVerifiedRoomAp(cls.roomName || "", wifi, apDeps).catch(() => {});
-      const okMatch = apMatch && apMatch.matched ? apMatch : { status: "matched", matched: true, roomName: cls.roomName || "" };
-      const body = withHudLine(`Signed in: ${courseLabel} (${roomLabel})`, okMatch, roomLabel);
-      const finalList = refreshedList.length > 0 ? refreshedList : classes;
-      await notify("XMUM Attendance ✅", body, interactive, { classes: finalList, ...sheetMeta });
-      return { outcome: "signed_in", apMatch, classes: finalList, output: `XMUM Attendance ✅: ${body}` };
-    }
+    const msg = primaryMsg;
+    const refreshed = primaryRefreshed;
+    const refreshedList = primaryRefreshedList;
 
     // In smart mode before the final attempt, if check-in still failed while the slot remains open
     // (and not a PIN error), return REFRESH_WIFI so Shortcuts cycles Wi-Fi and rechecks on a fresh AP.
     if (isSmart && !isFinalAttempt && !PIN_ERROR_RE.test(msg)) {
       const stillOpen =
         refreshed === null ||
-        refreshedList.some((r) => String(r.settingId || "") === String(cls.settingId) && isOpenForStudent(r));
+        refreshedList.some((r) => String(r.settingId || "") === String(cls.settingId) && isOpenForStudent(r, nowParts));
       if (stillOpen) {
         if (setShortcutOutput) setShortcutOutput(REFRESH_WIFI_TOKEN);
         const reason = apMatch && apMatch.matched ? "submit_rejected_on_matched_ap" : "submit_rejected_recheck";
@@ -2077,7 +2191,9 @@ if (typeof module !== "undefined" && module.exports) {
     encryptCasPassword,
     toFormBody,
     getStatusCode,
+    isClassEnded,
     isOpenForStudent,
+    prioritizeOpenClasses,
     isSignedIn,
     isCampusSsid,
     normalizeRoomName,

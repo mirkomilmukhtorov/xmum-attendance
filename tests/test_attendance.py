@@ -34,11 +34,14 @@ from xmum_attendance.client import (
     fetch_classes_for_date,
     get_status_code,
     is_class_active_now,
+    is_class_ended,
     is_open_for_student,
     is_signed_in,
     login_cas_http,
     offset_date_iso,
+    prioritize_open_classes,
     run_attendance_checkin,
+    select_open_classes,
 )
 from xmum_attendance.credentials import (
     clear_credentials,
@@ -905,6 +908,7 @@ class TestAttendance(unittest.TestCase):
             "p",
             login_fn=lambda u, p: (_ for _ in ()).throw(AssertionError("should not relogin")),
             prefetched=prefetched,
+            now=dt.datetime(2026, 12, 2, 10, 15, tzinfo=dt.timezone(dt.timedelta(hours=8))),
         )
         self.assertEqual(res["status"], "signed_in")
 
@@ -2186,6 +2190,104 @@ const expectedRsa = process.argv[2];
     assert.strictEqual(rWrong.apMatch.status, "different_ap");
     assert.strictEqual(state.submits.length, 0);
     assert.ok(rWrong.output.includes("WRONG AP (A2#G11)"), rWrong.output);
+  }
+
+  // 4r-2. Skipped earlier class (studentCourseSign="2" / ended) never blocks signing into active second class
+  {
+    const skippedMorning = {
+      arrangeDate: "2026-12-16",
+      courseCode: "CST401*",
+      courseName: "Software Engineering",
+      roomName: "A1#213",
+      roomNumber: "175",
+      startClassTime: "10:00",
+      endClassTime: "12:00",
+      settingId: "s_morning",
+      attendanceStatus: "0",
+      studentCourseSign: "2",
+    };
+    const activeAfternoon = {
+      arrangeDate: "2026-12-16",
+      courseCode: "MAT203",
+      courseName: "Statistics",
+      roomName: "A4#G10",
+      roomNumber: "140",
+      startClassTime: "15:00",
+      endClassTime: "17:00",
+      settingId: "s_afternoon",
+      attendanceStatus: "0",
+      studentCourseSign: "1",
+    };
+    const now1512 = { dateISO: "2026-12-16", timeHHMM: "15:12" };
+    assert.strictEqual(mod.isClassEnded(skippedMorning, now1512), true);
+    assert.strictEqual(mod.isOpenForStudent(skippedMorning, now1512), false);
+    assert.strictEqual(mod.isOpenForStudent(activeAfternoon, now1512), true);
+
+    let signedAfternoon = false;
+    const { deps, state } = makeDeps({
+      initialCache: {
+        "A1#213": [{ bssid: "aa:bb:cc:dd:ee:01" }],
+        "A4#G10": [{ bssid: "aa:bb:cc:dd:ee:02" }],
+      },
+      fetchClasses: async () => [
+        skippedMorning,
+        signedAfternoon ? { ...activeAfternoon, attendanceStatus: "1" } : activeAfternoon,
+      ],
+      submitAttendance: async (_s, payload) => {
+        state.submits.push(payload);
+        assert.strictEqual(payload.settingId, "s_afternoon", "Must NOT submit skipped morning class");
+        signedAfternoon = true;
+        return { meta: { success: true }, data: true };
+      },
+      nowDate: () => new Date("2026-12-16T07:12:00Z"), // 15:12 MYT
+    });
+
+    const rSign = await mod.executeAttendanceFlow(
+      mod.parseShortcutParam({ attempt: 1, maxAttempts: 3, ssid: "Student-5G", bssid: "aa:bb:cc:dd:ee:02", rssi: -55 }),
+      deps
+    );
+    assert.strictEqual(rSign.outcome, "signed_in");
+    assert.strictEqual(state.submits.length, 1);
+    assert.strictEqual(state.submits[0].settingId, "s_afternoon");
+    assert.strictEqual(state.posts[0].roomName, "A4#G10");
+
+    // Re-running after signing into afternoon class must report already_signed_in (0 submits), not try skipped morning class!
+    const rAgain = await mod.executeAttendanceFlow(
+      mod.parseShortcutParam({ attempt: 1, maxAttempts: 3, ssid: "Student-5G", bssid: "aa:bb:cc:dd:ee:02", rssi: -55 }),
+      deps
+    );
+    assert.strictEqual(rAgain.outcome, "already_signed_in");
+    assert.strictEqual(state.submits.length, 1);
+
+    // Simultaneous open classes (back-to-back at 12:00): prioritizes currently starting 12:00 class / matched AP and falls back on failure
+    const backToBack1 = { ...skippedMorning, studentCourseSign: "1" };
+    const backToBack2 = { ...activeAfternoon, startClassTime: "12:00", endClassTime: "14:00" };
+    const ordered = mod.prioritizeOpenClasses([backToBack1, backToBack2], "12:00");
+    assert.strictEqual(ordered[0].settingId, "s_afternoon");
+
+    const fbSubmits = [];
+    let fbSigned = false;
+    const { deps: fbDeps } = makeDeps({
+      fetchClasses: async () => [
+        backToBack1,
+        fbSigned ? { ...backToBack2, attendanceStatus: "1" } : backToBack2,
+      ],
+      submitAttendance: async (_s, payload) => {
+        fbSubmits.push(payload.settingId);
+        if (payload.settingId === "s_morning") {
+          return { meta: { success: false, message: "Wrong classroom" }, data: false };
+        }
+        fbSigned = true;
+        return { meta: { success: true }, data: true };
+      },
+      nowDate: () => new Date("2026-12-16T03:58:00Z"), // 11:58 MYT: morning still in [10:00,12:00], afternoon opens early
+    });
+    const rFb = await mod.executeAttendanceFlow(
+      mod.parseShortcutParam({ mode: "checkin", ssid: "Student-5G", bssid: "aa:bb:cc:dd:ee:02", rssi: -55 }),
+      fbDeps
+    );
+    assert.strictEqual(rFb.outcome, "signed_in");
+    assert.ok(fbSubmits.includes("s_afternoon"), fbSubmits.join(","));
   }
 
   // 4s. iOS self-updater: semver, URL allowlist, payload validation, 24h throttle, and safe overwrite
@@ -3952,6 +4054,191 @@ const expectedRsa = process.argv[2];
             with self.assertRaises(PortalError):
                 _run_checkin_with_ap_refresh("CST2309001", "pw", do_refresh=False, retry_pause_sec=0.0)
         self.assertEqual([c for c in http500_calls if c.get("forget_and_reauth")], [])
+
+    def test_skipped_earlier_class_never_blocks_current_class(self):
+        from xmum_attendance.app import _open_room_names, _run_checkin_with_ap_refresh
+        from xmum_attendance.wifi import should_skip_wifi_refresh
+
+        myt = dt.timezone(dt.timedelta(hours=8))
+        now_1512 = dt.datetime(2026, 12, 16, 15, 12, tzinfo=myt)
+
+        skipped_morning = {
+            "arrangeDate": "2026-12-16",
+            "courseCode": "CST401*",
+            "courseName": "Software Engineering",
+            "roomName": "A1#213",
+            "roomNumber": "175",
+            "startClassTime": "10:00",
+            "endClassTime": "12:00",
+            "settingId": "s_morning",
+            "attendanceStatus": "0",
+            "studentCourseSign": "2",
+            "isEnd": False,
+            "teacherMarkedAbsentLocked": False,
+        }
+        active_afternoon = {
+            "arrangeDate": "2026-12-16",
+            "courseCode": "MAT203",
+            "courseName": "Statistics",
+            "roomName": "A4#G10",
+            "roomNumber": "140",
+            "startClassTime": "15:00",
+            "endClassTime": "17:00",
+            "settingId": "s_afternoon",
+            "attendanceStatus": "0",
+            "studentCourseSign": "1",
+            "isEnd": False,
+            "teacherMarkedAbsentLocked": False,
+        }
+        yesterday_skipped = dict(active_afternoon, arrangeDate="2026-12-15", settingId="s_yest", studentCourseSign="")
+        tomorrow_preset = dict(active_afternoon, arrangeDate="2026-12-17", settingId="s_tom", studentCourseSign="0")
+        early_open = dict(active_afternoon, startClassTime="15:15", endClassTime="17:15", settingId="s_early", studentCourseSign="0")
+        locked_absent = dict(active_afternoon, settingId="s_locked", teacherMarkedAbsentLocked=True)
+        ended_by_time_only = dict(skipped_morning, studentCourseSign="")
+
+        # 1. Status & ended helpers across portal flags and time-based defense-in-depth
+        self.assertTrue(is_class_ended(skipped_morning, now=now_1512))
+        self.assertFalse(is_open_for_student(skipped_morning, now=now_1512))
+        self.assertTrue(is_class_ended(ended_by_time_only, now=now_1512))
+        self.assertFalse(is_open_for_student(ended_by_time_only, now=now_1512))
+        self.assertTrue(is_class_ended(yesterday_skipped, now=now_1512))
+        self.assertFalse(is_open_for_student(yesterday_skipped, now=now_1512))
+        self.assertFalse(is_open_for_student(tomorrow_preset, now=now_1512))
+        self.assertFalse(is_open_for_student(locked_absent, now=now_1512))
+        self.assertFalse(is_open_for_student(dict(active_afternoon, isEnd=True), now=now_1512))
+        self.assertTrue(is_open_for_student(active_afternoon, now=now_1512))
+        self.assertTrue(is_open_for_student(early_open, now=now_1512))
+
+        # 2. Prioritization for simultaneous open classes (e.g. back-to-back at 12:00 and 12:02)
+        c_10 = dict(skipped_morning, studentCourseSign="1")
+        c_12 = dict(active_afternoon, startClassTime="12:00", endClassTime="14:00")
+        self.assertEqual([c["settingId"] for c in prioritize_open_classes([c_10, c_12], "12:00")], ["s_afternoon", "s_morning"])
+        self.assertEqual([c["settingId"] for c in prioritize_open_classes([c_10, c_12], "12:02")], ["s_afternoon", "s_morning"])
+        self.assertEqual(
+            [c["settingId"] for c in select_open_classes([c_10, c_12], today_iso="2026-12-16", now_hhmm="12:00", target_setting_id="s_morning")],
+            ["s_morning"],
+        )
+
+        # 3. run_attendance_checkin submits ONLY active afternoon class (never skipped morning class),
+        #    and re-running after sign-in returns already_signed_in (0 submits)
+        state = {"signed_afternoon": False, "submitted_ids": []}
+
+        def handler(url, method, headers, data, tr):
+            if "selectXnXqListTy" in url:
+                return 200, {}, json.dumps({"data": [{"semester": "2026/09", "sfdqxq": "1"}]}).encode()
+            if "attendanceStudent/query/opt" in url:
+                rec_afternoon = dict(active_afternoon, attendanceStatus="1" if state["signed_afternoon"] else "0")
+                return 200, {}, json.dumps({"data": {"records": [skipped_morning, rec_afternoon]}}).encode()
+            if "updateStuAttendance" in url:
+                payload = json.loads(data.decode())
+                state["submitted_ids"].append(payload["settingId"])
+                self.assertEqual(payload["settingId"], "s_afternoon")
+                state["signed_afternoon"] = True
+                return 200, {}, json.dumps({"meta": {"success": True, "statusCode": 200}, "data": True}).encode()
+            raise AssertionError(url)
+
+        sess = {"transport": FakeTransport(handler), "auth_token": "jwt", "extra_headers": {}}
+        res1 = run_attendance_checkin("CST2309001", "pw", login_fn=lambda u, p: sess, now=now_1512)
+        self.assertEqual(res1["status"], "signed_in")
+        self.assertEqual(state["submitted_ids"], ["s_afternoon"])
+        self.assertEqual(res1["results"][0]["courseCode"], "MAT203")
+        self.assertTrue(res1["results"][0]["verified"])
+
+        res2 = run_attendance_checkin("CST2309001", "pw", login_fn=lambda u, p: sess, now=now_1512)
+        self.assertEqual(res2["status"], "already_signed_in")
+        self.assertEqual(res2["course"]["courseCode"], "MAT203")
+        self.assertEqual(state["submitted_ids"], ["s_afternoon"])
+
+        # 4. Partial success when two classes are genuinely open simultaneously (e.g. 11:58 early open):
+        #    skipped earlier class fails while current class succeeds -> overall status is signed_in with current class first!
+        now_1158 = dt.datetime(2026, 12, 16, 11, 58, tzinfo=myt)
+        partial_state = {"signed_12": False}
+
+        def partial_handler(url, method, headers, data, tr):
+            if "selectXnXqListTy" in url:
+                return 200, {}, json.dumps({"data": [{"semester": "2026/09", "sfdqxq": "1"}]}).encode()
+            if "attendanceStudent/query/opt" in url:
+                rec12 = dict(c_12, attendanceStatus="1" if partial_state["signed_12"] else "0")
+                return 200, {}, json.dumps({"data": {"records": [c_10, rec12]}}).encode()
+            if "updateStuAttendance" in url:
+                payload = json.loads(data.decode())
+                if payload["settingId"] == "s_morning":
+                    return 200, {}, json.dumps({"meta": {"success": False, "message": "Not in A1#213"}, "data": False}).encode()
+                partial_state["signed_12"] = True
+                return 200, {}, json.dumps({"meta": {"success": True, "statusCode": 200}, "data": True}).encode()
+            raise AssertionError(url)
+
+        sess_partial = {"transport": FakeTransport(partial_handler), "auth_token": "jwt", "extra_headers": {}}
+        res_partial = run_attendance_checkin("CST2309001", "pw", login_fn=lambda u, p: sess_partial, now=now_1158)
+        self.assertEqual(res_partial["status"], "signed_in")
+        self.assertEqual(res_partial["results"][0]["settingId"], "s_afternoon")
+        self.assertEqual(res_partial["message"], "")
+
+        # 5. Desktop AP refresh & should_skip_wifi_refresh ignore skipped morning room (A1#213) and target A4#G10 only
+        checked_rooms = []
+        with mock.patch("xmum_attendance.client.get_kl_now", return_value=("2026-12-16", "15:12", 2026, 12)):
+            self.assertEqual(_open_room_names([skipped_morning, active_afternoon]), ["A4#G10"])
+            skip, reason = should_skip_wifi_refresh(
+                [skipped_morning, active_afternoon],
+                check_ap_fn=lambda room, sync_enabled=True: (
+                    checked_rooms.append(room) or {"status": "matched" if room == "A4#G10" else "different_ap"}
+                ),
+                lookup_fn=lambda _: "10.68.102.2",
+                platform="win32",
+            )
+        self.assertTrue(skip)
+        self.assertEqual(checked_rooms, ["A4#G10"])
+        self.assertIn("A4#G10", reason)
+
+        ap_rooms_seen = []
+        signed_afternoon_cls = [skipped_morning, dict(active_afternoon, attendanceStatus="1")]
+        with (
+            mock.patch("xmum_attendance.client.get_kl_now", return_value=("2026-12-16", "15:12", 2026, 12)),
+            mock.patch("xmum_attendance.app.ensure_campus_wifi", return_value={"already_on_campus": True, "on_campus": True}),
+            mock.patch("xmum_attendance.app.check_room_ap_match", side_effect=lambda room, sync_enabled=True: (ap_rooms_seen.append(room) or {"status": "matched", "bssid": "aa:bb:cc:dd:ee:02"})),
+            mock.patch("xmum_attendance.wifi._default_lookup", return_value="10.68.102.2"),
+            mock.patch(
+                "xmum_attendance.app._checkin_with_retry",
+                side_effect=lambda **kw: (
+                    {"status": "status_only", "classes": [skipped_morning, active_afternoon], "session": {"t": 1}, "semester_id": "2026/09"}
+                    if kw.get("status_only")
+                    else {"status": "signed_in", "results": [signed_afternoon_cls[1]], "classes": signed_afternoon_cls, "session": {"t": 1}, "semester_id": "2026/09"}
+                ),
+            ),
+        ):
+            out_desk, _ = _run_checkin_with_ap_refresh("CST2309001", "pw", do_refresh=True, retry_pause_sec=0.0)
+        self.assertEqual(out_desk["status"], "signed_in")
+        self.assertEqual(ap_rooms_seen, ["A4#G10"])
+
+        # 6. Watcher & adaptive polling ignore skipped morning class (no 8s spam loop, no false alert)
+        both_done = [skipped_morning, dict(active_afternoon, attendanceStatus="1")]
+        delay_done, nxt_done = compute_next_poll_delay(both_done, "15:12", active_interval=8.0)
+        self.assertGreater(delay_done, 8.0)
+        self.assertIsNone(nxt_done)
+
+        alerts = []
+        watcher = AttendanceWatcher(
+            "CST2309001", "pw",
+            check_fn=lambda u, p, **kw: {"status": "status_only", "date_iso": "2026-12-16", "classes": both_done},
+            notify_fn=lambda t, m: alerts.append((t, m)) or True,
+            now_fn=lambda: ("2026-12-16", "15:12", 2026, 12),
+        )
+        _, newly, _ = watcher.poll_once()
+        self.assertEqual(newly, [])
+        self.assertEqual(alerts, [])
+
+        # 7. Android Termux script parity
+        root = Path(__file__).resolve().parent.parent
+        android_py = root / "mobile" / "android" / "android_checkin.py"
+        ns = {}
+        exec(compile(android_py.read_text(encoding="utf-8"), str(android_py), "exec"), ns)
+        self.assertTrue(ns["_is_class_ended"](skipped_morning, today_iso="2026-12-16", now_hhmm="15:12"))
+        self.assertFalse(ns["_is_open_for_student"](skipped_morning, today_iso="2026-12-16", now_hhmm="15:12"))
+        self.assertTrue(ns["_is_open_for_student"](active_afternoon, today_iso="2026-12-16", now_hhmm="15:12"))
+        self.assertEqual(
+            [c["settingId"] for c in ns["_prioritize_open_classes"]([c_10, c_12], "12:00")],
+            ["s_afternoon", "s_morning"],
+        )
 
 
 if __name__ == "__main__":

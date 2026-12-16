@@ -690,7 +690,7 @@ class MainActivity : AppCompatActivity() {
         renderFooter()
     }
 
-    private fun runCheckinFlow(pinCode: String = "") {
+    private fun runCheckinFlow(pinCode: String = "", targetSettingId: String? = null) {
         val creds = credStore.load()
         if (creds == null) {
             showLoginScreen()
@@ -712,7 +712,8 @@ class MainActivity : AppCompatActivity() {
                     code = pinCode,
                     statusOnly = false,
                     existingSession = currentSession,
-                    existingSemester = currentSemester
+                    existingSemester = currentSemester,
+                    targetSettingId = targetSettingId
                 )
                 if (reqId != activeReqId) return@execute
                 currentSession = outcome.session
@@ -897,7 +898,7 @@ class MainActivity : AppCompatActivity() {
                 })
                 if (outcome.needsPin) {
                     banner.addView(makeButton("Enter PIN", primary = true) {
-                        showPinDialog(outcome.primaryClass?.title ?: "Class")
+                        showPinDialog(outcome.primaryClass?.title ?: "Class", outcome.primaryClass?.settingId)
                     })
                 } else {
                     banner.addView(makeButton("Wi-Fi Settings", primary = false) {
@@ -990,7 +991,7 @@ class MainActivity : AppCompatActivity() {
             row.addView(left)
 
             if (dayKey == "today" && cls.isOpenForStudent) {
-                row.addView(makeButton("Check In", primary = true) { runCheckinFlow() }.apply {
+                row.addView(makeButton("Check In", primary = true) { runCheckinFlow(targetSettingId = cls.settingId) }.apply {
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                     setPadding(dp(14), dp(6), dp(14), dp(6))
                     minHeight = dp(34)
@@ -998,10 +999,11 @@ class MainActivity : AppCompatActivity() {
             } else {
                 val (badgeTxt, bBg, bFg) = when {
                     cls.isSignedIn -> Triple("Signed In", cSuccessBg, cSuccessFg)
-                    cls.isOpenForStudent -> Triple("Open", cWarnBg, cWarnFg)
+                    dayKey == "today" && cls.isOpenForStudent -> Triple("Open", cWarnBg, cWarnFg)
                     cls.statusCode == "2" -> Triple("N/A", cNeutralBg, cNeutralFg)
                     dayKey == "tomorrow" -> Triple("Upcoming", cNeutralBg, cNeutralFg)
-                    dayKey == "yesterday" -> Triple("Past", cNeutralBg, cNeutralFg)
+                    dayKey == "yesterday" -> Triple(if (!cls.settingId.isNullOrBlank()) "Absent" else "Past", cNeutralBg, cNeutralFg)
+                    cls.isEnded() -> Triple(if (!cls.settingId.isNullOrBlank()) "Absent" else "Ended", cNeutralBg, cNeutralFg)
                     else -> Triple("Not Open", cNeutralBg, cNeutralFg)
                 }
                 row.addView(makePill(badgeTxt, bBg, bFg))
@@ -1010,7 +1012,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showPinDialog(courseLabel: String) {
+    private fun showPinDialog(courseLabel: String, targetSettingId: String? = null) {
         val input = EditText(this).apply {
             hint = "Attendance PIN"
             inputType = InputType.TYPE_CLASS_TEXT
@@ -1027,7 +1029,7 @@ class MainActivity : AppCompatActivity() {
             .setView(wrap)
             .setPositiveButton("Sign In") { _, _ ->
                 val pin = input.text.toString().trim()
-                if (pin.isNotEmpty()) runCheckinFlow(pinCode = pin)
+                if (pin.isNotEmpty()) runCheckinFlow(pinCode = pin, targetSettingId = targetSettingId)
             }
             .setNegativeButton("Cancel", null)
             .show()
