@@ -1,0 +1,1189 @@
+"""Localhost HTTP + SSE state bridge for the native WebView desktop UI (macOS WKWebView & Windows WebView2)."""
+from __future__ import annotations
+
+import datetime as _dt
+import hmac
+import http.server
+import json
+import secrets
+import sys
+import threading
+import urllib.parse
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from . import __version__
+from .background import disable_background_watch, is_background_watch_installed
+from .client import (
+    AuthError,
+    fetch_classes_for_date,
+    get_kl_now,
+    get_status_code,
+    is_class_ended,
+    is_open_for_student,
+    is_signed_in,
+    offset_date_iso,
+    select_open_classes,
+)
+from .credentials import (
+    clear_credentials,
+    list_saved_accounts,
+    load_credentials,
+    load_prefs,
+    remove_saved_account,
+    save_credentials,
+    save_prefs,
+    switch_saved_account,
+)
+from .notifier import AttendanceWatcher, send_notification
+from .room_ap import (
+    check_room_ap_match,
+    find_room_for_bssid,
+    get_current_wifi_info,
+    get_live_wifi_telemetry,
+    is_ap_hud_enabled,
+    report_verified_room_ap,
+    request_macos_location_access,
+    send_active_heartbeat,
+)
+from .updater import apply_update, check_for_update
+
+
+def _resource_path(rel: str) -> Path:
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+    return base / rel
+
+
+def _serialize_class(cls: Dict[str, Any], day_key: str) -> Dict[str, Any]:
+    signed = is_signed_in(cls)
+    open_now = (day_key == "today") and is_open_for_student(cls)
+    code_st = get_status_code(cls)
+    ended = is_class_ended(cls)
+
+    if signed:
+        badge, tone = "Signed In", "success"
+    elif open_now:
+        badge, tone = "Open", "warn"
+    elif code_st == "2":
+        badge, tone = "N/A", "neutral"
+    elif day_key == "tomorrow":
+        badge, tone = "Upcoming", "neutral"
+    elif day_key == "yesterday":
+        badge, tone = ("Absent" if cls.get("settingId") else "Past"), "neutral"
+    elif ended:
+        badge, tone = ("Absent" if cls.get("settingId") else "Ended"), "neutral"
+    else:
+        badge, tone = "Not Open", "neutral"
+
+    room = str(cls.get("roomName") or "Campus").strip() or "Campus"
+    room_num = str(cls.get("roomNumber") or "").strip()
+    room_label = f"{room} (#{room_num})" if (room_num and room_num not in room) else room
+    title = " ".join(p for p in (cls.get("courseCode"), cls.get("courseName")) if p) or "Class"
+    start_t = str(cls.get("startClassTime") or "--:--")
+    end_t = str(cls.get("endClassTime") or "--:--")
+
+    return {
+        "courseCode": str(cls.get("courseCode") or ""),
+        "courseName": str(cls.get("courseName") or ""),
+        "title": title,
+        "roomName": room,
+        "roomNumber": room_num,
+        "roomLabel": room_label,
+        "startClassTime": start_t,
+        "endClassTime": end_t,
+        "timeRange": f"{start_t} – {end_t}",
+        "settingId": str(cls.get("settingId") or ""),
+        "canCheckin": open_now,
+        "badge": badge,
+        "badgeTone": tone,
+    }
+
+
+def _serialize_course_summary(course: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not isinstance(course, dict):
+        return None
+    title = " ".join(p for p in (course.get("courseCode"), course.get("courseName")) if p) or "Classroom Session"
+    room = str(course.get("roomName") or "Campus").strip() or "Campus"
+    room_num = str(course.get("roomNumber") or "").strip()
+    room_label = f"Room {room}" + (f" (#{room_num})" if (room_num and room_num not in room) else "")
+    start_t = str(course.get("startClassTime") or "")
+    end_t = str(course.get("endClassTime") or "")
+    return {
+        "courseCode": str(course.get("courseCode") or ""),
+        "courseName": str(course.get("courseName") or ""),
+        "title": title,
+        "roomName": room,
+        "roomLabel": room_label,
+        "startClassTime": start_t,
+        "endClassTime": end_t,
+        "timeRange": f"{start_t} – {end_t}" if (start_t and end_t) else "",
+        "settingId": str(course.get("settingId") or ""),
+    }
+
+
+class DesktopController:
+    """Thread-safe state machine driving the native WebView desktop app."""
+
+    def __init__(
+        self,
+        args: Any,
+        *,
+        on_tray_status: Optional[Callable[[str, str], None]] = None,
+        on_restore_window: Optional[Callable[[], None]] = None,
+        on_quit: Optional[Callable[[], None]] = None,
+        on_window_drag: Optional[Callable[[], None]] = None,
+        checkin_runner: Optional[Callable[..., Tuple[Optional[Dict[str, Any]], Dict[str, Any]]]] = None,
+        fetch_date_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+        load_creds_fn: Callable[[], Tuple[str, str]] = load_credentials,
+        save_creds_fn: Callable[[str, str], Any] = save_credentials,
+        list_accounts_fn: Callable[[], List[str]] = list_saved_accounts,
+        switch_account_fn: Callable[[str], Any] = switch_saved_account,
+        remove_account_fn: Callable[[str], Any] = remove_saved_account,
+        clear_creds_fn: Callable[[], Any] = clear_credentials,
+        load_prefs_fn: Callable[[], Dict[str, Any]] = load_prefs,
+        save_prefs_fn: Callable[[Dict[str, Any]], Any] = save_prefs,
+        wifi_info_fn: Callable[[], Dict[str, Any]] = get_current_wifi_info,
+        hud_telemetry_fn: Callable[..., Dict[str, Any]] = get_live_wifi_telemetry,
+        check_ap_fn: Callable[..., Dict[str, Any]] = check_room_ap_match,
+        report_ap_fn: Callable[..., Any] = report_verified_room_ap,
+        find_room_fn: Callable[..., str] = find_room_for_bssid,
+        update_check_fn: Callable[..., Optional[Dict[str, Any]]] = check_for_update,
+        update_apply_fn: Callable[..., Dict[str, Any]] = apply_update,
+        heartbeat_fn: Callable[..., Any] = send_active_heartbeat,
+        watcher_cls: Any = AttendanceWatcher,
+        enable_background_threads: bool = True,
+    ) -> None:
+        self.args = args
+        self._on_tray_status = on_tray_status
+        self._on_restore_window = on_restore_window
+        self._on_quit = on_quit
+        self._on_window_drag = on_window_drag
+
+        if checkin_runner is None:
+            from .app import _run_checkin_with_ap_refresh
+
+            checkin_runner = _run_checkin_with_ap_refresh
+        self._checkin_runner = checkin_runner
+        self._fetch_date_fn = fetch_date_fn or fetch_classes_for_date
+        self._load_creds = load_creds_fn
+        self._save_creds = save_creds_fn
+        self._list_accounts = list_accounts_fn
+        self._switch_account = switch_account_fn
+        self._remove_account = remove_account_fn
+        self._clear_creds = clear_creds_fn
+        self._load_prefs = load_prefs_fn
+        self._save_prefs = save_prefs_fn
+        self._wifi_info_fn = wifi_info_fn
+        self._hud_telemetry_fn = hud_telemetry_fn
+        self._check_ap_fn = check_ap_fn
+        self._report_ap_fn = report_ap_fn
+        self._find_room_fn = find_room_fn
+        self._update_check_fn = update_check_fn
+        self._update_apply_fn = update_apply_fn
+        self._heartbeat_fn = heartbeat_fn
+        self._watcher_cls = watcher_cls
+        self._enable_bg = enable_background_threads
+
+        self.hud_enabled = is_ap_hud_enabled(cli_flag=bool(getattr(args, "ap_hud", False)))
+        self._sync_on = not bool(getattr(args, "no_ap_sync", False))
+        self._stop_event = threading.Event()
+        self._cond = threading.Condition()
+        self._seq = 0
+
+        self._prefs: Dict[str, Any] = dict(self._load_prefs())
+        prefs_changed = False
+        if not self._prefs.get("watch_enabled", True):
+            self._prefs["watch_enabled"] = True
+            prefs_changed = True
+        if not self._prefs.get("sync_room_ap", True):
+            self._prefs["sync_room_ap"] = True
+            prefs_changed = True
+        if prefs_changed:
+            try:
+                self._save_prefs(self._prefs)
+            except Exception:
+                pass
+
+        self._session: Optional[Dict[str, Any]] = None
+        self._semester_id: Optional[str] = None
+        self._schedule_cache: Dict[str, Dict[str, Any]] = {}
+        self._last_today: Dict[str, Any] = {}
+        self._active_req_id = 0
+        self._watcher: Optional[Any] = None
+        self._bg_watch_cleaned = False
+        self._update_raw: Optional[Dict[str, Any]] = None
+
+        self._view: Dict[str, Any] = {
+            "screen": "loading",
+            "headline": "Starting XMUM Attendance…",
+            "detail": "",
+            "activeDay": "today",
+        }
+        self._wifi_chip: Dict[str, Any] = {
+            "state": "checking",
+            "label": "Campus Wi-Fi",
+            "detail": "",
+        }
+        self._hud_snap: Optional[Dict[str, Any]] = (
+            {
+                "kind": "neutral",
+                "headline": "Scanning live Wi-Fi AP…",
+                "detail": "Private AP monitor · live",
+                "showUnlock": False,
+            }
+            if self.hud_enabled
+            else None
+        )
+        self._update_view: Optional[Dict[str, Any]] = None
+
+    def _emit_locked(self) -> None:
+        self._seq += 1
+        self._cond.notify_all()
+
+    def _set_tray(self, text: str, symbol: str) -> None:
+        if self._on_tray_status is not None:
+            try:
+                self._on_tray_status(text, symbol)
+            except Exception:
+                pass
+
+    def get_state(self) -> Dict[str, Any]:
+        with self._cond:
+            try:
+                active_user, _ = self._load_creds()
+            except Exception:
+                active_user = ""
+            try:
+                saved = list(self._list_accounts())
+            except Exception:
+                saved = []
+            return {
+                "seq": self._seq,
+                "version": __version__,
+                "platform": sys.platform,
+                "hudEnabled": self.hud_enabled,
+                "prefs": {
+                    "refresh_wifi": bool(self._prefs.get("refresh_wifi", True)),
+                },
+                "activeUser": active_user,
+                "savedAccounts": saved,
+                "view": dict(self._view),
+                "wifiChip": dict(self._wifi_chip),
+                "hud": dict(self._hud_snap) if self._hud_snap is not None else None,
+                "update": dict(self._update_view) if self._update_view is not None else None,
+            }
+
+    def wait_for_change(self, last_seq: int, timeout: float = 20.0) -> Optional[Dict[str, Any]]:
+        with self._cond:
+            if self._seq == last_seq and not self._stop_event.is_set():
+                self._cond.wait(timeout=timeout)
+            if self._stop_event.is_set():
+                return None
+            if self._seq == last_seq:
+                return None
+        return self.get_state()
+
+    def _stop_watcher(self) -> None:
+        w = self._watcher
+        self._watcher = None
+        if w is not None:
+            try:
+                w.stop()
+            except Exception:
+                pass
+
+    def _start_watcher(self) -> None:
+        self._stop_watcher()
+        if not self._enable_bg or self._stop_event.is_set():
+            return
+        u, p = self._load_creds()
+        if not u or not p:
+            return
+
+        def on_open(newly_opened: List[Dict[str, Any]], all_classes: List[Dict[str, Any]]) -> None:
+            if newly_opened and not self._stop_event.is_set():
+                self._show_open_alert(newly_opened[0], all_classes)
+                if self._on_restore_window is not None:
+                    try:
+                        self._on_restore_window()
+                    except Exception:
+                        pass
+
+        try:
+            w = self._watcher_cls(u, p, on_open_classes=on_open, notify_fn=send_notification)
+            self._watcher = w
+            w.start()
+        except Exception:
+            pass
+
+    def _launch_ap_report(self, course: Dict[str, Any]) -> None:
+        room = str((course or {}).get("roomName") or "").strip()
+        if not room or not self._enable_bg:
+            return
+
+        def bg() -> None:
+            try:
+                self._report_ap_fn(room, self._wifi_info_fn(), sync_enabled=self._sync_on)
+            except Exception:
+                pass
+
+        threading.Thread(target=bg, daemon=True).start()
+
+    def _cleanup_legacy_bg_once(self) -> None:
+        if self._bg_watch_cleaned or not self._enable_bg:
+            return
+        self._bg_watch_cleaned = True
+        try:
+            if is_background_watch_installed():
+                threading.Thread(target=disable_background_watch, daemon=True).start()
+        except Exception:
+            pass
+
+    def start(self) -> None:
+        if getattr(self.args, "reset", False):
+            self._clear_creds()
+
+        if self._enable_bg:
+            threading.Thread(target=self._poll_updates_bg, daemon=True).start()
+            if self._sync_on:
+                threading.Thread(target=lambda: self._heartbeat_fn(sync_enabled=True), daemon=True).start()
+            threading.Thread(target=self._wifi_chip_loop, daemon=True).start()
+            if self.hud_enabled:
+                threading.Thread(target=self._hud_loop, daemon=True).start()
+            if sys.platform == "darwin" and getattr(sys, "frozen", False):
+                threading.Timer(0.6, request_macos_location_access).start()
+
+        u, p = self._load_creds()
+        if u and p:
+            self.start_checkin()
+        else:
+            self.show_login()
+
+    def shutdown(self) -> None:
+        self._stop_event.set()
+        self._stop_watcher()
+        with self._cond:
+            self._cond.notify_all()
+
+    def _poll_updates_bg(self) -> None:
+        try:
+            info = self._update_check_fn(current_version=__version__)
+        except Exception:
+            info = None
+        if not info or self._stop_event.is_set():
+            return
+        with self._cond:
+            self._update_raw = dict(info)
+            self._update_view = {
+                "version": str(info.get("latest_version") or info.get("tag") or ""),
+                "headline": "New update available — ready to install",
+                "note": str(info.get("preserves_login_note") or "Saved login & settings stay preserved."),
+                "state": "ready",
+                "error": "",
+            }
+            self._emit_locked()
+
+    def _wifi_chip_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                info = self._wifi_info_fn()
+            except Exception:
+                info = {}
+            self._apply_wifi_chip(info)
+            if self._stop_event.wait(8.0):
+                break
+
+    def _apply_wifi_chip(self, info: Dict[str, Any]) -> None:
+        ssid = str((info or {}).get("ssid") or "").strip()
+        low = ssid.lower()
+        on_campus = low in ("student", "student-5g") or low.startswith("student-") or low.startswith("student ")
+        bssid = str((info or {}).get("bssid") or "").strip().lower()
+        room_now = ""
+        if bssid and on_campus:
+            try:
+                room_now = self._find_room_fn(bssid, remote=self._sync_on)
+            except Exception:
+                room_now = ""
+        ap_tail = f" · {room_now}" if room_now else (f" · {bssid[-8:]}" if bssid and not info.get("redacted") else "")
+        if on_campus:
+            chip = {"state": "campus", "label": ssid + ap_tail, "detail": bssid}
+        elif ssid:
+            short = ssid[:16] + ("…" if len(ssid) > 16 else "")
+            chip = {"state": "other", "label": short + ap_tail, "detail": bssid}
+        else:
+            chip = {"state": "none", "label": "No Wi-Fi", "detail": ""}
+        with self._cond:
+            if chip != self._wifi_chip:
+                self._wifi_chip = chip
+                self._emit_locked()
+
+    def _hud_target_room(self) -> str:
+        with self._cond:
+            classes = list(self._last_today.get("classes") or [])
+            if not classes:
+                today_iso = get_kl_now()[0]
+                cached = self._schedule_cache.get(today_iso)
+                if isinstance(cached, dict):
+                    classes = list(cached.get("classes") or [])
+        for cls in select_open_classes(classes):
+            if cls.get("roomName"):
+                return str(cls["roomName"]).strip()
+        _, now_hhmm, _, _ = get_kl_now()
+        for cls in classes:
+            end_t = str(cls.get("endClassTime") or "")
+            if end_t and end_t >= now_hhmm and cls.get("roomName"):
+                return str(cls["roomName"]).strip()
+        for cls in classes:
+            if cls.get("roomName"):
+                return str(cls["roomName"]).strip()
+        return ""
+
+    def _hud_loop(self) -> None:
+        while not self._stop_event.is_set():
+            room = self._hud_target_room()
+            try:
+                snap = self._hud_telemetry_fn(room, sync_enabled=self._sync_on)
+            except Exception:
+                snap = None
+            if isinstance(snap, dict) and not self._stop_event.is_set():
+                next_hud = {
+                    "kind": str(snap.get("kind") or "neutral"),
+                    "headline": str(snap.get("headline") or "Live Wi-Fi telemetry"),
+                    "detail": str(snap.get("detail") or ""),
+                    "showUnlock": bool(snap.get("redacted")) and bool(snap.get("on_campus")) and (sys.platform == "darwin"),
+                }
+                with self._cond:
+                    if next_hud != self._hud_snap:
+                        self._hud_snap = next_hud
+                        self._emit_locked()
+            if self._stop_event.wait(3.0):
+                break
+
+    def show_login(
+        self,
+        *,
+        previous_user: str = "",
+        prefill_user: str = "",
+        focus_password: bool = False,
+        error: str = "",
+    ) -> None:
+        self._stop_watcher()
+        clean_prefill = str(prefill_user or "").strip().upper()
+        saved = list(self._list_accounts())
+        priority = clean_prefill or str(previous_user or "").strip().upper()
+        if priority and priority in saved:
+            saved = [priority] + [a for a in saved if a != priority]
+        with self._cond:
+            self._active_req_id += 1
+            self._session = None
+            self._semester_id = None
+            self._schedule_cache.clear()
+            self._last_today.clear()
+            self._view = {
+                "screen": "login",
+                "heading": "Update XMUM CAS Login" if clean_prefill else "Sign in with XMUM CAS",
+                "subtitle": (
+                    f"Enter updated credentials for {clean_prefill}."
+                    if clean_prefill
+                    else "Saved locally on this device."
+                ),
+                "prefillUser": clean_prefill,
+                "focusPassword": bool(focus_password),
+                "savedAccounts": saved,
+                "error": error,
+                "activeDay": "today",
+            }
+            self._emit_locked()
+
+    def _show_open_alert(self, course: Dict[str, Any], all_classes: Optional[List[Dict[str, Any]]] = None) -> None:
+        summary = _serialize_course_summary(course) or {}
+        room = summary.get("roomName") or "Campus"
+        with self._cond:
+            if all_classes is not None:
+                today_iso = get_kl_now()[0]
+                self._schedule_cache[today_iso] = {
+                    "date_iso": today_iso,
+                    "classes": list(all_classes),
+                    "semester_id": self._semester_id,
+                    "session": self._session,
+                }
+            self._view = {
+                "screen": "open_alert",
+                "activeDay": "today",
+                "course": summary,
+                "apStatus": "checking",
+                "apMessage": "Checking classroom Wi-Fi AP…",
+                "ctaLabel": "Refresh Wi-Fi & Check In" if self._prefs.get("refresh_wifi", True) else "Check In Now",
+            }
+            self._emit_locked()
+        code_lbl = course.get("courseCode") or course.get("courseName") or "Class"
+        self._set_tray(f"OPEN: {code_lbl} ({room})", "exclamationmark.circle.fill")
+
+        def check_ap_bg() -> None:
+            try:
+                res = self._check_ap_fn(str(room), sync_enabled=self._sync_on)
+            except Exception:
+                res = {}
+            with self._cond:
+                if self._view.get("screen") == "open_alert":
+                    self._view["apStatus"] = str(res.get("status") or "unknown")
+                    self._view["apMessage"] = str(res.get("message") or "")
+                    self._emit_locked()
+
+        if self._enable_bg:
+            threading.Thread(target=check_ap_bg, daemon=True).start()
+
+    def _show_error(
+        self,
+        headline: str,
+        msg: str,
+        *,
+        ask_pin: bool = False,
+        is_auth_error: bool = False,
+        auth_user: str = "",
+        cas_code: str = "",
+        target_setting_id: str = "",
+    ) -> None:
+        clean_user = str(auth_user or "").strip().upper()
+        clean_code = str(cas_code or "").strip().upper()
+        can_inline_pw = bool(clean_user) and clean_code not in ("NOUSER", "USERLOCK", "USERDISABLED")
+        with self._cond:
+            if is_auth_error:
+                self._last_today.clear()
+            self._view = {
+                "screen": "error",
+                "activeDay": "today",
+                "headline": headline,
+                "message": msg,
+                "askPin": bool(ask_pin),
+                "isAuthError": bool(is_auth_error),
+                "authUser": clean_user,
+                "casCode": clean_code,
+                "canInlinePw": can_inline_pw,
+                "targetSettingId": str(target_setting_id or ""),
+                "btnLabel": "Update Student ID & Password" if clean_code == "NOUSER" else "Update Credentials",
+            }
+            self._emit_locked()
+        self._set_tray(headline, "exclamationmark.triangle")
+        if is_auth_error:
+            self._stop_watcher()
+        else:
+            self._start_watcher()
+
+    def start_checkin(self, *, pin_code: str = "", target_setting_id: str = "") -> None:
+        from .app import _auth_error_headline, _is_pin_error
+
+        username, password = self._load_creds()
+        if not username or not password:
+            self.show_login()
+            return
+
+        do_refresh = (
+            (not bool(getattr(self.args, "no_wifi_refresh", False)))
+            and bool(self._prefs.get("refresh_wifi", True))
+            and not bool(pin_code)
+        )
+        no_wifi_switch = bool(getattr(self.args, "no_wifi_switch", False))
+        status_only = bool(getattr(self.args, "status", False))
+        init_status = (
+            "Refreshing campus Wi-Fi AP…"
+            if (do_refresh and not no_wifi_switch and not status_only)
+            else "Checking campus Wi-Fi…"
+        )
+
+        with self._cond:
+            self._active_req_id += 1
+            req_id = self._active_req_id
+            cur_session = self._session
+            cur_sem = self._semester_id
+            self._view = {
+                "screen": "loading",
+                "activeDay": "today",
+                "headline": init_status,
+                "detail": f"Account · {username}",
+            }
+            self._emit_locked()
+
+        def set_progress(*, headline: Optional[str] = None, detail: Optional[str] = None) -> None:
+            with self._cond:
+                if req_id != self._active_req_id or self._view.get("screen") != "loading":
+                    return
+                if headline is not None:
+                    self._view["headline"] = headline
+                if detail is not None:
+                    self._view["detail"] = detail
+                self._emit_locked()
+
+        def worker() -> None:
+            wifi: Dict[str, Any] = {}
+            try:
+                outcome, wifi = self._checkin_runner(
+                    username,
+                    password,
+                    code=pin_code or getattr(self.args, "code", "") or "",
+                    status_only=status_only,
+                    no_wifi_switch=no_wifi_switch,
+                    do_refresh=do_refresh,
+                    sync_on=self._sync_on,
+                    session=cur_session,
+                    semester_id=cur_sem,
+                    target_setting_id=target_setting_id or None,
+                    is_cancelled=lambda: (req_id != self._active_req_id) or self._stop_event.is_set(),
+                    on_status=lambda m: set_progress(headline=m),
+                    on_detail=lambda m: set_progress(detail=m),
+                    on_retry=lambda n: set_progress(headline=f"Waiting for network (retry {n})…"),
+                )
+                with self._cond:
+                    if outcome is None or req_id != self._active_req_id or self._stop_event.is_set():
+                        return
+                    self._session = outcome.get("session")
+                    self._semester_id = outcome.get("semester_id")
+                    date_iso = outcome.get("date_iso") or get_kl_now()[0]
+                    classes = list(outcome.get("classes") or [])
+                    self._schedule_cache[date_iso] = {
+                        "date_iso": date_iso,
+                        "classes": classes,
+                        "semester_id": self._semester_id,
+                        "session": self._session,
+                    }
+
+                st = outcome["status"]
+                if st == "signed_in":
+                    first = outcome["results"][0]
+                    today_view = {
+                        "screen": "today",
+                        "activeDay": "today",
+                        "kind": "signed_in",
+                        "headline": "Attendance Confirmed",
+                        "course": _serialize_course_summary(first),
+                        "classes": [_serialize_class(c, "today") for c in classes],
+                        "dateIso": date_iso,
+                        "username": username,
+                    }
+                    with self._cond:
+                        self._last_today = {"raw_classes": classes, "view": today_view, "classes": classes}
+                        self._view = dict(today_view)
+                        self._emit_locked()
+                    code_lbl = first.get("courseCode") or first.get("courseName") or "Class"
+                    self._set_tray(f"Signed in: {code_lbl}", "checkmark.circle.fill")
+                    self._launch_ap_report(first)
+                    self._start_watcher()
+                    self._cleanup_legacy_bg_once()
+                elif st == "already_signed_in":
+                    course = outcome["course"]
+                    today_view = {
+                        "screen": "today",
+                        "activeDay": "today",
+                        "kind": "already_signed_in",
+                        "headline": "Already Signed In",
+                        "course": _serialize_course_summary(course),
+                        "classes": [_serialize_class(c, "today") for c in classes],
+                        "dateIso": date_iso,
+                        "username": username,
+                    }
+                    with self._cond:
+                        self._last_today = {"raw_classes": classes, "view": today_view, "classes": classes}
+                        self._view = dict(today_view)
+                        self._emit_locked()
+                    code_lbl = course.get("courseCode") or course.get("courseName") or "Class"
+                    self._set_tray(f"Signed in: {code_lbl}", "checkmark.circle.fill")
+                    self._launch_ap_report(course)
+                    self._start_watcher()
+                    self._cleanup_legacy_bg_once()
+                elif st in ("none_open", "status_only"):
+                    headline = "No Open Attendance Right Now" if st == "none_open" else "Today's Classes"
+                    today_view = {
+                        "screen": "today",
+                        "activeDay": "today",
+                        "kind": st,
+                        "headline": headline,
+                        "course": None,
+                        "classes": [_serialize_class(c, "today") for c in classes],
+                        "dateIso": date_iso,
+                        "username": username,
+                    }
+                    with self._cond:
+                        self._last_today = {"raw_classes": classes, "view": today_view, "classes": classes}
+                        self._view = dict(today_view)
+                        self._emit_locked()
+                    open_cls = next(iter(select_open_classes(classes)), None)
+                    if open_cls:
+                        code_lbl = open_cls.get("courseCode") or open_cls.get("courseName") or "Class"
+                        room_lbl = open_cls.get("roomName") or "Campus"
+                        self._set_tray(f"OPEN: {code_lbl} ({room_lbl})", "exclamationmark.circle.fill")
+                    else:
+                        _, now_hhmm, _, _ = get_kl_now()
+                        nxt = next((c for c in classes if (c.get("startClassTime") or "") >= now_hhmm and not is_signed_in(c)), None)
+                        tray_txt = (
+                            f"Next: {nxt.get('courseCode') or 'Class'} at {nxt.get('startClassTime')}"
+                            if nxt
+                            else "No open attendance"
+                        )
+                        self._set_tray(tray_txt, "checkmark.circle")
+                    self._start_watcher()
+                    self._cleanup_legacy_bg_once()
+                else:
+                    msg = outcome.get("message") or "Ensure you are connected to Student / Student-5G Wi-Fi in class."
+                    self._show_error(
+                        "Sign-In Failed",
+                        msg,
+                        ask_pin=_is_pin_error(msg),
+                        target_setting_id=target_setting_id,
+                    )
+            except AuthError as exc:
+                with self._cond:
+                    if req_id != self._active_req_id:
+                        return
+                    self._session = None
+                self._show_error(
+                    _auth_error_headline(exc),
+                    str(exc),
+                    is_auth_error=True,
+                    auth_user=username,
+                    cas_code=getattr(exc, "cas_code", ""),
+                )
+            except Exception as exc:
+                with self._cond:
+                    if req_id != self._active_req_id:
+                        return
+                    self._session = None
+                err_msg = str(exc)
+                if wifi and not wifi.get("skipped") and not wifi.get("on_campus"):
+                    reason = wifi.get("error") or "Wi-Fi not connected to Student / Student-5G"
+                    err_msg = f"{reason}.\n\n{err_msg}"
+                self._show_error("Connection Error", err_msg)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def load_schedule_day(self, day_key: str, *, force_refresh: bool = False) -> None:
+        from .app import _auth_error_headline
+
+        key = day_key if day_key in ("yesterday", "today", "tomorrow") else "today"
+        if key == "today" and not force_refresh and self._last_today.get("view"):
+            with self._cond:
+                self._view = dict(self._last_today["view"])
+                self._emit_locked()
+            return
+
+        username, password = self._load_creds()
+        if not username or not password:
+            self.show_login()
+            return
+
+        today_iso, _, _, _ = get_kl_now()
+        delta = -1 if key == "yesterday" else (1 if key == "tomorrow" else 0)
+        target_iso = offset_date_iso(today_iso, delta)
+        pretty_date = _dt.date.fromisoformat(target_iso).strftime("%a, %b %d, %Y")
+
+        with self._cond:
+            cached = self._schedule_cache.get(target_iso)
+            if not force_refresh and cached is not None:
+                classes = list(cached.get("classes") or [])
+                self._view = {
+                    "screen": "schedule",
+                    "activeDay": key,
+                    "dayKey": key,
+                    "heading": f"{key.capitalize()}'s Schedule",
+                    "subtitle": f"{pretty_date} · {username}",
+                    "dateIso": target_iso,
+                    "loading": False,
+                    "classes": [_serialize_class(c, key) for c in classes],
+                }
+                self._emit_locked()
+                return
+
+            self._active_req_id += 1
+            req_id = self._active_req_id
+            cur_session = self._session
+            cur_sem = self._semester_id
+            self._view = {
+                "screen": "schedule",
+                "activeDay": key,
+                "dayKey": key,
+                "heading": f"Loading {key}'s classes…",
+                "subtitle": target_iso,
+                "dateIso": target_iso,
+                "loading": True,
+                "classes": [],
+            }
+            self._emit_locked()
+
+        def worker() -> None:
+            try:
+                res = self._fetch_date_fn(
+                    username,
+                    password,
+                    date_iso=target_iso,
+                    session=cur_session,
+                    semester_id=cur_sem,
+                )
+                with self._cond:
+                    if req_id != self._active_req_id or self._stop_event.is_set():
+                        return
+                    self._session = res.get("session")
+                    self._semester_id = res.get("semester_id")
+                    classes = list(res.get("classes") or [])
+                    self._schedule_cache[target_iso] = {
+                        "date_iso": target_iso,
+                        "classes": classes,
+                        "semester_id": self._semester_id,
+                        "session": self._session,
+                    }
+                    if key == "today":
+                        today_view = {
+                            "screen": "today",
+                            "activeDay": "today",
+                            "kind": "none_open",
+                            "headline": f"Today's Classes ({target_iso})",
+                            "course": None,
+                            "classes": [_serialize_class(c, "today") for c in classes],
+                            "dateIso": target_iso,
+                            "username": username,
+                        }
+                        if not self._last_today:
+                            self._last_today = {"raw_classes": classes, "view": today_view, "classes": classes}
+                        self._view = dict(self._last_today.get("view") or today_view)
+                    else:
+                        self._view = {
+                            "screen": "schedule",
+                            "activeDay": key,
+                            "dayKey": key,
+                            "heading": f"{key.capitalize()}'s Schedule",
+                            "subtitle": f"{pretty_date} · {username}",
+                            "dateIso": target_iso,
+                            "loading": False,
+                            "classes": [_serialize_class(c, key) for c in classes],
+                        }
+                    self._emit_locked()
+            except AuthError as exc:
+                with self._cond:
+                    if req_id != self._active_req_id:
+                        return
+                    self._session = None
+                self._show_error(
+                    _auth_error_headline(exc),
+                    str(exc),
+                    is_auth_error=True,
+                    auth_user=username,
+                    cas_code=getattr(exc, "cas_code", ""),
+                )
+            except Exception as exc:
+                with self._cond:
+                    if req_id != self._active_req_id:
+                        return
+                self._show_error("Schedule Error", str(exc))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def handle_action(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        action = str(payload.get("action") or "").strip()
+
+        if action == "checkin":
+            self.start_checkin(
+                pin_code=str(payload.get("pinCode") or "").strip(),
+                target_setting_id=str(payload.get("targetSettingId") or "").strip(),
+            )
+            return {"ok": True}
+
+        if action == "load_day":
+            self.load_schedule_day(
+                str(payload.get("dayKey") or "today"),
+                force_refresh=bool(payload.get("forceRefresh", False)),
+            )
+            return {"ok": True}
+
+        if action == "login_save":
+            u = str(payload.get("username") or "").strip().upper()
+            p = str(payload.get("password") or "")
+            if not u or not p:
+                with self._cond:
+                    if self._view.get("screen") == "login":
+                        self._view["error"] = "Both Student ID and password are required."
+                        self._emit_locked()
+                return {"ok": False, "error": "Both Student ID and password are required."}
+            self._save_creds(u, p)
+            self.start_checkin()
+            return {"ok": True}
+
+        if action == "update_password":
+            u = str(payload.get("username") or "").strip().upper()
+            p = str(payload.get("password") or "")
+            if not u or not p:
+                return {"ok": False, "error": "Enter your CAS password."}
+            self._save_creds(u, p)
+            with self._cond:
+                self._session = None
+                self._semester_id = None
+                self._schedule_cache.clear()
+                self._last_today.clear()
+            self.start_checkin()
+            return {"ok": True}
+
+        if action == "switch_account_open":
+            saved_u, _ = self._load_creds()
+            prefill = str(payload.get("prefillUser") or "").strip().upper()
+            focus_pw = bool(payload.get("focusPassword", False))
+            self.show_login(previous_user=saved_u, prefill_user=prefill, focus_password=focus_pw)
+            return {"ok": True}
+
+        if action == "use_saved_account":
+            acct = str(payload.get("username") or "").strip().upper()
+            if acct:
+                self._switch_account(acct)
+                self.start_checkin()
+                return {"ok": True}
+            return {"ok": False, "error": "Missing account"}
+
+        if action == "forget_account":
+            acct = str(payload.get("username") or "").strip().upper()
+            if acct:
+                self._remove_account(acct)
+                if not self._list_accounts():
+                    self._stop_watcher()
+                    if self._enable_bg and is_background_watch_installed():
+                        threading.Thread(target=disable_background_watch, daemon=True).start()
+                self.show_login()
+                return {"ok": True}
+            return {"ok": False, "error": "Missing account"}
+
+        if action == "set_pref":
+            key = str(payload.get("key") or "")
+            if key == "refresh_wifi":
+                with self._cond:
+                    self._prefs["refresh_wifi"] = bool(payload.get("value", True))
+                    self._save_prefs(self._prefs)
+                    self._emit_locked()
+                return {"ok": True}
+            return {"ok": False, "error": "Unsupported preference"}
+
+        if action == "apply_update":
+            with self._cond:
+                upd_info = dict(self._update_raw) if self._update_raw else None
+                if not upd_info or not self._update_view:
+                    return {"ok": False, "error": "No update available"}
+                self._update_view["state"] = "updating"
+                self._update_view["headline"] = "Downloading update…"
+                self._emit_locked()
+
+            def run_upd() -> None:
+                def on_prog(m: str) -> None:
+                    with self._cond:
+                        if self._update_view is not None:
+                            self._update_view["headline"] = str(m)
+                            self._emit_locked()
+
+                try:
+                    res = self._update_apply_fn(upd_info, on_progress=on_prog)
+                    status = str(res.get("status") or "")
+                    with self._cond:
+                        if self._update_view is not None:
+                            if status == "restarting":
+                                self._update_view["state"] = "restarting"
+                                self._update_view["headline"] = str(res.get("message") or "Restarting…")
+                            else:
+                                self._update_view["state"] = "done"
+                                self._update_view["headline"] = str(res.get("message") or "Update complete")
+                            self._emit_locked()
+                    if status == "restarting" and self._on_quit is not None:
+                        threading.Timer(0.25, self._on_quit).start()
+                except Exception as exc:
+                    with self._cond:
+                        if self._update_view is not None:
+                            self._update_view["state"] = "error"
+                            self._update_view["headline"] = f"Update error: {exc}"
+                            self._update_view["error"] = str(exc)
+                            self._emit_locked()
+
+            threading.Thread(target=run_upd, daemon=True).start()
+            return {"ok": True}
+
+        if action == "dismiss_update":
+            with self._cond:
+                self._update_view = None
+                self._emit_locked()
+            return {"ok": True}
+
+        if action == "request_location":
+            if sys.platform == "darwin":
+                threading.Thread(target=request_macos_location_access, daemon=True).start()
+            return {"ok": True}
+
+        if action == "window_drag":
+            if self._on_window_drag is not None:
+                try:
+                    self._on_window_drag()
+                except Exception:
+                    pass
+            return {"ok": True}
+
+        if action == "quit":
+            if self._on_quit is not None:
+                threading.Thread(target=self._on_quit, daemon=True).start()
+            return {"ok": True}
+
+        return {"ok": False, "error": f"Unknown action: {action}"}
+
+
+class _BridgeHTTPServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class DesktopBridgeServer:
+    """Loopback-only authenticated HTTP + SSE server serving desktop.html & /api/*."""
+
+    def __init__(self, controller: DesktopController, *, html_path: Optional[Path] = None) -> None:
+        self.controller = controller
+        self.token = secrets.token_urlsafe(24)
+        self._html_path = html_path or _resource_path("xmum_attendance/ui_assets/desktop.html")
+        self._icon_path = _resource_path("assets/icon-180.png")
+        if not self._icon_path.is_file():
+            self._icon_path = _resource_path("assets/icon.png")
+        self._server: Optional[_BridgeHTTPServer] = None
+        self._thread: Optional[threading.Thread] = None
+        self.port: int = 0
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/?token={urllib.parse.quote(self.token)}"
+
+    def start(self) -> str:
+        bridge = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def _check_token(self, query_token: str = "") -> bool:
+                hdr = str(self.headers.get("X-XMUM-Token") or "")
+                cand = hdr or query_token
+                return bool(cand) and hmac.compare_digest(cand, bridge.token)
+
+            def _send_bytes(self, status: int, content_type: str, body: bytes, extra_headers: Optional[Dict[str, str]] = None) -> None:
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header(
+                    "Content-Security-Policy",
+                    "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+                    "script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none';",
+                )
+                if extra_headers:
+                    for k, v in extra_headers.items():
+                        self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _send_json(self, status: int, obj: Any) -> None:
+                raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                self._send_bytes(status, "application/json; charset=utf-8", raw)
+
+            def do_GET(self) -> None:  # noqa: N802
+                parsed = urllib.parse.urlsplit(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
+                q_tok = (qs.get("token") or [""])[0]
+
+                if parsed.path == "/assets/icon.png":
+                    if bridge._icon_path.is_file():
+                        self._send_bytes(200, "image/png", bridge._icon_path.read_bytes())
+                    else:
+                        self._send_bytes(404, "text/plain", b"not found")
+                    return
+
+                if not self._check_token(q_tok):
+                    self._send_json(403, {"error": "forbidden"})
+                    return
+
+                if parsed.path in ("/", "/index.html"):
+                    html = bridge._html_path.read_text(encoding="utf-8")
+                    boot = json.dumps({"token": bridge.token, "initialState": bridge.controller.get_state()}, ensure_ascii=False)
+                    # Safe JSON-in-script escaping for '</'
+                    boot_safe = boot.replace("</", "<\\/")
+                    rendered = html.replace("__XMUM_BOOT_JSON__", boot_safe)
+                    self._send_bytes(200, "text/html; charset=utf-8", rendered.encode("utf-8"))
+                    return
+
+                if parsed.path == "/api/state":
+                    self._send_json(200, bridge.controller.get_state())
+                    return
+
+                if parsed.path == "/api/events":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    try:
+                        state = bridge.controller.get_state()
+                        last_seq = int(state.get("seq") or 0)
+                        first_chunk = f"data: {json.dumps(state, ensure_ascii=False)}\n\n".encode("utf-8")
+                        self.wfile.write(first_chunk)
+                        self.wfile.flush()
+                        while not bridge.controller._stop_event.is_set():
+                            nxt = bridge.controller.wait_for_change(last_seq, timeout=15.0)
+                            if bridge.controller._stop_event.is_set():
+                                break
+                            if nxt is None:
+                                self.wfile.write(b": keepalive\n\n")
+                                self.wfile.flush()
+                                continue
+                            last_seq = int(nxt.get("seq") or last_seq)
+                            chunk = f"data: {json.dumps(nxt, ensure_ascii=False)}\n\n".encode("utf-8")
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                    except Exception:
+                        pass
+                    return
+
+                self._send_json(404, {"error": "not_found"})
+
+            def do_POST(self) -> None:  # noqa: N802
+                parsed = urllib.parse.urlsplit(self.path)
+                if parsed.path != "/api/action":
+                    self._send_json(404, {"error": "not_found"})
+                    return
+                origin = str(self.headers.get("Origin") or "").strip()
+                expected_origin = f"http://127.0.0.1:{bridge.port}"
+                if origin and origin != expected_origin:
+                    self._send_json(403, {"error": "invalid_origin"})
+                    return
+                if not self._check_token():
+                    self._send_json(403, {"error": "forbidden"})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    length = 0
+                if length <= 0 or length > 16384:
+                    self._send_json(400, {"error": "invalid_payload_size"})
+                    return
+                try:
+                    body = json.loads(self.rfile.read(length).decode("utf-8"))
+                    if not isinstance(body, dict):
+                        raise ValueError("object required")
+                except Exception:
+                    self._send_json(400, {"error": "invalid_json"})
+                    return
+                res = bridge.controller.handle_action(body)
+                self._send_json(200 if res.get("ok") else 400, res)
+
+        srv = _BridgeHTTPServer(("127.0.0.1", 0), Handler)
+        self._server = srv
+        self.port = int(srv.server_address[1])
+        self._thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        self._thread.start()
+        return self.url
+
+    def stop(self) -> None:
+        self.controller.shutdown()
+        srv = self._server
+        self._server = None
+        if srv is not None:
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception:
+                pass

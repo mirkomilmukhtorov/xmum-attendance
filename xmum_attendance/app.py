@@ -3064,6 +3064,21 @@ def run_gui(args: argparse.Namespace) -> int:
     return 0
 
 
+def run_native_gui(args: argparse.Namespace) -> Optional[int]:
+    """Launch the 2x Retina native WebView GUI (WKWebView on macOS, WebView2 on Windows), or None to fall back to Tk."""
+    if getattr(args, "tk", False):
+        return None
+    if sys.platform == "darwin":
+        from .webview_macos import run_macos_webview
+
+        return run_macos_webview(args)
+    if sys.platform == "win32":
+        from .webview_windows import run_windows_webview
+
+        return run_windows_webview(args)
+    return None
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="1-click local XMUM classroom attendance check-in")
     parser.add_argument("--cli", action="store_true", help="Run in terminal mode without GUI")
@@ -3077,6 +3092,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--watch", action="store_true", help="Background runner: sleep until 10 min before class, auto sign-in, then stop")
     parser.add_argument("--install-runner", action="store_true", help="Register the background runner (macOS LaunchAgent / Windows Run key)")
     parser.add_argument("--uninstall-runner", action="store_true", help="Unregister and stop the background runner")
+    parser.add_argument("--tk", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--ap-hud", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
@@ -3088,6 +3104,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
     if args.cli or args.watch:
         return run_cli(args)
+
+    try:
+        native_rc = run_native_gui(args)
+        if native_rc is not None:
+            return native_rc
+    except Exception:
+        pass
 
     try:
         return run_gui(args)

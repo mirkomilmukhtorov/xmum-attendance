@@ -1,0 +1,1749 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>XMUM Attendance</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", system-ui, sans-serif;
+      --font-body: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+      --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+
+      /* Apple-Craft light grounds + XMUM Forest Emerald primary action */
+      --ground: #f5f5f7;
+      --surface: #ffffff;
+      --surface-alt: #f7f7fa;
+      --platter: #ececf0;
+      --hairline: rgba(0, 0, 0, 0.08);
+      --divider: rgba(0, 0, 0, 0.065);
+      --input-border: #d2d2d7;
+
+      --ink: #1d1d1f;
+      --muted: #5a5a5f;
+      --subtle: #6e6e73;
+      --placeholder: #7c7c82;
+
+      --action: #0f5c3a;
+      --action-hover: #0b472d;
+      --action-active: #083823;
+      --action-ring: rgba(15, 92, 58, 0.16);
+
+      --sec-bg: #ececf0;
+      --sec-hover: #e2e2e8;
+      --sec-active: #d6d6de;
+
+      --success-bg: #e8f5ee;
+      --success-border: #c3e4d1;
+      --success-fg: #0f5c3a;
+      --dot-online: #16a34a;
+
+      --warn-bg: #fef4e5;
+      --warn-border: #f3d296;
+      --warn-fg: #945200;
+
+      --danger-bg: #fdecec;
+      --danger-border: #f4bebe;
+      --danger-fg: #b91c1c;
+
+      --neutral-bg: #f1f1f5;
+      --neutral-fg: #545459;
+
+      /* Apple verified cubic curves (mirrors TezDori motion-tokens.ts) */
+      --ease-apple-out: cubic-bezier(0.33, 1, 0.68, 1);
+      --ease-apple-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+      --ease-apple-curtain: cubic-bezier(0.4, 0, 0.6, 1);
+
+      /* Layered transparent elevation (no zero-blur block shadows) */
+      --shadow-card:
+        0 0 0 1px rgba(0, 0, 0, 0.06),
+        0 2px 5px -1px rgba(0, 0, 0, 0.04),
+        0 10px 26px -12px rgba(0, 0, 0, 0.10);
+      --shadow-thumb:
+        0 1px 2px rgba(0, 0, 0, 0.08),
+        0 0 0 1px rgba(0, 0, 0, 0.04);
+      --shadow-btn-primary:
+        0 1px 2px rgba(15, 92, 58, 0.22),
+        inset 0 1px 0 rgba(255, 255, 255, 0.14);
+      --shadow-icon:
+        0 0 0 1px rgba(0, 0, 0, 0.07),
+        0 4px 12px -4px rgba(0, 0, 0, 0.14);
+      --shadow-modal:
+        0 0 0 1px rgba(0, 0, 0, 0.08),
+        0 24px 56px -12px rgba(0, 0, 0, 0.24);
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--ground);
+      color: var(--ink);
+      font-family: var(--font-body);
+      font-size: 14px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      text-rendering: optimizeLegibility;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    ::selection {
+      background: #d1f0e1;
+      color: #083823;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--action);
+      outline-offset: 2px;
+    }
+
+    button {
+      font-family: inherit;
+      cursor: pointer;
+      border: 0;
+      background: none;
+      padding: 0;
+      color: inherit;
+      touch-action: manipulation;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    input {
+      font-family: inherit;
+      caret-color: var(--action);
+    }
+
+    .app-shell {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      max-width: 600px;
+      margin: 0 auto;
+      padding: 0 22px 18px;
+    }
+
+    /* Seamless header & macOS traffic-light clearance */
+    .app-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 16px 0 12px;
+      flex-shrink: 0;
+    }
+
+    body[data-platform="darwin"] .app-header {
+      padding-top: 34px;
+    }
+
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .brand-icon {
+      width: 44px;
+      height: 44px;
+      border-radius: 11px;
+      background: var(--surface);
+      box-shadow: var(--shadow-icon);
+      display: grid;
+      place-items: center;
+      overflow: hidden;
+      flex-shrink: 0;
+    }
+
+    .brand-icon img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scale(1.26);
+      display: block;
+    }
+
+    .brand-text {
+      min-width: 0;
+    }
+
+    .brand-title {
+      margin: 0;
+      font-family: var(--font-display);
+      font-size: 18px;
+      font-weight: 700;
+      line-height: 1.18;
+      letter-spacing: -0.025em;
+      color: var(--ink);
+    }
+
+    .brand-meta {
+      margin: 1px 0 0;
+      font-size: 12px;
+      color: var(--subtle);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* Live Wi-Fi status pill */
+    .wifi-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      height: 30px;
+      padding: 0 12px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--hairline);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      max-width: 215px;
+      flex-shrink: 0;
+      transition: border-color 180ms var(--ease-apple-out), color 180ms var(--ease-apple-out), background-color 180ms var(--ease-apple-out);
+    }
+
+    .wifi-chip[data-state="campus"] {
+      border-color: var(--success-border);
+      color: var(--action);
+    }
+
+    .wifi-chip-label {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      background: var(--subtle);
+      flex-shrink: 0;
+      transition: background-color 200ms var(--ease-apple-out);
+    }
+
+    .wifi-chip[data-state="campus"] .status-dot { background: var(--dot-online); }
+    .wifi-chip[data-state="other"] .status-dot { background: var(--warn-fg); }
+    .wifi-chip[data-state="none"] .status-dot { background: #a1a1a6; }
+    .wifi-chip[data-state="checking"] .status-dot {
+      background: var(--subtle);
+      animation: dotPulse 1.8s var(--ease-apple-curtain) infinite;
+    }
+
+    @keyframes dotPulse {
+      0%, 100% { opacity: 0.35; }
+      50% { opacity: 1; }
+    }
+
+    /* Optional update banner & private AP HUD */
+    .top-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      margin-bottom: 10px;
+      flex-shrink: 0;
+    }
+
+    .top-stack:empty { display: none; margin-bottom: 0; }
+
+    .update-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px 10px 14px;
+      border-radius: 14px;
+      background: var(--success-bg);
+      border: 1px solid var(--success-border);
+      animation: bannerIn 240ms var(--ease-apple-out) both;
+    }
+
+    @keyframes bannerIn {
+      from { opacity: 0; transform: translateY(-6px) scale(0.985); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+
+    .update-copy { min-width: 0; }
+    .update-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--success-fg);
+      line-height: 1.3;
+    }
+    .update-note {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 1px;
+    }
+    .update-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .hud-bar {
+      padding: 10px 14px;
+      border-radius: 14px;
+      background: var(--surface);
+      border: 1px solid var(--hairline);
+      transition: background-color 180ms var(--ease-apple-out), border-color 180ms var(--ease-apple-out);
+    }
+
+    .hud-bar[data-kind="safe"] { background: var(--success-bg); border-color: var(--success-border); }
+    .hud-bar[data-kind="warn"] { background: var(--warn-bg); border-color: var(--warn-border); }
+    .hud-bar[data-kind="danger"] { background: var(--danger-bg); border-color: var(--danger-border); }
+
+    .hud-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .hud-left {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+
+    .hud-headline {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ink);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .hud-bar[data-kind="safe"] .hud-headline { color: var(--success-fg); }
+    .hud-bar[data-kind="warn"] .hud-headline { color: var(--warn-fg); }
+    .hud-bar[data-kind="danger"] .hud-headline { color: var(--danger-fg); }
+    .hud-bar[data-kind="safe"] .status-dot { background: var(--success-fg); }
+    .hud-bar[data-kind="warn"] .status-dot { background: var(--warn-fg); }
+    .hud-bar[data-kind="danger"] .status-dot { background: var(--danger-fg); }
+
+    .hud-detail {
+      font-size: 11.5px;
+      color: var(--muted);
+      margin-top: 2px;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+
+    /* Main Apple elevated sheet */
+    .main-card {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--surface);
+      border-radius: 20px;
+      box-shadow: var(--shadow-card);
+      padding: 18px 20px;
+      overflow: hidden;
+    }
+
+    /* Persistent sliding segmented control (matches TezDori 320ms Apple tabnav) */
+    .seg-control {
+      position: relative;
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      padding: 4px;
+      border-radius: 999px;
+      background: var(--platter);
+      margin-bottom: 16px;
+      flex-shrink: 0;
+      --tab-idx: 1;
+    }
+
+    .seg-control[hidden] { display: none; }
+
+    .seg-thumb {
+      position: absolute;
+      top: 4px;
+      left: 4px;
+      width: calc((100% - 8px) / 3);
+      height: calc(100% - 8px);
+      border-radius: 999px;
+      background: var(--surface);
+      box-shadow: var(--shadow-thumb);
+      transform: translate3d(calc(var(--tab-idx) * 100%), 0, 0);
+      transition: transform 300ms var(--ease-apple-out);
+      pointer-events: none;
+      will-change: transform;
+    }
+
+    .seg-btn {
+      position: relative;
+      z-index: 1;
+      height: 32px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--muted);
+      transition: color 180ms var(--ease-apple-out), transform 110ms var(--ease-apple-out);
+    }
+
+    .seg-btn[aria-selected="true"] {
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    .seg-btn:active {
+      transform: scale(0.97);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .seg-btn[aria-selected="false"]:hover {
+        color: var(--ink);
+      }
+    }
+
+    .card-body {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding-right: 2px;
+      scrollbar-width: thin;
+      scrollbar-color: rgba(0, 0, 0, 0.16) transparent;
+    }
+
+    .card-body::-webkit-scrollbar { width: 5px; }
+    .card-body::-webkit-scrollbar-thumb {
+      background: rgba(0, 0, 0, 0.16);
+      border-radius: 999px;
+    }
+
+    .view-stage {
+      animation: viewReveal 200ms var(--ease-apple-out) both;
+    }
+
+    @keyframes viewReveal {
+      from { opacity: 0; transform: translateY(5px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    /* Buttons (zero jagged edges, GPU-composited tactile press scale) */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      border-radius: 999px;
+      font-size: 13.5px;
+      font-weight: 600;
+      line-height: 1;
+      white-space: nowrap;
+      transition:
+        transform 130ms var(--ease-apple-out),
+        background-color 150ms var(--ease-apple-out),
+        border-color 150ms var(--ease-apple-out),
+        color 150ms var(--ease-apple-out),
+        box-shadow 150ms var(--ease-apple-out),
+        opacity 150ms var(--ease-apple-out);
+    }
+
+    .btn:active:not(:disabled) {
+      transform: scale(0.965);
+    }
+
+    .btn:disabled {
+      opacity: 0.52;
+      cursor: default;
+    }
+
+    .btn-primary {
+      background: var(--action);
+      color: #ffffff;
+      box-shadow: var(--shadow-btn-primary);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .btn-primary:hover:not(:disabled) {
+        background: var(--action-hover);
+      }
+    }
+
+    .btn-primary:active:not(:disabled) {
+      background: var(--action-active);
+    }
+
+    .btn-secondary {
+      background: var(--sec-bg);
+      color: var(--ink);
+      border: 1px solid rgba(0, 0, 0, 0.05);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .btn-secondary:hover:not(:disabled) {
+        background: var(--sec-hover);
+      }
+    }
+
+    .btn-secondary:active:not(:disabled) {
+      background: var(--sec-active);
+    }
+
+    .btn-ghost {
+      color: var(--muted);
+      padding: 6px 10px;
+      font-size: 12.5px;
+      font-weight: 500;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .btn-ghost:hover:not(:disabled) {
+        color: var(--ink);
+        background: rgba(0, 0, 0, 0.045);
+      }
+    }
+
+    .btn-danger-ghost {
+      background: var(--sec-bg);
+      color: var(--muted);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .btn-danger-ghost:hover:not(:disabled) {
+        background: var(--danger-bg);
+        color: var(--danger-fg);
+      }
+    }
+
+    .btn-lg { height: 42px; padding: 0 20px; width: 100%; font-size: 14px; }
+    .btn-md { height: 38px; padding: 0 18px; }
+    .btn-sm { height: 32px; padding: 0 14px; font-size: 12.5px; }
+
+    /* Focal confirmation banner + SVG checkmark stroke draw */
+    .status-banner {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 12px 14px;
+      border-radius: 14px;
+      background: var(--success-bg);
+      border: 1px solid var(--success-border);
+      margin-bottom: 16px;
+      animation: confirmIn 260ms var(--ease-apple-out) both;
+    }
+
+    @keyframes confirmIn {
+      from { opacity: 0; transform: scale(0.97) translateY(4px); }
+      to { opacity: 1; transform: scale(1) translateY(0); }
+    }
+
+    .badge-disc {
+      width: 40px;
+      height: 40px;
+      border-radius: 999px;
+      background: var(--surface);
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+      box-shadow: 0 1px 3px rgba(15, 92, 58, 0.12);
+    }
+
+    .badge-disc-lg {
+      width: 52px;
+      height: 52px;
+      border-radius: 999px;
+      display: grid;
+      place-items: center;
+      margin: 0 auto 10px;
+    }
+
+    .badge-disc-lg[data-kind="warn"] { background: var(--warn-bg); color: var(--warn-fg); }
+    .badge-disc-lg[data-kind="danger"] { background: var(--danger-bg); color: var(--danger-fg); }
+
+    .check-path {
+      stroke-dasharray: 34;
+      stroke-dashoffset: 34;
+      animation: checkDraw 360ms var(--ease-apple-out) 70ms forwards;
+    }
+
+    @keyframes checkDraw {
+      to { stroke-dashoffset: 0; }
+    }
+
+    .banner-title {
+      margin: 0;
+      font-family: var(--font-display);
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.018em;
+      color: var(--success-fg);
+    }
+
+    .banner-sub {
+      margin: 2px 0 0;
+      font-size: 12.5px;
+      color: var(--muted);
+      user-select: text;
+      -webkit-user-select: text;
+    }
+
+    /* Section heading */
+    .section-head {
+      margin: 0;
+      font-family: var(--font-display);
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+    }
+
+    .section-sub {
+      margin: 2px 0 12px;
+      font-size: 12.5px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .schedule-label {
+      margin: 0 0 6px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Class list rows with hairline dividers */
+    .class-list {
+      display: flex;
+      flex-direction: column;
+    }
+
+    .class-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 2px;
+      border-top: 1px solid var(--divider);
+      animation: rowIn 220ms var(--ease-apple-out) both;
+      animation-delay: calc(var(--row-i, 0) * 32ms);
+    }
+
+    .class-row:first-child { border-top: 0; padding-top: 6px; }
+
+    @keyframes rowIn {
+      from { opacity: 0; transform: translateY(4px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    .class-info { min-width: 0; }
+
+    .class-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--ink);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+
+    .class-meta {
+      margin-top: 2px;
+      font-size: 12.5px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      height: 26px;
+      padding: 0 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
+
+    .pill[data-tone="success"] { background: var(--success-bg); color: var(--success-fg); }
+    .pill[data-tone="warn"] { background: var(--warn-bg); color: var(--warn-fg); }
+    .pill[data-tone="neutral"] { background: var(--neutral-bg); color: var(--neutral-fg); }
+
+    .empty-state {
+      text-align: center;
+      padding: 40px 12px;
+      color: var(--muted);
+      font-size: 13.5px;
+    }
+
+    /* Loading state with smooth eased progress sweep */
+    .loading-center {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      min-height: 310px;
+      padding: 20px 12px;
+    }
+
+    .loading-title {
+      margin: 0 0 6px;
+      font-family: var(--font-display);
+      font-size: 17px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+    }
+
+    .loading-detail {
+      margin: 0 0 22px;
+      font-size: 13px;
+      color: var(--muted);
+      min-height: 19px;
+      max-width: 400px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .progress-track {
+      position: relative;
+      width: 280px;
+      height: 6px;
+      border-radius: 999px;
+      background: #e3ece7;
+      overflow: hidden;
+    }
+
+    .progress-fill {
+      position: absolute;
+      inset-block: 0;
+      width: 38%;
+      border-radius: 999px;
+      background: var(--action);
+      animation: progressSweep 1.35s var(--ease-apple-curtain) infinite;
+      will-change: transform;
+    }
+
+    @keyframes progressSweep {
+      0% { transform: translateX(-110%) scaleX(0.85); }
+      50% { transform: translateX(100%) scaleX(1.1); }
+      100% { transform: translateX(280%) scaleX(0.85); }
+    }
+
+    /* Open Attendance Alert screen */
+    .center-hero {
+      text-align: center;
+      padding: 8px 0 4px;
+    }
+
+    .open-course-card {
+      text-align: left;
+      padding: 14px 16px;
+      border-radius: 14px;
+      background: var(--surface-alt);
+      border: 1px solid var(--hairline);
+      margin: 14px 0 16px;
+    }
+
+    .open-course-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .open-course-title {
+      font-size: 14.5px;
+      font-weight: 700;
+      color: var(--ink);
+      line-height: 1.3;
+    }
+
+    .open-course-meta {
+      margin-top: 4px;
+      font-size: 12.5px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .open-ap-note {
+      margin-top: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--subtle);
+    }
+
+    .open-ap-note[data-status="matched"] { color: var(--success-fg); }
+    .open-ap-note[data-status="different_ap"] { color: var(--warn-fg); }
+
+    /* Error / Auth Error / PIN */
+    .error-heading {
+      margin: 0;
+      font-family: var(--font-display);
+      font-size: 17px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--danger-fg);
+    }
+
+    .error-account {
+      margin: 4px 0 0;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .error-msg {
+      margin: 6px auto 14px;
+      max-width: 420px;
+      font-size: 13px;
+      color: var(--muted);
+      white-space: pre-line;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+
+    .pin-row {
+      display: flex;
+      gap: 10px;
+      max-width: 320px;
+      margin: 4px auto 8px;
+    }
+
+    /* Form fields */
+    .field-group {
+      text-align: left;
+      margin-bottom: 12px;
+    }
+
+    .field-label {
+      display: block;
+      margin-bottom: 5px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .input-shell {
+      display: flex;
+      align-items: center;
+      height: 42px;
+      padding: 0 12px;
+      border-radius: 12px;
+      background: var(--surface);
+      border: 1px solid var(--input-border);
+      transition: border-color 160ms var(--ease-apple-out), box-shadow 160ms var(--ease-apple-out);
+    }
+
+    .input-shell:focus-within {
+      border-color: var(--action);
+      box-shadow: 0 0 0 3.5px var(--action-ring);
+    }
+
+    .input-shell input {
+      flex: 1;
+      min-width: 0;
+      border: 0;
+      outline: 2px solid transparent;
+      background: transparent;
+      font-size: 14px;
+      color: var(--ink);
+    }
+
+    .input-shell input::placeholder {
+      color: var(--placeholder);
+    }
+
+    .reveal-btn {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--action);
+      padding: 4px 6px;
+      border-radius: 6px;
+      transition: background-color 140ms var(--ease-apple-out);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .reveal-btn:hover { background: var(--success-bg); }
+    }
+
+    .form-error {
+      min-height: 18px;
+      margin: 2px 0 8px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--danger-fg);
+      text-align: left;
+    }
+
+    /* Saved accounts list */
+    .saved-section {
+      margin-top: 16px;
+      padding-top: 12px;
+      border-top: 1px solid var(--divider);
+      text-align: left;
+    }
+
+    .saved-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 8px;
+    }
+
+    .saved-use {
+      flex: 1;
+      justify-content: flex-start;
+      padding: 0 14px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Bottom controls (iOS toggle switch + action footer) */
+    .controls-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 2px 0;
+      flex-shrink: 0;
+    }
+
+    .controls-row[hidden] { display: none; }
+
+    .switch-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      padding: 4px 0;
+      cursor: pointer;
+    }
+
+    .switch-track {
+      position: relative;
+      width: 40px;
+      height: 24px;
+      border-radius: 999px;
+      background: #d1d1d6;
+      transition: background-color 200ms var(--ease-apple-out);
+      flex-shrink: 0;
+    }
+
+    .switch-wrap[aria-checked="true"] .switch-track {
+      background: var(--action);
+    }
+
+    .switch-knob {
+      position: absolute;
+      top: 3px;
+      left: 3px;
+      width: 18px;
+      height: 18px;
+      border-radius: 999px;
+      background: #ffffff;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
+      transform: translate3d(0, 0, 0);
+      transition: transform 220ms var(--ease-apple-out), width 140ms var(--ease-apple-out);
+      will-change: transform;
+    }
+
+    .switch-wrap[aria-checked="true"] .switch-knob {
+      transform: translate3d(16px, 0, 0);
+    }
+
+    .switch-wrap:active .switch-knob {
+      width: 21px;
+    }
+
+    .switch-wrap[aria-checked="true"]:active .switch-knob {
+      transform: translate3d(13px, 0, 0);
+    }
+
+    .switch-label {
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--ink);
+    }
+
+    .footer-bar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding-top: 10px;
+      flex-shrink: 0;
+    }
+
+    .footer-bar[hidden] { display: none; }
+
+    .footer-spacer { flex: 1; }
+
+    /* Confirmation sheet modal */
+    .modal-scrim {
+      position: fixed;
+      inset: 0;
+      z-index: 40;
+      display: grid;
+      place-items: center;
+      padding: 20px;
+      background: rgba(29, 29, 31, 0.28);
+      backdrop-filter: blur(6px);
+      -webkit-backdrop-filter: blur(6px);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 180ms var(--ease-apple-out);
+    }
+
+    .modal-scrim.open {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .modal-dialog {
+      width: 100%;
+      max-width: 340px;
+      padding: 20px;
+      border-radius: 18px;
+      background: var(--surface);
+      box-shadow: var(--shadow-modal);
+      transform: scale(0.95) translateY(6px);
+      transition: transform 220ms var(--ease-apple-out);
+    }
+
+    .modal-scrim.open .modal-dialog {
+      transform: scale(1) translateY(0);
+    }
+
+    .modal-title {
+      margin: 0 0 6px;
+      font-family: var(--font-display);
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+    }
+
+    .modal-body {
+      margin: 0 0 18px;
+      font-size: 13px;
+      color: var(--muted);
+      line-height: 1.48;
+    }
+
+    .modal-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+
+    /* Subtle copy toast */
+    .copy-toast {
+      position: fixed;
+      left: 50%;
+      bottom: 18px;
+      z-index: 50;
+      padding: 7px 14px;
+      border-radius: 999px;
+      background: rgba(29, 29, 31, 0.90);
+      color: #ffffff;
+      font-size: 12px;
+      font-weight: 600;
+      pointer-events: none;
+      opacity: 0;
+      transform: translate(-50%, 6px) scale(0.96);
+      transition: opacity 160ms var(--ease-apple-out), transform 180ms var(--ease-apple-out);
+    }
+
+    .copy-toast.show {
+      opacity: 1;
+      transform: translate(-50%, 0) scale(1);
+    }
+
+    @media (max-width: 480px) {
+      .seg-btn { min-height: 44px; }
+      .btn-sm, .btn-md { min-height: 44px; }
+      .switch-wrap { min-height: 44px; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+      }
+      .seg-thumb, .switch-knob, .btn, .modal-dialog, .copy-toast {
+        transition-duration: 120ms !important;
+      }
+      .btn:active:not(:disabled), .seg-btn:active {
+        transform: none !important;
+      }
+      .check-path {
+        stroke-dashoffset: 0 !important;
+      }
+      .progress-fill {
+        width: 100%;
+        opacity: 0.45;
+        transform: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="app-shell">
+    <header class="app-header" id="app-header">
+      <div class="brand-group">
+        <div class="brand-icon">
+          <img src="/assets/icon.png" alt="XMUM Attendance logo" width="44" height="44" />
+        </div>
+        <div class="brand-text">
+          <h1 class="brand-title">XMUM Attendance</h1>
+          <p class="brand-meta" id="brand-meta">v1.9.1</p>
+        </div>
+      </div>
+      <div class="wifi-chip" id="wifi-chip" data-state="checking" role="status" aria-live="polite">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span class="wifi-chip-label" id="wifi-chip-label">Campus Wi-Fi</span>
+      </div>
+    </header>
+
+    <div class="top-stack" id="top-stack"></div>
+
+    <section class="main-card" aria-label="Attendance">
+      <div class="seg-control" id="seg-control" role="tablist" aria-label="Schedule day" hidden>
+        <div class="seg-thumb" aria-hidden="true"></div>
+        <button type="button" class="seg-btn" role="tab" data-day="yesterday" aria-selected="false">Yesterday</button>
+        <button type="button" class="seg-btn" role="tab" data-day="today" aria-selected="true">Today</button>
+        <button type="button" class="seg-btn" role="tab" data-day="tomorrow" aria-selected="false">Tomorrow</button>
+      </div>
+      <div class="card-body" id="card-body"></div>
+    </section>
+
+    <div class="controls-row" id="controls-row" hidden>
+      <button type="button" class="switch-wrap" id="refresh-switch" role="switch" aria-checked="true">
+        <span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span>
+        <span class="switch-label">Refresh Wi-Fi</span>
+      </button>
+    </div>
+
+    <footer class="footer-bar" id="footer-bar" hidden>
+      <button type="button" class="btn btn-primary btn-md" id="btn-check-again">Check again</button>
+      <button type="button" class="btn btn-secondary btn-md" id="btn-switch-account">Switch account</button>
+      <span class="footer-spacer" aria-hidden="true"></span>
+      <button type="button" class="btn btn-secondary btn-md" id="btn-close">Close</button>
+    </footer>
+  </main>
+
+  <div class="modal-scrim" id="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" aria-hidden="true">
+    <div class="modal-dialog">
+      <h2 class="modal-title" id="modal-title"></h2>
+      <p class="modal-body" id="modal-body"></p>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-secondary btn-sm" id="modal-cancel">Cancel</button>
+        <button type="button" class="btn btn-primary btn-sm" id="modal-confirm">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="copy-toast" id="copy-toast" role="status" aria-live="polite">Copied</div>
+
+  <script>
+    (function () {
+      const BOOT = __XMUM_BOOT_JSON__;
+      const TOKEN = BOOT.token || "";
+      let state = BOOT.initialState || {};
+      let lastScreenSig = "";
+      let modalResolve = null;
+      let toastTimer = null;
+
+      const elHeader = document.getElementById("app-header");
+      const elBrandMeta = document.getElementById("brand-meta");
+      const elWifiChip = document.getElementById("wifi-chip");
+      const elWifiLabel = document.getElementById("wifi-chip-label");
+      const elTopStack = document.getElementById("top-stack");
+      const elSeg = document.getElementById("seg-control");
+      const elSegBtns = Array.from(elSeg.querySelectorAll(".seg-btn"));
+      const elCardBody = document.getElementById("card-body");
+      const elControls = document.getElementById("controls-row");
+      const elSwitch = document.getElementById("refresh-switch");
+      const elFooter = document.getElementById("footer-bar");
+      const elCheckAgain = document.getElementById("btn-check-again");
+      const elSwitchAcct = document.getElementById("btn-switch-account");
+      const elClose = document.getElementById("btn-close");
+      const elModal = document.getElementById("confirm-modal");
+      const elModalTitle = document.getElementById("modal-title");
+      const elModalBody = document.getElementById("modal-body");
+      const elModalCancel = document.getElementById("modal-cancel");
+      const elModalConfirm = document.getElementById("modal-confirm");
+      const elToast = document.getElementById("copy-toast");
+
+      const DAY_INDEX = { yesterday: 0, today: 1, tomorrow: 2 };
+
+      function esc(val) {
+        return String(val == null ? "" : val)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      }
+
+      async function sendAction(action, extra) {
+        const body = Object.assign({ action: action }, extra || {});
+        const resp = await fetch("/api/action", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-XMUM-Token": TOKEN,
+          },
+          body: JSON.stringify(body),
+        });
+        return resp.json().catch(() => ({ ok: false }));
+      }
+
+      function showToast(msg) {
+        elToast.textContent = msg || "Copied";
+        elToast.classList.add("show");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => elToast.classList.remove("show"), 1300);
+      }
+
+      function confirmSheet(title, body, confirmLabel) {
+        elModalTitle.textContent = title;
+        elModalBody.textContent = body;
+        elModalConfirm.textContent = confirmLabel || "Continue";
+        elModal.setAttribute("aria-hidden", "false");
+        elModal.classList.add("open");
+        setTimeout(() => elModalConfirm.focus(), 40);
+        return new Promise((resolve) => {
+          modalResolve = resolve;
+        });
+      }
+
+      function closeModal(result) {
+        if (!elModal.classList.contains("open")) return;
+        elModal.classList.remove("open");
+        elModal.setAttribute("aria-hidden", "true");
+        const fn = modalResolve;
+        modalResolve = null;
+        if (fn) fn(Boolean(result));
+      }
+
+      elModalCancel.addEventListener("click", () => closeModal(false));
+      elModalConfirm.addEventListener("click", () => closeModal(true));
+      elModal.addEventListener("click", (e) => {
+        if (e.target === elModal) closeModal(false);
+      });
+
+      /* Native macOS window drag when pressing empty header space */
+      elHeader.addEventListener("mousedown", (e) => {
+        if (e.button !== 0) return;
+        if (e.target.closest("button, input, a")) return;
+        if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.xmum) {
+          try {
+            window.webkit.messageHandlers.xmum.postMessage({ action: "drag" });
+          } catch {}
+        }
+      });
+
+      /* Persistent segmented tab interactions */
+      elSegBtns.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const key = btn.getAttribute("data-day") || "today";
+          const prevDay = (state.view && state.view.activeDay) || "today";
+          updateSegmented(key);
+          sendAction("load_day", { dayKey: key, forceRefresh: key === "today" && prevDay !== "today" });
+        });
+      });
+
+      function updateSegmented(activeDay) {
+        const idx = DAY_INDEX[activeDay] != null ? DAY_INDEX[activeDay] : 1;
+        elSeg.style.setProperty("--tab-idx", String(idx));
+        elSegBtns.forEach((btn) => {
+          btn.setAttribute("aria-selected", btn.getAttribute("data-day") === activeDay ? "true" : "false");
+        });
+      }
+
+      elSwitch.addEventListener("click", () => {
+        const cur = Boolean(state.prefs && state.prefs.refresh_wifi);
+        const next = !cur;
+        elSwitch.setAttribute("aria-checked", next ? "true" : "false");
+        if (state.prefs) state.prefs.refresh_wifi = next;
+        sendAction("set_pref", { key: "refresh_wifi", value: next });
+      });
+
+      elCheckAgain.addEventListener("click", () => sendAction("checkin"));
+
+      elSwitchAcct.addEventListener("click", async () => {
+        const v = state.view || {};
+        const isAuthErr = v.screen === "error" && v.isAuthError;
+        if (state.activeUser && !isAuthErr) {
+          const ok = await confirmSheet(
+            "Switch account",
+            `Switch away from ${state.activeUser}? ${state.activeUser} stays saved so you can switch back anytime.`,
+            "Switch"
+          );
+          if (!ok) return;
+        }
+        sendAction("switch_account_open", {
+          prefillUser: isAuthErr ? (v.authUser || "") : "",
+          focusPassword: isAuthErr,
+        });
+      });
+
+      elClose.addEventListener("click", () => sendAction("quit"));
+
+      /* Right-click copy on selectable text */
+      document.addEventListener("contextmenu", (e) => {
+        const target = e.target.closest(".class-title, .class-meta, .banner-sub, .error-msg, .hud-detail");
+        if (!target) return;
+        const txt = (target.textContent || "").trim();
+        if (!txt) return;
+        e.preventDefault();
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(txt).then(() => showToast("Copied")).catch(() => {});
+        }
+      });
+
+      /* Keyboard shortcuts matching macOS & Windows HIG */
+      document.addEventListener("keydown", (e) => {
+        if (elModal.classList.contains("open")) {
+          if (e.key === "Escape") { e.preventDefault(); closeModal(false); }
+          if (e.key === "Enter") { e.preventDefault(); closeModal(true); }
+          return;
+        }
+        const mod = state.platform === "darwin" ? e.metaKey : e.ctrlKey;
+        if (!mod) return;
+        const k = e.key.toLowerCase();
+        if (k === "r") { e.preventDefault(); sendAction("checkin"); }
+        else if (k === "1") { e.preventDefault(); sendAction("load_day", { dayKey: "yesterday" }); }
+        else if (k === "2") { e.preventDefault(); sendAction("load_day", { dayKey: "today" }); }
+        else if (k === "3") { e.preventDefault(); sendAction("load_day", { dayKey: "tomorrow" }); }
+        else if (k === ",") { e.preventDefault(); elSwitchAcct.click(); }
+        else if (k === "w" || (state.platform === "darwin" && k === "q")) {
+          e.preventDefault();
+          sendAction("quit");
+        }
+      });
+
+      function svgCheck() {
+        return `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="check-path" d="M5 13l4.2 4.2L19 7.5"/></svg>`;
+      }
+
+      function svgWarn() {
+        return `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="12.5"/><circle cx="12" cy="16" r="0.8" fill="currentColor"/></svg>`;
+      }
+
+      function svgError() {
+        return `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="7.8" x2="12" y2="13"/><circle cx="12" cy="16.4" r="0.8" fill="currentColor"/></svg>`;
+      }
+
+      function renderClassesHtml(classes, dayKey) {
+        if (!classes || classes.length === 0) {
+          const msg = dayKey === "today" ? "No classes scheduled today." : `No classes scheduled for ${dayKey}.`;
+          return `<div class="empty-state">${esc(msg)}</div>`;
+        }
+        return `<div class="class-list">${classes.map((c, i) => `
+          <div class="class-row" style="--row-i:${Math.min(i, 4)}">
+            <div class="class-info">
+              <div class="class-title" title="${esc(c.title)}">${esc(c.title)}</div>
+              <div class="class-meta">${esc(c.timeRange)} · ${esc(c.roomLabel)}</div>
+            </div>
+            ${c.canCheckin
+              ? `<button type="button" class="btn btn-primary btn-sm" data-row-checkin="${esc(c.settingId)}">Check in</button>`
+              : `<span class="pill" data-tone="${esc(c.badgeTone)}">${esc(c.badge)}</span>`
+            }
+          </div>
+        `).join("")}</div>`;
+      }
+
+      function renderTopStack(nextState) {
+        let html = "";
+        const upd = nextState.update;
+        if (upd) {
+          const busy = upd.state === "updating" || upd.state === "restarting";
+          const btnTxt = busy ? "Updating…" : (upd.state === "done" ? "Done" : (upd.state === "error" ? "Retry" : "Update now"));
+          html += `
+            <div class="update-banner">
+              <div class="update-copy">
+                <div class="update-title">${esc(upd.headline)}</div>
+                <div class="update-note">${esc(upd.note)}</div>
+              </div>
+              <div class="update-actions">
+                <button type="button" class="btn btn-ghost" id="btn-upd-dismiss" ${busy ? "disabled" : ""}>Later</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btn-upd-apply" ${busy || upd.state === "done" ? "disabled" : ""}>${esc(btnTxt)}</button>
+              </div>
+            </div>`;
+        }
+        const hud = nextState.hud;
+        if (nextState.hudEnabled && hud) {
+          html += `
+            <div class="hud-bar" data-kind="${esc(hud.kind || "neutral")}">
+              <div class="hud-head">
+                <div class="hud-left">
+                  <span class="status-dot" aria-hidden="true"></span>
+                  <span class="hud-headline">${esc(hud.headline)}</span>
+                </div>
+                ${hud.showUnlock ? `<button type="button" class="reveal-btn" id="btn-hud-unlock">Unlock BSSID</button>` : ""}
+              </div>
+              <div class="hud-detail">${esc(hud.detail)}</div>
+            </div>`;
+        }
+        elTopStack.innerHTML = html;
+        const btnApply = document.getElementById("btn-upd-apply");
+        if (btnApply) btnApply.addEventListener("click", () => sendAction("apply_update"));
+        const btnDismiss = document.getElementById("btn-upd-dismiss");
+        if (btnDismiss) btnDismiss.addEventListener("click", () => sendAction("dismiss_update"));
+        const btnUnlock = document.getElementById("btn-hud-unlock");
+        if (btnUnlock) btnUnlock.addEventListener("click", () => sendAction("request_location"));
+      }
+
+      function wirePasswordToggles(container) {
+        container.querySelectorAll("[data-toggle-pw]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const id = btn.getAttribute("data-toggle-pw");
+            const inp = document.getElementById(id);
+            if (!inp) return;
+            const show = inp.type === "password";
+            inp.type = show ? "text" : "password";
+            btn.textContent = show ? "Hide" : "Show";
+            inp.focus();
+          });
+        });
+      }
+
+      function renderView(nextState) {
+        const v = nextState.view || {};
+        const screen = v.screen || "loading";
+        const showTabs = screen === "today" || screen === "schedule" || screen === "open_alert" || screen === "error";
+        const showFooter = screen !== "loading" && screen !== "login";
+
+        elSeg.hidden = !showTabs;
+        if (showTabs) updateSegmented(v.activeDay || "today");
+
+        elControls.hidden = !showFooter;
+        elFooter.hidden = !showFooter;
+        if (showFooter) {
+          const primaryCheck = !(screen === "error" && v.isAuthError);
+          elCheckAgain.className = primaryCheck ? "btn btn-primary btn-md" : "btn btn-secondary btn-md";
+          elSwitch.setAttribute("aria-checked", (nextState.prefs && nextState.prefs.refresh_wifi) ? "true" : "false");
+        }
+
+        /* Fast in-place progress text update without re-triggering entrance animation */
+        if (screen === "loading" && lastScreenSig === "loading") {
+          const lt = document.getElementById("loading-title");
+          const ld = document.getElementById("loading-detail");
+          if (lt && ld) {
+            lt.textContent = v.headline || "Checking attendance…";
+            ld.textContent = v.detail || "";
+            return;
+          }
+        }
+
+        /* Preserve live form inputs on login/auth-error if only wifi chip or HUD updated */
+        const sig = JSON.stringify({
+          screen: screen,
+          kind: v.kind,
+          day: v.activeDay,
+          loading: v.loading,
+          headline: v.headline,
+          dateIso: v.dateIso,
+          apStatus: v.apStatus,
+          apMessage: v.apMessage,
+          error: v.error,
+          classesLen: (v.classes || []).length,
+          classesKey: (v.classes || []).map((c) => `${c.settingId}:${c.badge}`).join("|"),
+          savedKey: (v.savedAccounts || []).join(","),
+          prefill: v.prefillUser,
+        });
+        if (sig === lastScreenSig) return;
+        lastScreenSig = sig;
+
+        if (screen === "loading") {
+          elCardBody.innerHTML = `
+            <div class="view-stage loading-center">
+              <h2 class="loading-title" id="loading-title">${esc(v.headline || "Checking campus Wi-Fi…")}</h2>
+              <p class="loading-detail" id="loading-detail">${esc(v.detail || "")}</p>
+              <div class="progress-track" role="progressbar" aria-label="Check-in in progress">
+                <div class="progress-fill"></div>
+              </div>
+            </div>`;
+          return;
+        }
+
+        if (screen === "today") {
+          const isOk = v.kind === "signed_in" || v.kind === "already_signed_in";
+          const c = v.course || {};
+          let body = `<div class="view-stage">`;
+          if (isOk) {
+            body += `
+              <div class="status-banner" role="status">
+                <div class="badge-disc" style="color:var(--success-fg)">${svgCheck()}</div>
+                <div style="min-width:0">
+                  <h2 class="banner-title">${esc(v.headline)}</h2>
+                  <p class="banner-sub">${esc(c.title || "Classroom Session")} · ${esc(c.roomLabel || "Campus")}</p>
+                </div>
+              </div>
+              <p class="schedule-label">Today's schedule · ${esc(v.username || "")}</p>`;
+          } else {
+            body += `
+              <h2 class="section-head">${esc(v.headline || "No Open Attendance Right Now")}</h2>
+              <p class="section-sub">Today's schedule (${esc(v.dateIso || "")}) · ${esc(v.username || "")}</p>`;
+          }
+          body += renderClassesHtml(v.classes || [], "today") + `</div>`;
+          elCardBody.innerHTML = body;
+          elCardBody.querySelectorAll("[data-row-checkin]").forEach((btn) => {
+            btn.addEventListener("click", () => {
+              sendAction("checkin", { targetSettingId: btn.getAttribute("data-row-checkin") || "" });
+            });
+          });
+          return;
+        }
+
+        if (screen === "schedule") {
+          if (v.loading) {
+            elCardBody.innerHTML = `
+              <div class="view-stage loading-center" style="min-height:260px">
+                <h2 class="loading-title">${esc(v.heading || "Loading schedule…")}</h2>
+                <p class="loading-detail">${esc(v.subtitle || "")}</p>
+                <div class="progress-track"><div class="progress-fill"></div></div>
+              </div>`;
+            return;
+          }
+          elCardBody.innerHTML = `
+            <div class="view-stage">
+              <h2 class="section-head">${esc(v.heading)}</h2>
+              <p class="section-sub">${esc(v.subtitle)}</p>
+              ${renderClassesHtml(v.classes || [], v.dayKey || "today")}
+            </div>`;
+          return;
+        }
+
+        if (screen === "open_alert") {
+          const c = v.course || {};
+          elCardBody.innerHTML = `
+            <div class="view-stage center-hero">
+              <div class="badge-disc-lg" data-kind="warn">${svgWarn()}</div>
+              <h2 class="section-head" style="color:var(--warn-fg)">Attendance open now</h2>
+              <p class="section-sub" style="margin-bottom:0">Check in once you are seated inside the classroom.</p>
+              <div class="open-course-card">
+                <div class="open-course-top">
+                  <div class="open-course-title">${esc(c.title || "Classroom Session")}</div>
+                  <span class="pill" data-tone="warn">Open</span>
+                </div>
+                <div class="open-course-meta">${esc(c.roomLabel || "Campus")}${c.timeRange ? " · " + esc(c.timeRange) : ""}</div>
+                <div class="open-ap-note" data-status="${esc(v.apStatus || "checking")}">${esc(v.apMessage || "")}</div>
+              </div>
+              <button type="button" class="btn btn-primary btn-lg" id="btn-open-checkin">${esc(v.ctaLabel || "Check in now")}</button>
+            </div>`;
+          const btn = document.getElementById("btn-open-checkin");
+          if (btn) btn.addEventListener("click", () => sendAction("checkin", { targetSettingId: c.settingId || "" }));
+          return;
+        }
+
+        if (screen === "error") {
+          let extra = "";
+          if (v.askPin) {
+            extra += `
+              <form class="pin-row" id="pin-form">
+                <div class="input-shell" style="flex:1;height:38px">
+                  <input id="pin-input" type="text" placeholder="Enter PIN" autocomplete="off" />
+                </div>
+                <button type="submit" class="btn btn-primary btn-md">Submit</button>
+              </form>`;
+          }
+          if (v.isAuthError) {
+            if (v.canInlinePw) {
+              extra += `
+                <form id="inline-pw-form" style="margin-top:8px">
+                  <div class="field-group" style="margin-bottom:6px">
+                    <label class="field-label" for="inline-pw">New CAS password for ${esc(v.authUser)}</label>
+                    <div class="input-shell">
+                      <input id="inline-pw" type="password" placeholder="Enter updated CAS password" autocomplete="current-password" />
+                      <button type="button" class="reveal-btn" data-toggle-pw="inline-pw">Show</button>
+                    </div>
+                  </div>
+                  <div class="form-error" id="inline-pw-err"></div>
+                  <button type="submit" class="btn btn-primary btn-lg" style="margin-bottom:8px">Update password & retry</button>
+                  <button type="button" class="btn btn-secondary btn-lg" style="height:36px;font-size:13px" id="btn-edit-acct">Edit Student ID / manage accounts</button>
+                </form>`;
+            } else {
+              extra += `<button type="button" class="btn btn-primary btn-lg" id="btn-update-creds">${esc(v.btnLabel || "Update credentials")}</button>`;
+            }
+          }
+          elCardBody.innerHTML = `
+            <div class="view-stage center-hero">
+              <div class="badge-disc-lg" data-kind="danger">${svgError()}</div>
+              <h2 class="error-heading">${esc(v.headline || "Sign-in failed")}</h2>
+              ${v.isAuthError && v.authUser ? `<p class="error-account">Account · ${esc(v.authUser)}</p>` : ""}
+              <p class="error-msg">${esc(v.message || "")}</p>
+              ${extra}
+            </div>`;
+          wirePasswordToggles(elCardBody);
+          const pinForm = document.getElementById("pin-form");
+          if (pinForm) {
+            const pinInp = document.getElementById("pin-input");
+            if (pinInp) setTimeout(() => pinInp.focus(), 40);
+            pinForm.addEventListener("submit", (e) => {
+              e.preventDefault();
+              const val = (pinInp.value || "").trim();
+              if (val) sendAction("checkin", { pinCode: val, targetSettingId: v.targetSettingId || "" });
+            });
+          }
+          const pwForm = document.getElementById("inline-pw-form");
+          if (pwForm) {
+            const pwInp = document.getElementById("inline-pw");
+            const pwErr = document.getElementById("inline-pw-err");
+            if (pwInp) setTimeout(() => pwInp.focus(), 40);
+            pwForm.addEventListener("submit", (e) => {
+              e.preventDefault();
+              const val = pwInp.value || "";
+              if (!val) { pwErr.textContent = "Enter your CAS password."; return; }
+              sendAction("update_password", { username: v.authUser, password: val });
+            });
+          }
+          const btnEdit = document.getElementById("btn-edit-acct");
+          if (btnEdit) btnEdit.addEventListener("click", () => sendAction("switch_account_open", { prefillUser: v.authUser, focusPassword: false }));
+          const btnUpdCreds = document.getElementById("btn-update-creds");
+          if (btnUpdCreds) btnUpdCreds.addEventListener("click", () => sendAction("switch_account_open", { prefillUser: v.authUser, focusPassword: v.casCode !== "NOUSER" }));
+          return;
+        }
+
+        if (screen === "login") {
+          const saved = Array.isArray(v.savedAccounts) ? v.savedAccounts : [];
+          let savedHtml = "";
+          if (saved.length > 0) {
+            savedHtml = `
+              <div class="saved-section">
+                <p class="schedule-label">Saved accounts</p>
+                ${saved.slice(0, 4).map((acct) => `
+                  <div class="saved-row">
+                    <button type="button" class="btn btn-secondary btn-sm saved-use" data-use-acct="${esc(acct)}">Sign in as ${esc(acct)}</button>
+                    <button type="button" class="btn btn-secondary btn-sm" data-edit-acct="${esc(acct)}">Update</button>
+                    <button type="button" class="btn btn-danger-ghost btn-sm" data-forget-acct="${esc(acct)}">Forget</button>
+                  </div>`).join("")}
+              </div>`;
+          }
+          elCardBody.innerHTML = `
+            <div class="view-stage">
+              <h2 class="section-head" style="font-size:18px">${esc(v.heading || "Sign in with XMUM CAS")}</h2>
+              <p class="section-sub" id="login-sub">${esc(v.subtitle || "Saved locally on this device.")}</p>
+              <form id="login-form">
+                <div class="field-group">
+                  <label class="field-label" for="login-user">Student ID</label>
+                  <div class="input-shell">
+                    <input id="login-user" type="text" value="${esc(v.prefillUser || "")}" placeholder="CST2309001" autocomplete="username" />
+                  </div>
+                </div>
+                <div class="field-group" style="margin-bottom:6px">
+                  <label class="field-label" for="login-pass">CAS password</label>
+                  <div class="input-shell">
+                    <input id="login-pass" type="password" placeholder="Enter CAS password" autocomplete="current-password" />
+                    <button type="button" class="reveal-btn" data-toggle-pw="login-pass">Show</button>
+                  </div>
+                </div>
+                <div class="form-error" id="login-err">${esc(v.error || "")}</div>
+                <button type="submit" class="btn btn-primary btn-lg">Save & check in</button>
+              </form>
+              ${savedHtml}
+            </div>`;
+          wirePasswordToggles(elCardBody);
+          const uInp = document.getElementById("login-user");
+          const pInp = document.getElementById("login-pass");
+          const errEl = document.getElementById("login-err");
+          const subEl = document.getElementById("login-sub");
+          setTimeout(() => (v.prefillUser && v.focusPassword ? pInp : uInp).focus(), 40);
+
+          document.getElementById("login-form").addEventListener("submit", async (e) => {
+            e.preventDefault();
+            const u = (uInp.value || "").trim().toUpperCase();
+            const p = pInp.value || "";
+            if (!u || !p) {
+              errEl.textContent = "Both Student ID and password are required.";
+              return;
+            }
+            errEl.textContent = "";
+            await sendAction("login_save", { username: u, password: p });
+          });
+
+          elCardBody.querySelectorAll("[data-use-acct]").forEach((b) => {
+            b.addEventListener("click", () => sendAction("use_saved_account", { username: b.getAttribute("data-use-acct") }));
+          });
+          elCardBody.querySelectorAll("[data-edit-acct]").forEach((b) => {
+            b.addEventListener("click", () => {
+              const acct = b.getAttribute("data-edit-acct") || "";
+              uInp.value = acct;
+              pInp.value = "";
+              errEl.textContent = "";
+              if (subEl) subEl.textContent = `Enter the new CAS password for ${acct} and click Save & check in.`;
+              pInp.focus();
+            });
+          });
+          elCardBody.querySelectorAll("[data-forget-acct]").forEach((b) => {
+            b.addEventListener("click", async () => {
+              const acct = b.getAttribute("data-forget-acct") || "";
+              const ok = await confirmSheet(
+                "Forget saved account",
+                `Remove saved credentials for ${acct} from this device?`,
+                "Forget"
+              );
+              if (ok) sendAction("forget_account", { username: acct });
+            });
+          });
+        }
+      }
+
+      function applyState(nextState) {
+        if (!nextState || typeof nextState !== "object") return;
+        state = nextState;
+        document.body.setAttribute("data-platform", state.platform || "");
+        const metaParts = [`v${state.version || ""}`];
+        if (state.activeUser && state.view && state.view.screen !== "login") {
+          metaParts.push(state.activeUser);
+        }
+        elBrandMeta.textContent = metaParts.join(" · ");
+
+        const chip = state.wifiChip || { state: "checking", label: "Campus Wi-Fi" };
+        elWifiChip.setAttribute("data-state", chip.state || "checking");
+        elWifiLabel.textContent = chip.label || "Campus Wi-Fi";
+
+        renderTopStack(state);
+        renderView(state);
+      }
+
+      function connectEvents() {
+        const es = new EventSource(`/api/events?token=${encodeURIComponent(TOKEN)}`);
+        es.onmessage = (evt) => {
+          try {
+            applyState(JSON.parse(evt.data));
+          } catch {}
+        };
+        es.onerror = () => {
+          es.close();
+          setTimeout(connectEvents, 1200);
+        };
+      }
+
+      applyState(state);
+      connectEvents();
+    })();
+  </script>
+</body>
+</html>

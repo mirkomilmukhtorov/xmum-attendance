@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 import urllib.error
@@ -4239,6 +4240,197 @@ const expectedRsa = process.argv[2];
             [c["settingId"] for c in ns["_prioritize_open_classes"]([c_10, c_12], "12:00")],
             ["s_afternoon", "s_morning"],
         )
+
+    def test_desktop_webview_bridge_security_flows_and_assets(self):
+        from xmum_attendance.desktop_bridge import DesktopBridgeServer, DesktopController
+
+        root = Path(__file__).resolve().parent.parent
+        html_path = root / "xmum_attendance" / "ui_assets" / "desktop.html"
+        self.assertTrue(html_path.is_file())
+        html_src = html_path.read_text(encoding="utf-8")
+        self.assertIn("cubic-bezier(0.33, 1, 0.68, 1)", html_src)
+        self.assertIn("prefers-reduced-motion", html_src)
+        self.assertIn("seg-thumb", html_src)
+        self.assertIn("check-path", html_src)
+
+        store = {"active": "CST2309001", "accounts": {"CST2309001": "wrong_pw", "DSC2502221": "pw2"}}
+        prefs_box = {"refresh_wifi": True}
+        seen_targets = []
+        tray_updates = []
+        quit_called = []
+
+        skipped_morning = {
+            "arrangeDate": "2026-12-16",
+            "courseCode": "CST401*",
+            "courseName": "Software Engineering",
+            "roomName": "A1#213",
+            "roomNumber": "175",
+            "startClassTime": "10:00",
+            "endClassTime": "12:00",
+            "settingId": "s_morning",
+            "attendanceStatus": "0",
+            "studentCourseSign": "2",
+        }
+        signed_afternoon = {
+            "arrangeDate": "2026-12-16",
+            "courseCode": "MAT203",
+            "courseName": "Statistics",
+            "roomName": "A4#G10",
+            "roomNumber": "140",
+            "startClassTime": "15:00",
+            "endClassTime": "17:00",
+            "settingId": "s_afternoon",
+            "attendanceStatus": "1",
+            "studentCourseSign": "1",
+        }
+
+        def fake_runner(u, p, **kw):
+            seen_targets.append((u, kw.get("target_setting_id")))
+            if p == "wrong_pw":
+                raise AuthError("CAS rejected your password.", cas_code="PASSERROR")
+            return {
+                "status": "signed_in",
+                "date_iso": "2026-12-16",
+                "semester_id": "2026/09",
+                "results": [signed_afternoon],
+                "classes": [skipped_morning, signed_afternoon],
+                "session": {"tok": 1},
+            }, {"on_campus": True}
+
+        def fake_fetch_date(u, p, date_iso=None, **_kw):
+            return {
+                "status": "status_only",
+                "date_iso": date_iso,
+                "semester_id": "2026/09",
+                "classes": [signed_afternoon],
+                "session": {"tok": 1},
+            }
+
+        def save_cred(u, p):
+            store["accounts"][u] = p
+            store["active"] = u
+
+        def load_cred():
+            a = store["active"]
+            return (a, store["accounts"][a]) if a in store["accounts"] else ("", "")
+
+        args = argparse.Namespace(
+            reset=False,
+            no_ap_sync=True,
+            no_wifi_refresh=False,
+            no_wifi_switch=False,
+            status=False,
+            code="",
+            ap_hud=False,
+        )
+        ctrl = DesktopController(
+            args,
+            on_tray_status=lambda t, s: tray_updates.append((t, s)),
+            on_quit=lambda: quit_called.append(True),
+            checkin_runner=fake_runner,
+            fetch_date_fn=fake_fetch_date,
+            load_creds_fn=load_cred,
+            save_creds_fn=save_cred,
+            list_accounts_fn=lambda: list(store["accounts"].keys()),
+            switch_account_fn=lambda u: store.__setitem__("active", u),
+            remove_account_fn=lambda u: store["accounts"].pop(u, None),
+            load_prefs_fn=lambda: dict(prefs_box),
+            save_prefs_fn=lambda p: prefs_box.update(p),
+            enable_background_threads=False,
+        )
+        bridge = DesktopBridgeServer(ctrl, html_path=html_path)
+        url = bridge.start()
+        try:
+            base = f"http://127.0.0.1:{bridge.port}"
+            ctrl.start()
+
+            def wait_screen(expected_screen: str, timeout: float = 3.0) -> dict:
+                deadline = time.time() + timeout
+                while time.time() < deadline:
+                    st = ctrl.get_state()
+                    if st["view"].get("screen") == expected_screen:
+                        return st
+                    time.sleep(0.02)
+                return ctrl.get_state()
+
+            # 1. Unauthenticated access to /, /api/state, and /api/action is rejected with 403
+            for bad_url in (f"{base}/", f"{base}/api/state"):
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(bad_url)
+                self.assertEqual(ctx.exception.code, 403)
+                ctx.exception.close()
+
+            bad_origin_req = urllib.request.Request(
+                f"{base}/api/action",
+                data=json.dumps({"action": "checkin"}).encode(),
+                headers={
+                    "Content-Type": "application/json",
+                    "X-XMUM-Token": bridge.token,
+                    "Origin": "https://evil.example.com",
+                },
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(bad_origin_req)
+            self.assertEqual(ctx.exception.code, 403)
+            ctx.exception.close()
+
+            # 2. Bootstrapped HTML & icon asset serve cleanly with CSP & no-store
+            with urllib.request.urlopen(url) as resp:
+                body = resp.read().decode("utf-8")
+                self.assertEqual(resp.status, 200)
+                self.assertIn("default-src 'self'", resp.headers.get("Content-Security-Policy", ""))
+                self.assertIn(bridge.token, body)
+                self.assertNotIn("wrong_pw", body)
+
+            with urllib.request.urlopen(f"{base}/assets/icon.png") as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertTrue(resp.read().startswith(b"\x89PNG"))
+
+            # 3. Initial PASSERROR lands on inline auth-error recovery; never exposes password in /api/state
+            st_err = wait_screen("error")
+            self.assertTrue(st_err["view"]["isAuthError"])
+            self.assertTrue(st_err["view"]["canInlinePw"])
+            self.assertNotIn("wrong_pw", json.dumps(st_err))
+
+            def post_action(payload: dict) -> dict:
+                req = urllib.request.Request(
+                    f"{base}/api/action",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-XMUM-Token": bridge.token,
+                        "Origin": base,
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req) as r:
+                    return json.loads(r.read().decode("utf-8"))
+
+            # 4. Inline password update recovers -> signed_in with skipped morning class badged Absent!
+            post_action({"action": "update_password", "username": "CST2309001", "password": "good_pw"})
+            st_ok = wait_screen("today")
+            self.assertEqual(st_ok["view"]["kind"], "signed_in")
+            badges = {c["courseCode"]: (c["badge"], c["canCheckin"]) for c in st_ok["view"]["classes"]}
+            self.assertEqual(badges["CST401*"], ("Absent", False))
+            self.assertEqual(badges["MAT203"], ("Signed In", False))
+            self.assertTrue(any("Signed in: MAT203" in t for t, _ in tray_updates))
+
+            # 5. Row-level Check In forwards targetSettingId, Yesterday tab loads schedule, prefs persist
+            post_action({"action": "checkin", "targetSettingId": "s_afternoon"})
+            wait_screen("today")
+            self.assertIn(("CST2309001", "s_afternoon"), seen_targets)
+
+            post_action({"action": "load_day", "dayKey": "yesterday"})
+            st_yest = wait_screen("schedule")
+            self.assertEqual(st_yest["view"]["dayKey"], "yesterday")
+            self.assertEqual(len(st_yest["view"]["classes"]), 1)
+
+            post_action({"action": "set_pref", "key": "refresh_wifi", "value": False})
+            self.assertFalse(prefs_box["refresh_wifi"])
+            self.assertFalse(ctrl.get_state()["prefs"]["refresh_wifi"])
+        finally:
+            bridge.stop()
 
 
 if __name__ == "__main__":
