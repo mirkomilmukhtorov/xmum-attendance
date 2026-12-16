@@ -105,9 +105,9 @@ def _serialize_class(cls: Dict[str, Any], day_key: str, *, day_offset: Optional[
     elif day_offset > 0:
         badge, tone = "Upcoming", "neutral"
     elif day_offset < 0:
-        badge, tone = ("Absent" if cls.get("settingId") else "Past"), "neutral"
+        badge, tone = ("Absent", "danger") if cls.get("settingId") else ("Past", "neutral")
     elif ended:
-        badge, tone = ("Absent" if cls.get("settingId") else "Ended"), "neutral"
+        badge, tone = ("Absent", "danger") if cls.get("settingId") else ("Ended", "neutral")
     else:
         badge, tone = "Not Open", "neutral"
 

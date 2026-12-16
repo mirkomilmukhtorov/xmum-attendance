@@ -2191,9 +2191,9 @@ def run_gui(args: argparse.Namespace) -> int:
         if day_key == "tomorrow":
             return "Upcoming", C["NEUTRAL_BG"], C["NEUTRAL_FG"]
         if day_key == "yesterday":
-            return "Absent / Past", C["NEUTRAL_BG"], C["NEUTRAL_FG"]
+            return ("Absent", C["DANGER_BG"], C["DANGER_FG"]) if c.get("settingId") else ("Past", C["NEUTRAL_BG"], C["NEUTRAL_FG"])
         if is_class_ended(c):
-            return ("Absent" if c.get("settingId") else "Ended"), C["NEUTRAL_BG"], C["NEUTRAL_FG"]
+            return ("Absent", C["DANGER_BG"], C["DANGER_FG"]) if c.get("settingId") else ("Ended", C["NEUTRAL_BG"], C["NEUTRAL_FG"])
         return "Not Open", C["NEUTRAL_BG"], C["NEUTRAL_FG"]
 
     def render_classes_list(classes: List[Dict[str, Any]], *, day_key: str = "today", max_rows: int = 4) -> None:

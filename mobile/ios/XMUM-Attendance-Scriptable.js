@@ -1669,7 +1669,7 @@ async function presentIosSheet(
         badgeCell.widthWeight = 28;
         badgeCell.rightAligned();
         badgeCell.titleFont = Font.semiboldSystemFont(13);
-        badgeCell.titleColor = signed ? accent : open ? warn : muted;
+        badgeCell.titleColor = signed ? accent : open ? warn : badge === "Absent" ? danger : muted;
         table.addRow(row);
       }
     }

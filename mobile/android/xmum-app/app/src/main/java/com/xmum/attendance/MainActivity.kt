@@ -1047,7 +1047,11 @@ class MainActivity : AppCompatActivity() {
                 gravity = Gravity.CENTER
                 setTextColor(cMuted)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-                setPadding(0, dp(22), 0, dp(22))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+                setPadding(0, dp(56), 0, dp(64))
             })
             return
         }
@@ -1123,8 +1127,8 @@ class MainActivity : AppCompatActivity() {
                     dayOffset == 0L && cls.isOpenForStudent -> Triple("Open", cWarnBg, cWarnFg)
                     cls.statusCode == "2" -> Triple("N/A", cNeutralBg, cNeutralFg)
                     dayOffset > 0L -> Triple("Upcoming", cNeutralBg, cNeutralFg)
-                    dayOffset < 0L -> Triple(if (!cls.settingId.isNullOrBlank()) "Absent" else "Past", cNeutralBg, cNeutralFg)
-                    cls.isEnded() -> Triple(if (!cls.settingId.isNullOrBlank()) "Absent" else "Ended", cNeutralBg, cNeutralFg)
+                    dayOffset < 0L -> if (!cls.settingId.isNullOrBlank()) Triple("Absent", cDangerBg, cDangerFg) else Triple("Past", cNeutralBg, cNeutralFg)
+                    cls.isEnded() -> if (!cls.settingId.isNullOrBlank()) Triple("Absent", cDangerBg, cDangerFg) else Triple("Ended", cNeutralBg, cNeutralFg)
                     else -> Triple("Not Open", cNeutralBg, cNeutralFg)
                 }
                 row.addView(makePill(badgeTxt, bBg, bFg))

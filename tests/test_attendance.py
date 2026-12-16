@@ -4415,9 +4415,9 @@ const expectedRsa = process.argv[2];
             post_action({"action": "update_password", "username": "CST2309001", "password": "good_pw"})
             st_ok = wait_screen("today")
             self.assertEqual(st_ok["view"]["kind"], "signed_in")
-            badges = {c["courseCode"]: (c["badge"], c["canCheckin"]) for c in st_ok["view"]["classes"]}
-            self.assertEqual(badges["CST401*"], ("Absent", False))
-            self.assertEqual(badges["MAT203"], ("Signed In", False))
+            badges = {c["courseCode"]: (c["badge"], c["badgeTone"], c["canCheckin"]) for c in st_ok["view"]["classes"]}
+            self.assertEqual(badges["CST401*"], ("Absent", "danger", False))
+            self.assertEqual(badges["MAT203"], ("Signed In", "success", False))
             self.assertTrue(any("Signed in: MAT203" in t for t, _ in tray_updates))
 
             # 5. Row-level Check In forwards targetSettingId, Yesterday tab loads schedule, prefs persist

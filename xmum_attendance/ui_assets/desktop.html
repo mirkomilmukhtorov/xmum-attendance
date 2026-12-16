@@ -425,7 +425,6 @@
       flex: 1;
       min-height: 0;
       overflow-y: auto;
-      padding-right: 2px;
       scrollbar-width: thin;
       scrollbar-color: rgba(0, 0, 0, 0.16) transparent;
     }
@@ -437,6 +436,9 @@
     }
 
     .view-stage {
+      min-height: 100%;
+      display: flex;
+      flex-direction: column;
       animation: viewReveal 200ms var(--ease-apple-out) both;
     }
 
@@ -776,23 +778,28 @@
 
     .pill[data-tone="success"] { background: var(--success-bg); color: var(--success-fg); }
     .pill[data-tone="warn"] { background: var(--warn-bg); color: var(--warn-fg); }
+    .pill[data-tone="danger"] { background: var(--danger-bg); color: var(--danger-fg); }
     .pill[data-tone="neutral"] { background: var(--neutral-bg); color: var(--neutral-fg); }
 
     .empty-state {
+      flex: 1;
+      display: grid;
+      place-items: center;
       text-align: center;
-      padding: 32px 12px;
+      padding: 20px 12px 40px;
       color: var(--muted);
-      font-size: 13px;
+      font-size: 13.5px;
     }
 
     /* Loading state with smooth eased progress sweep */
     .loading-center {
+      flex: 1;
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
       text-align: center;
-      min-height: 230px;
+      min-height: 200px;
       padding: 16px 12px;
     }
 
