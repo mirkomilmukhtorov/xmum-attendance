@@ -1510,6 +1510,368 @@ async function fetchTodayClasses(session, semesterId) {
   return fetchClassesForDate(session, semesterId, getMytParts().dateISO);
 }
 
+const MY_SELANGOR_HOLIDAYS = {
+  "2025-01-01": "New Year's Day",
+  "2025-01-29": "Chinese New Year",
+  "2025-01-30": "Chinese New Year",
+  "2025-02-11": "Thaipusam",
+  "2025-03-18": "Nuzul Al-Quran",
+  "2025-03-31": "Hari Raya Aidilfitri",
+  "2025-04-01": "Hari Raya Aidilfitri",
+  "2025-05-01": "Labour Day",
+  "2025-05-12": "Wesak Day",
+  "2025-06-02": "Agong's Birthday",
+  "2025-06-07": "Hari Raya Haji",
+  "2025-06-27": "Awal Muharram",
+  "2025-08-31": "National Day",
+  "2025-09-01": "National Day (Observed)",
+  "2025-09-05": "Maulidur Rasul",
+  "2025-09-16": "Malaysia Day",
+  "2025-10-20": "Deepavali",
+  "2025-12-11": "Sultan of Selangor's Birthday",
+  "2025-12-25": "Christmas Day",
+  "2026-01-01": "New Year's Day",
+  "2026-02-01": "Thaipusam",
+  "2026-02-02": "Thaipusam (Observed)",
+  "2026-02-17": "Chinese New Year",
+  "2026-02-18": "Chinese New Year",
+  "2026-03-07": "Nuzul Al-Quran",
+  "2026-03-20": "Hari Raya Aidilfitri",
+  "2026-03-21": "Hari Raya Aidilfitri",
+  "2026-05-01": "Labour Day",
+  "2026-05-27": "Hari Raya Haji",
+  "2026-05-31": "Wesak Day",
+  "2026-06-01": "Agong's Birthday",
+  "2026-06-17": "Awal Muharram",
+  "2026-08-25": "Maulidur Rasul",
+  "2026-08-31": "National Day",
+  "2026-09-16": "Malaysia Day",
+  "2026-11-08": "Deepavali",
+  "2026-11-09": "Deepavali (Observed)",
+  "2026-12-11": "Sultan of Selangor's Birthday",
+  "2026-12-25": "Christmas Day",
+  "2027-01-01": "New Year's Day",
+  "2027-01-22": "Thaipusam",
+  "2027-02-06": "Chinese New Year",
+  "2027-02-07": "Chinese New Year",
+  "2027-02-08": "Chinese New Year (Observed)",
+  "2027-02-24": "Nuzul Al-Quran",
+  "2027-03-10": "Hari Raya Aidilfitri",
+  "2027-03-11": "Hari Raya Aidilfitri",
+  "2027-05-01": "Labour Day",
+  "2027-05-17": "Hari Raya Haji",
+  "2027-05-20": "Wesak Day",
+  "2027-06-06": "Awal Muharram",
+  "2027-06-07": "Agong's Birthday",
+  "2027-08-15": "Maulidur Rasul",
+  "2027-08-31": "National Day",
+  "2027-09-16": "Malaysia Day",
+  "2027-10-28": "Deepavali",
+  "2027-12-11": "Sultan of Selangor's Birthday",
+  "2027-12-25": "Christmas Day",
+};
+
+const CAL_DAY_COLS = [
+  ["sunday", "sunFestivalName", "sunRemark"],
+  ["monday", "monFestivalName", "monRemark"],
+  ["tuesday", "tuesFestivalName", "tuesRemark"],
+  ["wednesday", "wednesFestivalName", "wednesRemark"],
+  ["thursday", "thursFestivalName", "thursRemark"],
+  ["friday", "friFestivalName", "friRemark"],
+  ["saturday", "saturFestivalName", "saturRemark"],
+];
+
+function parseAcademicCalendar(records, { semesterId = "", todayISO = "" } = {}) {
+  const refToday = String(todayISO || getMytParts().dateISO).slice(0, 10);
+  const weeksByDate = {};
+  const holidaysByDate = { ...MY_SELANGOR_HOLIDAYS };
+  let currentWeek = null;
+  let totalWeeks = 0;
+
+  for (const row of Array.isArray(records) ? records : []) {
+    if (!row || typeof row !== "object") continue;
+    const ym = String(row.yearMonth || "").trim().slice(0, 7);
+    const wk = row.week != null && row.week !== "" && Number.isFinite(Number(row.week)) ? Number(row.week) : null;
+    if (wk != null && wk > totalWeeks) totalWeeks = wk;
+    if (wk != null && String(row.isCurrentWeek || "").trim() === "1") currentWeek = wk;
+    if (ym.length !== 7 || ym[4] !== "-") continue;
+    for (const [dayCol, festCol, remCol] of CAL_DAY_COLS) {
+      const rawDay = String(row[dayCol] || "").trim();
+      if (!/^\d+$/.test(rawDay)) continue;
+      const iso = `${ym}-${String(Number(rawDay)).padStart(2, "0")}`;
+      if (wk != null) weeksByDate[iso] = wk;
+      const label = String(row[festCol] || "").trim() || String(row[remCol] || "").trim();
+      if (label) holidaysByDate[iso] = label;
+    }
+  }
+  if (currentWeek == null && weeksByDate[refToday] != null) currentWeek = weeksByDate[refToday];
+  return { semesterId, totalWeeks, currentWeek, weeksByDate, holidaysByDate };
+}
+
+function getDateCalendarInfo(dateISO, calendar = null, classes = null) {
+  const clean = String(dateISO || "").trim().slice(0, 10);
+  let week = calendar && calendar.weeksByDate && calendar.weeksByDate[clean] != null ? calendar.weeksByDate[clean] : null;
+  if (week == null && Array.isArray(classes)) {
+    for (const c of classes) {
+      const w = String((c && c.week) || "").trim();
+      if (/^\d+$/.test(w)) {
+        week = Number(w);
+        break;
+      }
+    }
+  }
+  const holidays = (calendar && calendar.holidaysByDate) || MY_SELANGOR_HOLIDAYS;
+  const holiday = String(holidays[clean] || "").trim();
+  return { week, weekLabel: week != null ? `W${week}` : "", holiday };
+}
+
+async function fetchAcademicCalendar(session, semesterId) {
+  try {
+    const q = encodeURIComponent(String(semesterId || ""));
+    const json = await acadApi(session, `/mobile/api/jwxt-jcsj/calendar/query?yearSemesterId=${q}&pageNo=1&pageSize=100`, "GET");
+    const d = json && json.data;
+    const records = Array.isArray(d) ? d : (d && (d.records || d.list)) || [];
+    return parseAcademicCalendar(records, { semesterId });
+  } catch {
+    return parseAcademicCalendar([], { semesterId });
+  }
+}
+
+async function fetchSemesterClasses(session, semesterId) {
+  const json = await acadApi(session, "/mobile/api/jwxt-ktkq/mobile/attendanceStudent/query/opt", "POST", {
+    pageNo: 1,
+    pageSize: 1000,
+    param: { menuType: "4", semesterId },
+  });
+  const d = json && json.data;
+  return (d && (d.records || d.list || d.rows)) || [];
+}
+
+async function fetchCourseAttendanceRecords(session, semesterId) {
+  const json = await acadApi(session, "/mobile/api/jwxt-ktkq/mobile/attendance/queryStudentCourse", "POST", {
+    pageNo: 1,
+    pageSize: 500,
+    param: { termId: semesterId },
+  });
+  const d = json && json.data;
+  const records = Array.isArray(d) ? d : (d && (d.records || d.list)) || [];
+  return records.filter((r) => {
+    if (!r || typeof r !== "object") return false;
+    const term = String(r.termId || r.semesterId || "").trim();
+    return !semesterId || !term || term === semesterId;
+  });
+}
+
+function fmtHoursShort(v) {
+  const r = Math.round(Number(v || 0) * 10) / 10;
+  return Math.abs(r - Math.round(r)) < 0.05 ? `${Math.round(r)}h` : `${r.toFixed(1)}h`;
+}
+
+function countSkippableSessions(durations, budget, desc) {
+  if (!Array.isArray(durations) || durations.length === 0 || budget <= 1e-6) return 0;
+  const sorted = durations.slice().sort((a, b) => (desc ? b - a : a - b));
+  let used = 0;
+  let count = 0;
+  for (const d of sorted) {
+    if (d <= 0) continue;
+    if (used + d <= budget + 1e-6) {
+      used += d;
+      count += 1;
+    } else {
+      break;
+    }
+  }
+  return count;
+}
+
+function computeAttendanceSummary(
+  courseRecords,
+  semesterClasses,
+  { semesterId = "", todayISO = "", nowHHMM = "", threshold = 0.8 } = {}
+) {
+  const nowParts = getMytParts();
+  const refDate = String(todayISO || nowParts.dateISO).slice(0, 10);
+  const refHHMM = String(nowHHMM || nowParts.timeHHMM);
+  const remById = {};
+  const remByCode = {};
+  const fallback = {};
+
+  for (const cls of Array.isArray(semesterClasses) ? semesterClasses : []) {
+    if (!cls || typeof cls !== "object") continue;
+    const cid = String(cls.courseId || "").trim();
+    const code = String(cls.courseCode || "").trim();
+    const name = String(cls.courseName || cls.openGroupName || "").trim();
+    const sM = toMinutes(cls.startClassTime || cls.startTime || "");
+    const eM = toMinutes(cls.endClassTime || cls.endTime || "");
+    const dur = sM >= 0 && eM > sM ? Math.round(((eM - sM) / 60) * 100) / 100 : 2.0;
+    const st = getStatusCode(cls);
+    const ended = isClassEnded(cls, { dateISO: refDate, timeHHMM: refHHMM });
+    const arrDate = String(cls.arrangeDate || "").trim().slice(0, 10);
+    const isFuture =
+      st !== "0" &&
+      st !== "1" &&
+      st !== "2" &&
+      String(cls.studentCourseSign || "").trim() !== "2" &&
+      !ended &&
+      (!arrDate || arrDate >= refDate);
+    if (isFuture) {
+      if (cid) (remById[cid] = remById[cid] || []).push(dur);
+      if (code) (remByCode[code] = remByCode[code] || []).push(dur);
+    }
+    const key = code || cid;
+    if (key) {
+      if (!fallback[key]) {
+        fallback[key] = {
+          courseId: cid,
+          courseCode: code,
+          courseName: name,
+          attendedCount: 0,
+          absentCount: 0,
+          attendedLearningTime: 0,
+          absenceHours: 0,
+          actualLearningTime: 0,
+          leaveLearningTime: 0,
+          attendanceRatePercent: null,
+          noPhysicalClass: false,
+        };
+      }
+      if (name && !fallback[key].courseName) fallback[key].courseName = name;
+      if (st === "1") {
+        fallback[key].attendedCount += 1;
+        fallback[key].attendedLearningTime += dur;
+        fallback[key].actualLearningTime += dur;
+      } else if (st === "0" && cls.settingId && ended) {
+        fallback[key].absentCount += 1;
+        fallback[key].absenceHours += dur;
+        fallback[key].actualLearningTime += dur;
+      }
+    }
+  }
+
+  const src = Array.isArray(courseRecords) && courseRecords.length > 0 ? courseRecords : Object.values(fallback);
+  const courses = [];
+  for (const raw of src) {
+    const cid = String(raw.courseId || "").trim();
+    const code = String(raw.courseCode || "").trim();
+    const name = String(raw.courseName || raw.courseEnglishName || "").trim();
+    if (!code && !name) continue;
+    const noPhys = Boolean(raw.noPhysicalClass);
+    const attendedCount = Number(raw.attendedCount) || 0;
+    const absentCount = Number(raw.absentCount) || 0;
+    const attendedH = Number(raw.attendedLearningTime) || 0;
+    const absentH = Number(raw.absenceHours) || 0;
+    const leaveH = Number(raw.leaveLearningTime) || 0;
+    let conductedH = Number(raw.actualLearningTime) || 0;
+    if (conductedH <= 0 && (attendedH > 0 || absentH > 0)) conductedH = attendedH + absentH + leaveH;
+
+    const remDurs = remById[cid] || remByCode[code] || [];
+    const remCount = remDurs.length;
+    const remH = Math.round(remDurs.reduce((a, b) => a + b, 0) * 100) / 100;
+    const projTotalH = Math.round((conductedH + remH) * 100) / 100;
+
+    let ratePct = null;
+    if (raw.attendanceRatePercent != null && raw.attendanceRatePercent !== "" && Number.isFinite(Number(raw.attendanceRatePercent))) {
+      ratePct = Math.round(Number(raw.attendanceRatePercent));
+    } else if (conductedH > 0) {
+      ratePct = Math.round((100 * Math.max(0, conductedH - absentH)) / conductedH);
+    }
+
+    const maxAbsentH = projTotalH * (1 - threshold);
+    const safeSkipH = projTotalH > 0 ? Math.round(Math.min(remH, Math.max(0, maxAbsentH - absentH)) * 100) / 100 : 0;
+    const safeMin = countSkippableSessions(remDurs, safeSkipH, true);
+    const safeMax = countSkippableSessions(remDurs, safeSkipH, false);
+    const bestFinal = projTotalH > 0 ? (100 * Math.max(0, projTotalH - absentH)) / projTotalH : 100;
+
+    let skipLabel = "N/A";
+    let skipTone = "neutral";
+    let rateTone = "neutral";
+    if (noPhys || (conductedH <= 0 && remCount === 0)) {
+      skipLabel = "N/A";
+    } else if (bestFinal + 1e-6 < threshold * 100) {
+      skipLabel = "Below 80%";
+      skipTone = "danger";
+      rateTone = "danger";
+    } else if (remCount === 0) {
+      const ok = ratePct == null || ratePct >= Math.round(threshold * 100);
+      skipLabel = ok ? "Final" : "Below 80%";
+      skipTone = ok ? "success" : "danger";
+      rateTone = ok ? "success" : "danger";
+    } else if (safeMax === 0) {
+      skipLabel = "0 skips left";
+      skipTone = "danger";
+      rateTone = ratePct != null && ratePct < 80 ? "danger" : "warn";
+    } else if (safeMin === 0) {
+      skipLabel = `${fmtHoursShort(safeSkipH)} left`;
+      skipTone = "warn";
+      rateTone = ratePct != null && ratePct < 85 ? "warn" : "success";
+    } else if (safeMin === 1) {
+      skipLabel = safeMax === 1 ? "1 skip left" : `1–${safeMax} skips`;
+      skipTone = "warn";
+      rateTone = ratePct != null && ratePct < 85 ? "warn" : "success";
+    } else {
+      skipLabel = safeMin === safeMax ? `${safeMin} skips left` : `${safeMin}–${safeMax} skips`;
+      skipTone = "success";
+      rateTone = ratePct == null || ratePct >= 85 ? "success" : "warn";
+    }
+
+    const metaParts = [];
+    if (conductedH > 0) metaParts.push(`${fmtHoursShort(attendedH)}/${fmtHoursShort(conductedH)}`);
+    if (absentCount > 0) metaParts.push(`${absentCount} absent`);
+    else if (conductedH > 0) metaParts.push("0 absent");
+    if (remCount > 0) metaParts.push(`${remCount} left`);
+    if (remCount > 0 && safeSkipH > 0) metaParts.push(`${fmtHoursShort(safeSkipH)} buffer`);
+
+    courses.push({
+      courseId: cid,
+      courseCode: code,
+      courseName: name,
+      title: `${code} ${name}`.trim() || "Course",
+      ratePercent: ratePct,
+      rateLabel: ratePct != null ? `${ratePct}%` : "N/A",
+      rateTone,
+      attendedCount,
+      absentCount,
+      safeSkipHours: safeSkipH,
+      safeSkipMin: safeMin,
+      safeSkipMax: safeMax,
+      skipLabel,
+      skipTone,
+      meta: metaParts.join(" · ") || "No records yet",
+      noPhysicalClass: noPhys,
+    });
+  }
+
+  courses.sort((a, b) => {
+    const aNa = a.noPhysicalClass || a.ratePercent == null ? 1 : 0;
+    const bNa = b.noPhysicalClass || b.ratePercent == null ? 1 : 0;
+    if (aNa !== bNa) return aNa - bNa;
+    if (a.safeSkipMin !== b.safeSkipMin) return a.safeSkipMin - b.safeSkipMin;
+    if (a.safeSkipHours !== b.safeSkipHours) return a.safeSkipHours - b.safeSkipHours;
+    const aR = a.ratePercent == null ? 999 : a.ratePercent;
+    const bR = b.ratePercent == null ? 999 : b.ratePercent;
+    if (aR !== bR) return aR - bR;
+    return a.courseCode.localeCompare(b.courseCode);
+  });
+
+  const rated = courses.filter((c) => !c.noPhysicalClass && c.ratePercent != null).map((c) => c.ratePercent);
+  const overallRatePercent = rated.length ? Math.round(rated.reduce((a, b) => a + b, 0) / rated.length) : null;
+  return {
+    semesterId,
+    thresholdPercent: Math.round(threshold * 100),
+    overallRatePercent,
+    courses,
+  };
+}
+
+async function fetchAttendanceSummaryScriptable(session, semesterId) {
+  let courseRecs = [];
+  try {
+    courseRecs = await fetchCourseAttendanceRecords(session, semesterId);
+  } catch {}
+  const semClasses = await fetchSemesterClasses(session, semesterId);
+  return computeAttendanceSummary(courseRecs, semClasses, { semesterId });
+}
+
 function sfSymbolImage(name, size = 22) {
   if (typeof SFSymbol === "undefined" || !SFSymbol.named) return null;
   try {
@@ -1532,6 +1894,8 @@ async function presentIosSheet(
     wifiSsid = "",
     username = "",
     loadDay = null,
+    loadStats = null,
+    calendar = null,
   } = {}
 ) {
   if (typeof UITable === "undefined" || !Array.isArray(classes)) return false;
@@ -1557,11 +1921,19 @@ async function presentIosSheet(
 
   const dayCache = { today: classes };
   let activeDay = "today";
+  let statsCache = null;
+  let statsLoading = false;
+  let statsError = "";
+
+  const toneColor = (t) => (t === "success" ? accent : t === "warn" ? warn : t === "danger" ? danger : muted);
 
   const rebuild = () => {
     table.removeAllRows();
 
-    // Unified Apple Header Row (icon + title + Wi-Fi / account subtitle)
+    const todayISO = getMytParts().dateISO;
+    const todayCal = getDateCalendarInfo(todayISO, calendar, classes);
+
+    // Unified Apple Header Row (icon + title + Wi-Fi / week / account subtitle)
     const headerRow = new UITableRow();
     headerRow.isHeader = true;
     headerRow.height = 82;
@@ -1578,6 +1950,7 @@ async function presentIosSheet(
     }
     const metaParts = [];
     if (wifiSsid) metaParts.push(`● ${wifiSsid}`);
+    if (todayCal.weekLabel) metaParts.push(todayCal.weekLabel);
     if (username) metaParts.push(username);
     metaParts.push(`v${SCRIPT_VERSION}`);
     const subLine = body ? `${body}\n${metaParts.join(" · ")}` : metaParts.join(" · ");
@@ -1589,8 +1962,8 @@ async function presentIosSheet(
     headText.subtitleColor = muted;
     table.addRow(headerRow);
 
-    // Apple Day Switcher Row (Yesterday · Today · Tomorrow) when date loader is available
-    if (typeof loadDay === "function") {
+    // Apple Day + Stats Switcher Row
+    if (typeof loadDay === "function" || typeof loadStats === "function") {
       const tabRow = new UITableRow();
       tabRow.height = 46;
       tabRow.backgroundColor = segBg;
@@ -1599,15 +1972,30 @@ async function presentIosSheet(
         ["today", "Today"],
         ["tomorrow", "Tomorrow"],
       ];
+      if (typeof loadStats === "function") days.push(["stats", "Stats"]);
+      const weight = Math.floor(100 / days.length);
       for (const [key, label] of days) {
         const isSel = activeDay === key;
         const btn = tabRow.addButton(isSel ? `● ${label}` : label);
         btn.centerAligned();
-        btn.widthWeight = 33;
+        btn.widthWeight = weight;
         btn.onTap = async () => {
           if (activeDay === key) return;
           activeDay = key;
-          if (!dayCache[key]) {
+          if (key === "stats") {
+            if (!statsCache && typeof loadStats === "function") {
+              statsLoading = true;
+              statsError = "";
+              rebuild();
+              table.reload();
+              try {
+                statsCache = await loadStats();
+              } catch (e) {
+                statsError = String((e && e.message) || "Could not load rates.");
+              }
+              statsLoading = false;
+            }
+          } else if (!dayCache[key] && typeof loadDay === "function") {
             try {
               dayCache[key] = await loadDay(key);
             } catch {
@@ -1621,56 +2009,135 @@ async function presentIosSheet(
       table.addRow(tabRow);
     }
 
-    const activeClasses = Array.isArray(dayCache[activeDay]) ? dayCache[activeDay] : [];
-    if (activeClasses.length === 0) {
-      const emptyRow = new UITableRow();
-      emptyRow.height = 56;
-      const label = activeDay === "today" ? "No classes scheduled today." : `No classes scheduled ${activeDay}.`;
-      const cell = emptyRow.addText(label);
-      cell.titleFont = Font.systemFont(15);
-      cell.titleColor = muted;
-      table.addRow(emptyRow);
-    } else {
-      const nowParts = getMytParts();
-      for (const c of activeClasses) {
-        const row = new UITableRow();
-        row.height = 64;
-        const courseTitle = `${c.courseCode || ""} ${c.courseName || "Class"}`.trim();
-        const timeRange = `${c.startClassTime || "--:--"} – ${c.endClassTime || "--:--"}`;
-        const room = c.roomName || c.roomNumber || "Campus";
-        const mainCell = row.addText(courseTitle, `${timeRange}  ·  ${room}`);
-        mainCell.widthWeight = 72;
-        mainCell.titleFont = Font.semiboldSystemFont(15);
-        mainCell.subtitleFont = Font.systemFont(12);
-        mainCell.titleColor = ink;
-        mainCell.subtitleColor = muted;
+    if (activeDay === "stats") {
+      if (statsLoading) {
+        const loadRow = new UITableRow();
+        loadRow.height = 60;
+        const lc = loadRow.addText("Loading attendance rates…");
+        lc.centerAligned();
+        lc.titleFont = Font.systemFont(14);
+        lc.titleColor = muted;
+        table.addRow(loadRow);
+      } else if (statsError) {
+        const errRow = new UITableRow();
+        errRow.height = 60;
+        const ec = errRow.addText("Could not load stats", statsError);
+        ec.titleFont = Font.semiboldSystemFont(14);
+        ec.subtitleFont = Font.systemFont(12);
+        ec.titleColor = danger;
+        ec.subtitleColor = muted;
+        table.addRow(errRow);
+      } else if (!statsCache || !Array.isArray(statsCache.courses) || statsCache.courses.length === 0) {
+        const emptyRow = new UITableRow();
+        emptyRow.height = 60;
+        const ec = emptyRow.addText("No attendance records yet");
+        ec.centerAligned();
+        ec.titleFont = Font.systemFont(14);
+        ec.titleColor = muted;
+        table.addRow(emptyRow);
+      } else {
+        const sumRow = new UITableRow();
+        sumRow.height = 44;
+        sumRow.backgroundColor = segBg;
+        const wkPart = todayCal.weekLabel ? ` · ${todayCal.weekLabel}` : "";
+        const avgPart = statsCache.overallRatePercent != null ? ` · ${statsCache.overallRatePercent}% avg` : "";
+        const sc = sumRow.addText(`${statsCache.semesterId || "Semester"}${wkPart}${avgPart} · ${statsCache.thresholdPercent || 80}% min`);
+        sc.titleFont = Font.semiboldSystemFont(12);
+        sc.titleColor = muted;
+        table.addRow(sumRow);
 
-        const signed = isSignedIn(c);
-        const open = activeDay === "today" && isOpenForStudent(c, nowParts);
-        const ended = isClassEnded(c, nowParts);
-        const badge = signed
-          ? "Signed In"
-          : open
-          ? "Open"
-          : getStatusCode(c) === "2"
-          ? "N/A"
-          : activeDay === "tomorrow"
-          ? "Upcoming"
-          : activeDay === "yesterday"
-          ? c.settingId
-            ? "Absent"
-            : "Past"
-          : ended
-          ? c.settingId
-            ? "Absent"
-            : "Ended"
-          : "Not Open";
-        const badgeCell = row.addText(badge);
-        badgeCell.widthWeight = 28;
-        badgeCell.rightAligned();
-        badgeCell.titleFont = Font.semiboldSystemFont(13);
-        badgeCell.titleColor = signed ? accent : open ? warn : badge === "Absent" ? danger : muted;
-        table.addRow(row);
+        for (const c of statsCache.courses) {
+          const row = new UITableRow();
+          row.height = 66;
+          const left = row.addText(c.title, c.meta);
+          left.widthWeight = 66;
+          left.titleFont = Font.semiboldSystemFont(14);
+          left.subtitleFont = Font.systemFont(11);
+          left.titleColor = ink;
+          left.subtitleColor = muted;
+
+          const right = row.addText(c.rateLabel, c.skipLabel);
+          right.widthWeight = 34;
+          right.rightAligned();
+          right.titleFont = Font.boldSystemFont(14);
+          right.subtitleFont = Font.semiboldSystemFont(12);
+          right.titleColor = toneColor(c.rateTone);
+          right.subtitleColor = toneColor(c.skipTone);
+          table.addRow(row);
+        }
+      }
+    } else {
+      const delta = activeDay === "yesterday" ? -1 : activeDay === "tomorrow" ? 1 : 0;
+      const viewDateISO = offsetDateISO(todayISO, delta);
+      const activeClasses = Array.isArray(dayCache[activeDay]) ? dayCache[activeDay] : [];
+      const dayCal = getDateCalendarInfo(viewDateISO, calendar, activeClasses);
+
+      if (dayCal.holiday && activeClasses.length > 0) {
+        const holRow = new UITableRow();
+        holRow.height = 38;
+        holRow.backgroundColor = segBg;
+        const hc = holRow.addText(dayCal.weekLabel ? `${dayCal.weekLabel} · ${dayCal.holiday}` : dayCal.holiday);
+        hc.titleFont = Font.semiboldSystemFont(12);
+        hc.titleColor = warn;
+        table.addRow(holRow);
+      }
+
+      if (activeClasses.length === 0) {
+        const emptyRow = new UITableRow();
+        emptyRow.height = 68;
+        const cell = dayCal.holiday
+          ? emptyRow.addText(dayCal.holiday, "No classes")
+          : emptyRow.addText("No classes");
+        cell.centerAligned();
+        cell.titleFont = dayCal.holiday ? Font.semiboldSystemFont(15) : Font.systemFont(15);
+        cell.titleColor = dayCal.holiday ? warn : muted;
+        if (dayCal.holiday) {
+          cell.subtitleFont = Font.systemFont(13);
+          cell.subtitleColor = muted;
+        }
+        table.addRow(emptyRow);
+      } else {
+        const nowParts = getMytParts();
+        for (const c of activeClasses) {
+          const row = new UITableRow();
+          row.height = 64;
+          const courseTitle = `${c.courseCode || ""} ${c.courseName || "Class"}`.trim();
+          const timeRange = `${c.startClassTime || "--:--"} – ${c.endClassTime || "--:--"}`;
+          const room = c.roomName || c.roomNumber || "Campus";
+          const mainCell = row.addText(courseTitle, `${timeRange}  ·  ${room}`);
+          mainCell.widthWeight = 72;
+          mainCell.titleFont = Font.semiboldSystemFont(15);
+          mainCell.subtitleFont = Font.systemFont(12);
+          mainCell.titleColor = ink;
+          mainCell.subtitleColor = muted;
+
+          const signed = isSignedIn(c);
+          const open = activeDay === "today" && isOpenForStudent(c, nowParts);
+          const ended = isClassEnded(c, nowParts);
+          const badge = signed
+            ? "Signed In"
+            : open
+            ? "Open"
+            : getStatusCode(c) === "2"
+            ? "N/A"
+            : activeDay === "tomorrow"
+            ? "Upcoming"
+            : activeDay === "yesterday"
+            ? c.settingId
+              ? "Absent"
+              : "Past"
+            : ended
+            ? c.settingId
+              ? "Absent"
+              : "Ended"
+            : "Not Open";
+          const badgeCell = row.addText(badge);
+          badgeCell.widthWeight = 28;
+          badgeCell.rightAligned();
+          badgeCell.titleFont = Font.semiboldSystemFont(13);
+          badgeCell.titleColor = signed ? accent : open ? warn : badge === "Absent" ? danger : muted;
+          table.addRow(row);
+        }
       }
     }
 
@@ -1726,6 +2193,8 @@ async function notifyAndOutput(
     wifiSsid = "",
     username = "",
     loadDay = null,
+    loadStats = null,
+    calendar = null,
     skipLocalNotification = false,
   } = {}
 ) {
@@ -1747,6 +2216,8 @@ async function notifyAndOutput(
       wifiSsid,
       username,
       loadDay,
+      loadStats,
+      calendar,
     }).catch(() => false);
     if (!shownSheet) {
       const a = new Alert();
@@ -1867,11 +2338,21 @@ async function executeAttendanceFlow(opts, deps) {
             return deps.fetchClassesForDate(session, semesterId, offsetDateISO(todayISO, delta));
           }
         : null;
+    const loadStats =
+      typeof deps.fetchAttendanceSummary === "function"
+        ? () => deps.fetchAttendanceSummary(session, semesterId)
+        : null;
+    const calendar =
+      interactive && typeof deps.fetchAcademicCalendar === "function"
+        ? await deps.fetchAcademicCalendar(session, semesterId).catch(() => null)
+        : null;
     const sheetMeta = {
       onSwitchAccount: deps.onSwitchAccount,
       wifiSsid: wifi.ssid || "",
       username: creds.username || "",
       loadDay,
+      loadStats,
+      calendar,
     };
 
     if (open.length === 0) {
@@ -2118,6 +2599,8 @@ async function runScriptable() {
     fetchSemester: fetchSemesterId,
     fetchClasses: fetchTodayClasses,
     fetchClassesForDate,
+    fetchAttendanceSummary: fetchAttendanceSummaryScriptable,
+    fetchAcademicCalendar,
     submitAttendance: (session, payload) =>
       acadApi(session, "/mobile/api/jwxt-ktkq/mobile/attendanceStudent/updateStuAttendance", "POST", payload),
     promptPin: async (courseLabel) => {
@@ -2214,6 +2697,9 @@ if (typeof module !== "undefined" && module.exports) {
     mergeRemoteRoomApsInCache,
     checkRoomApMatch,
     reportVerifiedRoomAp,
+    parseAcademicCalendar,
+    getDateCalendarInfo,
+    computeAttendanceSummary,
     executeAttendanceFlow,
   };
 }

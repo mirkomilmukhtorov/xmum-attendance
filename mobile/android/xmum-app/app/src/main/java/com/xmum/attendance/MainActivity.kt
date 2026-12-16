@@ -68,6 +68,8 @@ class MainActivity : AppCompatActivity() {
     private var activeDayOffset = 0L
     private val scheduleCache = HashMap<String, List<ClassSession>>()
     private var statsCache: AttendanceSummary? = null
+    private var calendarCache: AcademicCalendar? = null
+    private var calendarLoading = false
     private var lastTodayOutcome: CheckinOutcome? = null
     private var reducedMotion = false
 
@@ -570,6 +572,8 @@ class MainActivity : AppCompatActivity() {
         currentSemester = null
         scheduleCache.clear()
         statsCache = null
+        calendarCache = null
+        calendarLoading = false
         lastTodayOutcome = null
         segContainer.visibility = View.GONE
         headerMeta.text = "v${currentVersionName()}"
@@ -758,6 +762,7 @@ class MainActivity : AppCompatActivity() {
                 scheduleCache[outcome.dateIso] = outcome.classes
                 statsCache = null
                 lastTodayOutcome = outcome
+                ensureCalendarLoadedAsync(outcome.session, outcome.semesterId)
 
                 var apMatch: ApMatchResult? = null
                 val roomName = outcome.primaryClass?.roomName.orEmpty()
@@ -793,7 +798,43 @@ class MainActivity : AppCompatActivity() {
         else -> "custom"
     }
 
-    private fun buildDateStepper(dateIso: String, statusText: String, statusSuccess: Boolean = false): LinearLayout {
+    private fun ensureCalendarLoadedAsync(session: PortalSession?, semesterId: String?) {
+        if (session == null || semesterId.isNullOrBlank() || calendarCache != null || calendarLoading) return
+        calendarLoading = true
+        executor.execute {
+            val cal = try {
+                AttendanceClient.fetchAcademicCalendar(session, semesterId)
+            } catch (_: Exception) {
+                null
+            }
+            calendarLoading = false
+            if (cal != null) {
+                calendarCache = cal
+                safeUi {
+                    when {
+                        activeDayKey == "stats" && statsCache != null -> renderStatsScreen(statsCache!!)
+                        activeDayOffset == 0L && lastTodayOutcome != null -> {
+                            val u = credStore.load()?.first.orEmpty()
+                            renderTodayOutcome(lastTodayOutcome!!, u, RoomApManager.readCurrentWifiInfo(this), null)
+                        }
+                        else -> {
+                            val iso = AttendanceClient.getMytDateIso(activeDayOffset)
+                            val cached = scheduleCache[iso]
+                            if (cached != null) renderScheduleOnly(activeDayOffset, iso, cached)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun buildDateStepper(
+        dateIso: String,
+        statusText: String,
+        statusSuccess: Boolean = false,
+        classes: List<ClassSession>? = null
+    ): LinearLayout {
+        val calInfo = AttendanceClient.getDateCalendarInfo(dateIso, calendarCache, classes)
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -817,7 +858,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(cText)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             setTypeface(null, Typeface.BOLD)
-            setPadding(dp(10), 0, dp(10), 0)
+            setPadding(dp(8), 0, dp(8), 0)
         }
         val nextBtn = TextView(this).apply {
             text = "›"
@@ -835,8 +876,24 @@ class MainActivity : AppCompatActivity() {
         bar.addView(prevBtn)
         bar.addView(dateTv)
         bar.addView(nextBtn)
+        if (calInfo.weekLabel.isNotBlank()) {
+            bar.addView(makePill(calInfo.weekLabel, cNeutralBg, cNeutralFg).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setPadding(dp(7), dp(3), dp(7), dp(3))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(6) }
+            })
+        }
         bar.addView(spacer)
-        if (statusText.isNotBlank()) {
+        if (calInfo.holiday.isNotBlank()) {
+            bar.addView(makePill(calInfo.holiday, cWarnBg, cWarnFg).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setPadding(dp(8), dp(3), dp(8), dp(3))
+                maxLines = 1
+            })
+        } else if (statusText.isNotBlank()) {
             bar.addView(TextView(this).apply {
                 text = statusText
                 setTextColor(if (statusSuccess) cSuccessFg else cSubtle)
@@ -899,7 +956,7 @@ class MainActivity : AppCompatActivity() {
         segContainer.visibility = View.VISIBLE
         cardContainer.removeAllViews()
         val countText = if (classes.isNotEmpty()) "${classes.size} ${if (classes.size == 1) "class" else "classes"}" else ""
-        cardContainer.addView(buildDateStepper(dateIso, countText))
+        cardContainer.addView(buildDateStepper(dateIso, countText, classes = classes))
         renderClassesList(classes, dayOffset)
         renderFooter()
         animateContentReveal(cardContainer)
@@ -959,8 +1016,9 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(10) }
         }
+        val wkTag = calendarCache?.currentWeek?.let { " · W$it" }.orEmpty()
         val semText = TextView(this).apply {
-            text = "${summary.semesterId.ifBlank { "Semester" }} · ${summary.thresholdPercent}% min"
+            text = "${summary.semesterId.ifBlank { "Semester" }}$wkTag · ${summary.thresholdPercent}% min"
             setTextColor(cText)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTypeface(null, Typeface.BOLD)
@@ -1131,7 +1189,8 @@ class MainActivity : AppCompatActivity() {
             buildDateStepper(
                 outcome.dateIso,
                 idleStatus,
-                statusSuccess = idleStatus == "All signed in"
+                statusSuccess = idleStatus == "All signed in",
+                classes = outcome.classes
             )
         )
 

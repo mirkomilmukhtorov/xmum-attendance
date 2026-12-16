@@ -475,6 +475,7 @@ def fetch_current_semester(session: Dict[str, Any], now: Optional[_dt.datetime] 
 def _normalize_class_record(raw: Dict[str, Any], default_date: str = "") -> Dict[str, Any]:
     return {
         "arrangeDate": str(raw.get("arrangeDate") or default_date).strip()[:10],
+        "week": str(raw.get("week") or "").strip(),
         "courseId": str(raw.get("courseId") or "").strip(),
         "courseCode": str(raw.get("courseCode") or "").strip(),
         "courseName": str(raw.get("courseName") or raw.get("openGroupName") or "").strip(),
@@ -848,6 +849,183 @@ def compute_attendance_summary(
         "overallRatePercent": overall_rate,
         "atRiskCount": at_risk_count,
         "courses": courses_out,
+    }
+
+
+# Official Malaysia & Selangor public holidays (2025-2027); XMUM portal calendar names override if present.
+_MY_SELANGOR_HOLIDAYS: Dict[str, str] = {
+    # 2025
+    "2025-01-01": "New Year's Day",
+    "2025-01-29": "Chinese New Year",
+    "2025-01-30": "Chinese New Year",
+    "2025-02-11": "Thaipusam",
+    "2025-03-18": "Nuzul Al-Quran",
+    "2025-03-31": "Hari Raya Aidilfitri",
+    "2025-04-01": "Hari Raya Aidilfitri",
+    "2025-05-01": "Labour Day",
+    "2025-05-12": "Wesak Day",
+    "2025-06-02": "Agong's Birthday",
+    "2025-06-07": "Hari Raya Haji",
+    "2025-06-27": "Awal Muharram",
+    "2025-08-31": "National Day",
+    "2025-09-01": "National Day (Observed)",
+    "2025-09-05": "Maulidur Rasul",
+    "2025-09-16": "Malaysia Day",
+    "2025-10-20": "Deepavali",
+    "2025-12-11": "Sultan of Selangor's Birthday",
+    "2025-12-25": "Christmas Day",
+    # 2026
+    "2026-01-01": "New Year's Day",
+    "2026-02-01": "Thaipusam",
+    "2026-02-02": "Thaipusam (Observed)",
+    "2026-02-17": "Chinese New Year",
+    "2026-02-18": "Chinese New Year",
+    "2026-03-07": "Nuzul Al-Quran",
+    "2026-03-20": "Hari Raya Aidilfitri",
+    "2026-03-21": "Hari Raya Aidilfitri",
+    "2026-05-01": "Labour Day",
+    "2026-05-27": "Hari Raya Haji",
+    "2026-05-31": "Wesak Day",
+    "2026-06-01": "Agong's Birthday",
+    "2026-06-17": "Awal Muharram",
+    "2026-08-25": "Maulidur Rasul",
+    "2026-08-31": "National Day",
+    "2026-09-16": "Malaysia Day",
+    "2026-11-08": "Deepavali",
+    "2026-11-09": "Deepavali (Observed)",
+    "2026-12-11": "Sultan of Selangor's Birthday",
+    "2026-12-25": "Christmas Day",
+    # 2027
+    "2027-01-01": "New Year's Day",
+    "2027-01-22": "Thaipusam",
+    "2027-02-06": "Chinese New Year",
+    "2027-02-07": "Chinese New Year",
+    "2027-02-08": "Chinese New Year (Observed)",
+    "2027-02-24": "Nuzul Al-Quran",
+    "2027-03-10": "Hari Raya Aidilfitri",
+    "2027-03-11": "Hari Raya Aidilfitri",
+    "2027-05-01": "Labour Day",
+    "2027-05-17": "Hari Raya Haji",
+    "2027-05-20": "Wesak Day",
+    "2027-06-07": "Agong's Birthday",
+    "2027-06-06": "Awal Muharram",
+    "2027-08-15": "Maulidur Rasul",
+    "2027-08-31": "National Day",
+    "2027-09-16": "Malaysia Day",
+    "2027-10-28": "Deepavali",
+    "2027-12-11": "Sultan of Selangor's Birthday",
+    "2027-12-25": "Christmas Day",
+}
+
+_CAL_DAY_COLS = (
+    ("sunday", "sunFestivalName", "sunRemark"),
+    ("monday", "monFestivalName", "monRemark"),
+    ("tuesday", "tuesFestivalName", "tuesRemark"),
+    ("wednesday", "wednesFestivalName", "wednesRemark"),
+    ("thursday", "thursFestivalName", "thursRemark"),
+    ("friday", "friFestivalName", "friRemark"),
+    ("saturday", "saturFestivalName", "saturRemark"),
+)
+
+
+def parse_academic_calendar(
+    records: Optional[List[Dict[str, Any]]],
+    *,
+    semester_id: str = "",
+    today_iso: Optional[str] = None,
+    now: Optional[_dt.datetime] = None,
+) -> Dict[str, Any]:
+    """Parse XMUM calendar/query rows into date->week and date->holiday maps (with MY/Selangor fallback)."""
+    ref_today = str(today_iso or get_kl_now(now)[0]).strip()[:10]
+    weeks_by_date: Dict[str, int] = {}
+    holidays_by_date: Dict[str, str] = dict(_MY_SELANGOR_HOLIDAYS)
+    current_week: Optional[int] = None
+    max_week = 0
+
+    for row in records or []:
+        if not isinstance(row, dict):
+            continue
+        ym = str(row.get("yearMonth") or "").strip()[:7]
+        wk_raw = row.get("week")
+        wk: Optional[int] = None
+        if wk_raw not in (None, ""):
+            try:
+                wk = int(wk_raw)
+                if wk > max_week:
+                    max_week = wk
+            except (TypeError, ValueError):
+                wk = None
+        if wk is not None and str(row.get("isCurrentWeek") or "").strip() == "1":
+            current_week = wk
+        if len(ym) != 7 or ym[4] != "-":
+            continue
+        for day_col, fest_col, rem_col in _CAL_DAY_COLS:
+            day_val = str(row.get(day_col) or "").strip()
+            if not day_val.isdigit():
+                continue
+            date_iso = f"{ym}-{int(day_val):02d}"
+            if wk is not None:
+                weeks_by_date[date_iso] = wk
+            fest = str(row.get(fest_col) or "").strip()
+            rem = str(row.get(rem_col) or "").strip()
+            label = fest or rem
+            if label:
+                holidays_by_date[date_iso] = label
+
+    if current_week is None and ref_today in weeks_by_date:
+        current_week = weeks_by_date[ref_today]
+
+    return {
+        "semesterId": semester_id,
+        "totalWeeks": max_week,
+        "currentWeek": current_week,
+        "weeksByDate": weeks_by_date,
+        "holidaysByDate": holidays_by_date,
+    }
+
+
+def fetch_academic_calendar(
+    session: Dict[str, Any],
+    semester_id: Optional[str] = None,
+    now: Optional[_dt.datetime] = None,
+) -> Dict[str, Any]:
+    """Fetch XMUM academic calendar (week numbers & portal festivals) for the semester."""
+    sem = semester_id or fetch_current_semester(session, now=now)
+    q = urllib.parse.quote(sem, safe="")
+    try:
+        res = acad_request(
+            session,
+            f"/mobile/api/jwxt-jcsj/calendar/query?yearSemesterId={q}&pageNo=1&pageSize=100",
+            method="GET",
+        )
+        data = res.get("data")
+        records = (data.get("records") or data.get("list") or []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    except Exception:
+        records = []
+    return parse_academic_calendar(records, semester_id=sem, now=now)
+
+
+def get_date_calendar_info(
+    date_iso: str,
+    calendar: Optional[Dict[str, Any]] = None,
+    classes: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Return compact {week, weekLabel, holiday} metadata for a given YYYY-MM-DD date."""
+    clean_date = str(date_iso or "").strip()[:10]
+    cal = calendar or {}
+    wk = (cal.get("weeksByDate") or {}).get(clean_date)
+    if wk is None and classes:
+        for c in classes:
+            raw_wk = str(c.get("week") or "").strip()
+            if raw_wk.isdigit():
+                wk = int(raw_wk)
+                break
+    holidays = cal.get("holidaysByDate") or _MY_SELANGOR_HOLIDAYS
+    holiday = str(holidays.get(clean_date) or "").strip()
+    return {
+        "week": wk,
+        "weekLabel": f"W{wk}" if wk is not None else "",
+        "holiday": holiday,
     }
 
 

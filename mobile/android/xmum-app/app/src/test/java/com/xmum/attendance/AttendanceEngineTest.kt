@@ -225,6 +225,22 @@ class AttendanceEngineTest {
     }
 
     @Test
+    fun academicCalendarWeeksAndHolidays() {
+        val calRows = listOf(
+            JSONObject("""{"week":12,"isCurrentWeek":"1","yearMonth":"2026-12","wednesday":"16","thursday":"17","thursFestivalName":"XMUM Day"}"""),
+            JSONObject("""{"week":13,"isCurrentWeek":"0","yearMonth":"2026-12","friday":"25"}""")
+        )
+        val cal = AttendanceClient.parseAcademicCalendar(calRows, semesterId = "2026/09", todayIso = "2026-12-16")
+        assertEquals(12, cal.currentWeek)
+        assertEquals(13, cal.totalWeeks)
+        assertEquals("W12", AttendanceClient.getDateCalendarInfo("2026-12-16", cal).weekLabel)
+        assertEquals("XMUM Day", AttendanceClient.getDateCalendarInfo("2026-12-17", cal).holiday)
+        val dec25 = AttendanceClient.getDateCalendarInfo("2026-12-25", cal)
+        assertEquals("W13", dec25.weekLabel)
+        assertEquals("Christmas Day", dec25.holiday)
+    }
+
+    @Test
     fun updaterSemverAndHostAllowlist() {
         assertTrue(UpdateChecker.isNewerVersion("v1.7.0", "1.6.6"))
         assertFalse(UpdateChecker.isNewerVersion("v1.6.6", "1.6.6"))

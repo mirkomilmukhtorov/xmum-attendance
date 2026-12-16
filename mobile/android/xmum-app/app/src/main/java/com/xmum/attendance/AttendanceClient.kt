@@ -31,7 +31,8 @@ data class ClassSession(
     val studentCourseSign: String = "",
     val isEnd: Boolean = false,
     val teacherMarkedAbsentLocked: Boolean = false,
-    val courseId: String = ""
+    val courseId: String = "",
+    val week: String = ""
 ) {
     val title: String
         get() = listOf(courseCode, courseName).filter { it.isNotBlank() }.joinToString(" ").ifBlank { "Class" }
@@ -126,6 +127,20 @@ data class AttendanceSummary(
     val atRiskCount: Int,
     val courses: List<CourseAttendanceStat>,
     val session: PortalSession? = null
+)
+
+data class AcademicCalendar(
+    val semesterId: String,
+    val totalWeeks: Int,
+    val currentWeek: Int?,
+    val weeksByDate: Map<String, Int>,
+    val holidaysByDate: Map<String, String>
+)
+
+data class DateCalendarInfo(
+    val week: Int?,
+    val weekLabel: String,
+    val holiday: String
 )
 
 object AttendanceClient {
@@ -580,7 +595,8 @@ object AttendanceClient {
                     studentCourseSign = raw.optString("studentCourseSign").trim(),
                     isEnd = isTruthyFlag(raw.opt("isEnd")),
                     teacherMarkedAbsentLocked = isTruthyFlag(raw.opt("teacherMarkedAbsentLocked")),
-                    courseId = raw.optString("courseId").trim()
+                    courseId = raw.optString("courseId").trim(),
+                    week = raw.optString("week").trim()
                 )
             )
         }
@@ -1036,5 +1052,153 @@ object AttendanceClient {
             pull(sess, sem)
         }
         return computeAttendanceSummary(recs, classes, semesterId = sem).copy(session = sess)
+    }
+
+    private val mySelangorHolidays: Map<String, String> = mapOf(
+        "2025-01-01" to "New Year's Day",
+        "2025-01-29" to "Chinese New Year",
+        "2025-01-30" to "Chinese New Year",
+        "2025-02-11" to "Thaipusam",
+        "2025-03-18" to "Nuzul Al-Quran",
+        "2025-03-31" to "Hari Raya Aidilfitri",
+        "2025-04-01" to "Hari Raya Aidilfitri",
+        "2025-05-01" to "Labour Day",
+        "2025-05-12" to "Wesak Day",
+        "2025-06-02" to "Agong's Birthday",
+        "2025-06-07" to "Hari Raya Haji",
+        "2025-06-27" to "Awal Muharram",
+        "2025-08-31" to "National Day",
+        "2025-09-01" to "National Day (Observed)",
+        "2025-09-05" to "Maulidur Rasul",
+        "2025-09-16" to "Malaysia Day",
+        "2025-10-20" to "Deepavali",
+        "2025-12-11" to "Sultan of Selangor's Birthday",
+        "2025-12-25" to "Christmas Day",
+        "2026-01-01" to "New Year's Day",
+        "2026-02-01" to "Thaipusam",
+        "2026-02-02" to "Thaipusam (Observed)",
+        "2026-02-17" to "Chinese New Year",
+        "2026-02-18" to "Chinese New Year",
+        "2026-03-07" to "Nuzul Al-Quran",
+        "2026-03-20" to "Hari Raya Aidilfitri",
+        "2026-03-21" to "Hari Raya Aidilfitri",
+        "2026-05-01" to "Labour Day",
+        "2026-05-27" to "Hari Raya Haji",
+        "2026-05-31" to "Wesak Day",
+        "2026-06-01" to "Agong's Birthday",
+        "2026-06-17" to "Awal Muharram",
+        "2026-08-25" to "Maulidur Rasul",
+        "2026-08-31" to "National Day",
+        "2026-09-16" to "Malaysia Day",
+        "2026-11-08" to "Deepavali",
+        "2026-11-09" to "Deepavali (Observed)",
+        "2026-12-11" to "Sultan of Selangor's Birthday",
+        "2026-12-25" to "Christmas Day",
+        "2027-01-01" to "New Year's Day",
+        "2027-01-22" to "Thaipusam",
+        "2027-02-06" to "Chinese New Year",
+        "2027-02-07" to "Chinese New Year",
+        "2027-02-08" to "Chinese New Year (Observed)",
+        "2027-02-24" to "Nuzul Al-Quran",
+        "2027-03-10" to "Hari Raya Aidilfitri",
+        "2027-03-11" to "Hari Raya Aidilfitri",
+        "2027-05-01" to "Labour Day",
+        "2027-05-17" to "Hari Raya Haji",
+        "2027-05-20" to "Wesak Day",
+        "2027-06-06" to "Awal Muharram",
+        "2027-06-07" to "Agong's Birthday",
+        "2027-08-15" to "Maulidur Rasul",
+        "2027-08-31" to "National Day",
+        "2027-09-16" to "Malaysia Day",
+        "2027-10-28" to "Deepavali",
+        "2027-12-11" to "Sultan of Selangor's Birthday",
+        "2027-12-25" to "Christmas Day"
+    )
+
+    private val calDayCols = listOf(
+        Triple("sunday", "sunFestivalName", "sunRemark"),
+        Triple("monday", "monFestivalName", "monRemark"),
+        Triple("tuesday", "tuesFestivalName", "tuesRemark"),
+        Triple("wednesday", "wednesFestivalName", "wednesRemark"),
+        Triple("thursday", "thursFestivalName", "thursRemark"),
+        Triple("friday", "friFestivalName", "friRemark"),
+        Triple("saturday", "saturFestivalName", "saturRemark")
+    )
+
+    fun parseAcademicCalendar(
+        records: List<JSONObject>,
+        semesterId: String = "",
+        todayIso: String = getMytDateIso()
+    ): AcademicCalendar {
+        val weeksByDate = HashMap<String, Int>()
+        val holidaysByDate = HashMap<String, String>(mySelangorHolidays)
+        var currentWeek: Int? = null
+        var maxWeek = 0
+
+        for (row in records) {
+            val ym = row.optString("yearMonth").trim().take(7)
+            val wk = optIntNullable(row, "week")
+            if (wk != null && wk > maxWeek) maxWeek = wk
+            if (wk != null && row.optString("isCurrentWeek").trim() == "1") {
+                currentWeek = wk
+            }
+            if (ym.length != 7 || ym[4] != '-') continue
+            for ((dayCol, festCol, remCol) in calDayCols) {
+                val dayNum = row.optString(dayCol).trim().toIntOrNull() ?: continue
+                val iso = String.format(Locale.ENGLISH, "%s-%02d", ym, dayNum)
+                if (wk != null) weeksByDate[iso] = wk
+                val label = row.optString(festCol).trim().ifBlank { row.optString(remCol).trim() }
+                if (label.isNotEmpty()) holidaysByDate[iso] = label
+            }
+        }
+        if (currentWeek == null) currentWeek = weeksByDate[todayIso.take(10)]
+        return AcademicCalendar(
+            semesterId = semesterId,
+            totalWeeks = maxWeek,
+            currentWeek = currentWeek,
+            weeksByDate = weeksByDate,
+            holidaysByDate = holidaysByDate
+        )
+    }
+
+    fun fetchAcademicCalendar(session: PortalSession, semesterId: String): AcademicCalendar {
+        val q = URLEncoder.encode(semesterId, "UTF-8")
+        val records = try {
+            val res = acadRequest(
+                session,
+                "/mobile/api/jwxt-jcsj/calendar/query?yearSemesterId=$q&pageNo=1&pageSize=100",
+                method = "GET"
+            )
+            val data = res.opt("data")
+            val arr = when (data) {
+                is JSONObject -> data.optJSONArray("records") ?: data.optJSONArray("list") ?: JSONArray()
+                is JSONArray -> data
+                else -> JSONArray()
+            }
+            (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+        } catch (_: Exception) {
+            emptyList()
+        }
+        return parseAcademicCalendar(records, semesterId = semesterId)
+    }
+
+    fun getDateCalendarInfo(
+        dateIso: String,
+        calendar: AcademicCalendar? = null,
+        classes: List<ClassSession>? = null
+    ): DateCalendarInfo {
+        val clean = dateIso.trim().take(10)
+        var wk = calendar?.weeksByDate?.get(clean)
+        if (wk == null && classes != null) {
+            for (c in classes) {
+                val parsed = c.week.trim().toIntOrNull()
+                if (parsed != null) {
+                    wk = parsed
+                    break
+                }
+            }
+        }
+        val hol = (calendar?.holidaysByDate ?: mySelangorHolidays)[clean].orEmpty()
+        return DateCalendarInfo(week = wk, weekLabel = if (wk != null) "W$wk" else "", holiday = hol)
     }
 }

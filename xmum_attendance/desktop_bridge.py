@@ -18,8 +18,10 @@ from .background import disable_background_watch, is_background_watch_installed
 from .client import (
     PORTAL_ATTENDANCE_URL,
     AuthError,
+    fetch_academic_calendar,
     fetch_attendance_summary,
     fetch_classes_for_date,
+    get_date_calendar_info,
     get_kl_now,
     get_status_code,
     is_class_ended,
@@ -169,6 +171,7 @@ class DesktopController:
         checkin_runner: Optional[Callable[..., Tuple[Optional[Dict[str, Any]], Dict[str, Any]]]] = None,
         fetch_date_fn: Optional[Callable[..., Dict[str, Any]]] = None,
         fetch_stats_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+        fetch_calendar_fn: Callable[..., Dict[str, Any]] = fetch_academic_calendar,
         load_creds_fn: Callable[[], Tuple[str, str]] = load_credentials,
         save_creds_fn: Callable[[str, str], Any] = save_credentials,
         list_accounts_fn: Callable[[], List[str]] = list_saved_accounts,
@@ -203,6 +206,7 @@ class DesktopController:
         self._checkin_runner = checkin_runner
         self._fetch_date_fn = fetch_date_fn or fetch_classes_for_date
         self._fetch_stats_fn = fetch_stats_fn or fetch_attendance_summary
+        self._fetch_calendar_fn = fetch_calendar_fn
         self._load_creds = load_creds_fn
         self._save_creds = save_creds_fn
         self._list_accounts = list_accounts_fn
@@ -248,6 +252,8 @@ class DesktopController:
         self._semester_id: Optional[str] = None
         self._schedule_cache: Dict[str, Dict[str, Any]] = {}
         self._stats_cache: Optional[Dict[str, Any]] = None
+        self._calendar_cache: Optional[Dict[str, Any]] = None
+        self._calendar_loading: bool = False
         self._last_today: Dict[str, Any] = {}
         self._active_req_id = 0
         self._active_offset = 0
@@ -404,6 +410,57 @@ class DesktopController:
 
         threading.Thread(target=bg, daemon=True).start()
 
+    def _date_cal_meta(self, date_iso: str, classes: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+        return get_date_calendar_info(date_iso, calendar=self._calendar_cache, classes=classes)
+
+    def _current_week_label(self) -> str:
+        cal = self._calendar_cache or {}
+        wk = cal.get("currentWeek")
+        if wk is not None:
+            return f"W{wk}"
+        today_iso = get_kl_now()[0]
+        raw_cls = list(self._last_today.get("raw_classes") or [])
+        return str(get_date_calendar_info(today_iso, calendar=self._calendar_cache, classes=raw_cls).get("weekLabel") or "")
+
+    def _ensure_calendar_bg(self, session: Optional[Dict[str, Any]], semester_id: Optional[str]) -> None:
+        if not self._enable_bg or session is None or self._stop_event.is_set():
+            return
+        with self._cond:
+            if self._calendar_cache is not None or self._calendar_loading:
+                return
+            self._calendar_loading = True
+
+        def bg() -> None:
+            try:
+                cal = self._fetch_calendar_fn(session, semester_id=semester_id)
+            except Exception:
+                cal = None
+            with self._cond:
+                self._calendar_loading = False
+                if not isinstance(cal, dict) or self._stop_event.is_set():
+                    return
+                self._calendar_cache = cal
+                # Hydrate currently visible view and cached today view with week & holiday metadata
+                if self._last_today.get("view"):
+                    tv = self._last_today["view"]
+                    tmeta = get_date_calendar_info(tv.get("dateIso", ""), calendar=cal, classes=self._last_today.get("raw_classes"))
+                    tv["weekLabel"] = tmeta["weekLabel"]
+                    tv["holiday"] = tmeta["holiday"]
+                scr = self._view.get("screen")
+                if scr in ("today", "schedule") and self._view.get("dateIso"):
+                    raw_c = self._last_today.get("raw_classes") if scr == "today" else None
+                    meta = get_date_calendar_info(self._view["dateIso"], calendar=cal, classes=raw_c)
+                    self._view["weekLabel"] = meta["weekLabel"]
+                    self._view["holiday"] = meta["holiday"]
+                    self._emit_locked()
+                elif scr == "stats":
+                    wk = cal.get("currentWeek")
+                    if wk is not None:
+                        self._view["weekLabel"] = f"W{wk}"
+                        self._emit_locked()
+
+        threading.Thread(target=bg, daemon=True).start()
+
     def _cleanup_legacy_bg_once(self) -> None:
         if self._bg_watch_cleaned or not self._enable_bg:
             return
@@ -557,6 +614,8 @@ class DesktopController:
             self._semester_id = None
             self._schedule_cache.clear()
             self._stats_cache = None
+            self._calendar_cache = None
+            self._calendar_loading = False
             self._last_today.clear()
             self._view = {
                 "screen": "login",
@@ -742,6 +801,8 @@ class DesktopController:
 
                 st = outcome["status"]
                 date_label = _format_compact_date(date_iso, date_iso)
+                cal_meta = self._date_cal_meta(date_iso, classes)
+                self._ensure_calendar_bg(self._session, self._semester_id)
                 if st == "signed_in":
                     first = outcome["results"][0]
                     today_view = {
@@ -754,6 +815,8 @@ class DesktopController:
                         "classes": [_serialize_class(c, "today", day_offset=0) for c in classes],
                         "dateIso": date_iso,
                         "dateLabel": date_label,
+                        "weekLabel": cal_meta["weekLabel"],
+                        "holiday": cal_meta["holiday"],
                         "username": username,
                     }
                     with self._cond:
@@ -784,6 +847,8 @@ class DesktopController:
                         "classes": [_serialize_class(c, "today", day_offset=0) for c in classes],
                         "dateIso": date_iso,
                         "dateLabel": date_label,
+                        "weekLabel": cal_meta["weekLabel"],
+                        "holiday": cal_meta["holiday"],
                         "username": username,
                     }
                     with self._cond:
@@ -808,6 +873,8 @@ class DesktopController:
                         "classes": [_serialize_class(c, "today", day_offset=0) for c in classes],
                         "dateIso": date_iso,
                         "dateLabel": date_label,
+                        "weekLabel": cal_meta["weekLabel"],
+                        "holiday": cal_meta["holiday"],
                         "username": username,
                     }
                     with self._cond:
@@ -924,6 +991,7 @@ class DesktopController:
             cached = self._schedule_cache.get(target_iso)
             if not force_refresh and cached is not None:
                 classes = list(cached.get("classes") or [])
+                cmeta = self._date_cal_meta(target_iso, classes)
                 self._view = {
                     "screen": "schedule",
                     "activeDay": key,
@@ -931,6 +999,8 @@ class DesktopController:
                     "dayOffset": delta,
                     "dateIso": target_iso,
                     "dateLabel": date_label,
+                    "weekLabel": cmeta["weekLabel"],
+                    "holiday": cmeta["holiday"],
                     "loading": False,
                     "classes": [_serialize_class(c, key, day_offset=delta) for c in classes],
                 }
@@ -941,6 +1011,7 @@ class DesktopController:
             req_id = self._active_req_id
             cur_session = self._session
             cur_sem = self._semester_id
+            cmeta_init = self._date_cal_meta(target_iso)
             self._view = {
                 "screen": "schedule",
                 "activeDay": key,
@@ -948,6 +1019,8 @@ class DesktopController:
                 "dayOffset": delta,
                 "dateIso": target_iso,
                 "dateLabel": date_label,
+                "weekLabel": cmeta_init["weekLabel"],
+                "holiday": cmeta_init["holiday"],
                 "loading": True,
                 "classes": [],
             }
@@ -974,6 +1047,7 @@ class DesktopController:
                         "semester_id": self._semester_id,
                         "session": self._session,
                     }
+                    cmeta = self._date_cal_meta(target_iso, classes)
                     if delta == 0:
                         today_view = {
                             "screen": "today",
@@ -985,6 +1059,8 @@ class DesktopController:
                             "classes": [_serialize_class(c, "today", day_offset=0) for c in classes],
                             "dateIso": target_iso,
                             "dateLabel": date_label,
+                            "weekLabel": cmeta["weekLabel"],
+                            "holiday": cmeta["holiday"],
                             "username": username,
                         }
                         if not self._last_today:
@@ -998,10 +1074,13 @@ class DesktopController:
                             "dayOffset": delta,
                             "dateIso": target_iso,
                             "dateLabel": date_label,
+                            "weekLabel": cmeta["weekLabel"],
+                            "holiday": cmeta["holiday"],
                             "loading": False,
                             "classes": [_serialize_class(c, key, day_offset=delta) for c in classes],
                         }
                     self._emit_locked()
+                self._ensure_calendar_bg(self._session, self._semester_id)
             except AuthError as exc:
                 with self._cond:
                     if req_id != self._active_req_id:
@@ -1037,6 +1116,7 @@ class DesktopController:
                     "screen": "stats",
                     "activeDay": "stats",
                     "dayOffset": self._active_offset,
+                    "weekLabel": self._current_week_label(),
                     "loading": False,
                     **cached,
                 }
@@ -1051,6 +1131,7 @@ class DesktopController:
                 "screen": "stats",
                 "activeDay": "stats",
                 "dayOffset": self._active_offset,
+                "weekLabel": self._current_week_label(),
                 "loading": True,
                 "semesterId": cur_sem or "",
                 "thresholdPercent": 80,
@@ -1087,10 +1168,12 @@ class DesktopController:
                         "screen": "stats",
                         "activeDay": "stats",
                         "dayOffset": self._active_offset,
+                        "weekLabel": self._current_week_label(),
                         "loading": False,
                         **payload,
                     }
                     self._emit_locked()
+                self._ensure_calendar_bg(self._session, self._semester_id)
             except AuthError as exc:
                 with self._cond:
                     if req_id != self._active_req_id:

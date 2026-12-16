@@ -4703,6 +4703,96 @@ const expectedRsa = process.argv[2];
             time.sleep(0.02)
         self.assertEqual(len(stats_calls), 2)
 
+    def test_academic_calendar_holidays_and_ios_stats_parity(self):
+        from xmum_attendance.client import get_date_calendar_info, parse_academic_calendar
+        from xmum_attendance.desktop_bridge import DesktopController
+
+        rows = [
+            {
+                "week": 12,
+                "isCurrentWeek": "1",
+                "yearMonth": "2026-12",
+                "sunday": "13",
+                "monday": "14",
+                "tuesday": "15",
+                "wednesday": "16",
+                "thursday": "17",
+                "friday": "18",
+                "saturday": "19",
+                "thursFestivalName": "XMUM Founder Day",
+            },
+            {
+                "week": 13,
+                "isCurrentWeek": "0",
+                "yearMonth": "2026-12",
+                "friday": "25",
+            },
+        ]
+        cal = parse_academic_calendar(rows, semester_id="2026/09", today_iso="2026-12-16")
+        self.assertEqual(cal["currentWeek"], 12)
+        self.assertEqual(cal["totalWeeks"], 13)
+        self.assertEqual(get_date_calendar_info("2026-12-16", cal)["weekLabel"], "W12")
+        # Portal festival name takes priority
+        self.assertEqual(get_date_calendar_info("2026-12-17", cal)["holiday"], "XMUM Founder Day")
+        # Built-in Malaysia/Selangor holiday fallback works when portal leaves festival blank
+        dec25 = get_date_calendar_info("2026-12-25", cal)
+        self.assertEqual(dec25["weekLabel"], "W13")
+        self.assertEqual(dec25["holiday"], "Christmas Day")
+        # Fallback to class row week when calendar cache not yet loaded
+        self.assertEqual(get_date_calendar_info("2026-12-16", None, [{"week": "12"}])["weekLabel"], "W12")
+
+        # DesktopController propagates weekLabel and holiday on schedule views
+        args = argparse.Namespace(reset=False, no_ap_sync=True, no_wifi_refresh=True, no_wifi_switch=True, status=True, code="", ap_hud=False)
+        ctrl = DesktopController(
+            args,
+            fetch_date_fn=lambda u, p, date_iso=None, **_kw: {
+                "status": "status_only",
+                "date_iso": date_iso,
+                "semester_id": "2026/09",
+                "classes": [],
+                "session": {"tok": 1},
+            },
+            load_creds_fn=lambda: ("CST2309001", "pw"),
+            list_accounts_fn=lambda: ["CST2309001"],
+            load_prefs_fn=lambda: {"refresh_wifi": True, "auto_checkin_ap": False},
+            save_prefs_fn=lambda _p: None,
+            enable_background_threads=False,
+        )
+        ctrl._calendar_cache = cal
+        ctrl._schedule_cache["2026-12-25"] = {"date_iso": "2026-12-25", "classes": [], "semester_id": "2026/09", "session": {"tok": 1}}
+        info_25 = ctrl._date_cal_meta("2026-12-25")
+        self.assertEqual(info_25["weekLabel"], "W13")
+        self.assertEqual(info_25["holiday"], "Christmas Day")
+
+        # Verify iOS Scriptable JS parity for calendar + stats via Node when available
+        node_bin = shutil.which("node")
+        if node_bin:
+            script_path = Path(__file__).resolve().parent.parent / "mobile" / "ios" / "XMUM-Attendance-Scriptable.js"
+            js_test = r"""
+const mod = require(process.argv[1]);
+const cal = mod.parseAcademicCalendar(
+  [{ week: 12, isCurrentWeek: "1", yearMonth: "2026-12", wednesday: "16", thursday: "17", thursFestivalName: "XMUM Day" }, { week: 13, yearMonth: "2026-12", friday: "25" }],
+  { semesterId: "2026/09", todayISO: "2026-12-16" }
+);
+const d16 = mod.getDateCalendarInfo("2026-12-16", cal);
+const d17 = mod.getDateCalendarInfo("2026-12-17", cal);
+const d25 = mod.getDateCalendarInfo("2026-12-25", cal);
+if (d16.weekLabel !== "W12" || d17.holiday !== "XMUM Day" || d25.weekLabel !== "W13" || d25.holiday !== "Christmas Day") {
+  throw new Error("Calendar mismatch: " + JSON.stringify({ d16, d17, d25 }));
+}
+const sum = mod.computeAttendanceSummary(
+  [{ courseId: "1", courseCode: "MAT315", courseName: "Time Series", attendedCount: 19, absentCount: 4, attendedLearningTime: 38, absenceHours: 8, actualLearningTime: 46, attendanceRatePercent: 83, noPhysicalClass: false }],
+  [0,1,2,3,4].map((i) => ({ courseId: "1", courseCode: "MAT315", arrangeDate: "2026-12-" + (20 + i), startClassTime: "13:00", endClassTime: "15:00", studentCourseSign: "0" })),
+  { semesterId: "2026/09", todayISO: "2026-12-16", nowHHMM: "16:00" }
+);
+if (sum.overallRatePercent !== 83 || sum.courses[0].skipLabel !== "1 skip left") {
+  throw new Error("Stats mismatch: " + JSON.stringify(sum));
+}
+console.log("IOS_PARITY_OK");
+"""
+            proc = subprocess.run([node_bin, "-e", js_test, str(script_path)], capture_output=True, text=True, check=True)
+            self.assertIn("IOS_PARITY_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

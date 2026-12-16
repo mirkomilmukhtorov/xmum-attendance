@@ -597,6 +597,38 @@
       font-weight: 600;
     }
 
+    .week-badge {
+      display: inline-flex;
+      align-items: center;
+      height: 20px;
+      padding: 0 7px;
+      border-radius: 999px;
+      background: var(--neutral-bg);
+      color: var(--neutral-fg);
+      font-size: 11px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      margin-left: 2px;
+      flex-shrink: 0;
+    }
+
+    .holiday-pill {
+      display: inline-flex;
+      align-items: center;
+      height: 22px;
+      padding: 0 9px;
+      border-radius: 999px;
+      background: var(--warn-bg);
+      color: var(--warn-fg);
+      font-size: 11.5px;
+      font-weight: 600;
+      max-width: 190px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      flex-shrink: 0;
+    }
+
     /* Focal confirmation banner + SVG checkmark stroke draw */
     .status-banner {
       display: flex;
@@ -1678,15 +1710,19 @@
         return `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>`;
       }
 
-      function renderDateStrip(dateLabel, statusText, statusTone) {
+      function renderDateStrip(dateLabel, statusText, statusTone, weekLabel, holiday) {
+        const rightHtml = holiday
+          ? `<span class="holiday-pill" title="${esc(holiday)}">${esc(holiday)}</span>`
+          : (statusText ? `<span class="date-status" data-tone="${esc(statusTone || "neutral")}">${esc(statusText)}</span>` : "");
         return `
           <div class="date-strip">
             <div class="date-nav">
               <button type="button" class="step-btn" data-step-day="-1" aria-label="Previous day" title="Previous day">${svgChevLeft()}</button>
               <span class="date-label">${esc(dateLabel || "")}</span>
               <button type="button" class="step-btn" data-step-day="1" aria-label="Next day" title="Next day">${svgChevRight()}</button>
+              ${weekLabel ? `<span class="week-badge">${esc(weekLabel)}</span>` : ""}
             </div>
-            ${statusText ? `<span class="date-status" data-tone="${esc(statusTone || "neutral")}">${esc(statusText)}</span>` : ""}
+            ${rightHtml}
           </div>`;
       }
 
@@ -1817,6 +1853,8 @@
           headline: v.headline,
           dateIso: v.dateIso,
           dateLabel: v.dateLabel,
+          weekLabel: v.weekLabel,
+          holiday: v.holiday,
           apStatus: v.apStatus,
           apMessage: v.apMessage,
           error: v.error,
@@ -1848,7 +1886,7 @@
           const statusTxt = isOk ? "" : (v.headline || "No open attendance");
           const statusTone = statusTxt === "All signed in" ? "success" : "neutral";
           let body = `<div class="view-stage">`;
-          body += renderDateStrip(v.dateLabel || v.dateIso || "", statusTxt, statusTone);
+          body += renderDateStrip(v.dateLabel || v.dateIso || "", statusTxt, statusTone, v.weekLabel || "", v.holiday || "");
           if (isOk) {
             body += `
               <div class="status-banner" role="status">
@@ -1875,7 +1913,7 @@
           if (v.loading) {
             elCardBody.innerHTML = `
               <div class="view-stage">
-                ${renderDateStrip(dateLabel, "Loading…", "neutral")}
+                ${renderDateStrip(dateLabel, "Loading…", "neutral", v.weekLabel || "", v.holiday || "")}
                 <div class="loading-center" style="min-height:190px">
                   <div class="progress-track" role="progressbar" aria-label="Loading schedule"><div class="progress-fill"></div></div>
                 </div>
@@ -1887,7 +1925,7 @@
           const countLbl = list.length ? `${list.length} ${list.length === 1 ? "class" : "classes"}` : "";
           elCardBody.innerHTML = `
             <div class="view-stage">
-              ${renderDateStrip(dateLabel, countLbl, "neutral")}
+              ${renderDateStrip(dateLabel, countLbl, "neutral", v.weekLabel || "", v.holiday || "")}
               ${renderClassesHtml(list, v.dayOffset === 0)}
             </div>`;
           wireDateStepper(elCardBody);
@@ -1896,6 +1934,7 @@
 
         if (screen === "stats") {
           const sem = v.semesterId || "";
+          const wkLbl = v.weekLabel || "";
           const thresh = v.thresholdPercent || 80;
           const avg = v.overallRatePercent;
           const avgTone = avg == null ? "neutral" : (avg < thresh ? "danger" : (avg < 85 ? "warn" : "success"));
@@ -1903,6 +1942,7 @@
             <div class="stats-strip">
               <div class="stats-head-left">
                 <span class="stats-sem">${esc(sem || "Semester")}</span>
+                ${wkLbl ? `<span class="week-badge">${esc(wkLbl)}</span>` : ""}
                 <span class="stats-min">· ${esc(thresh)}% min</span>
               </div>
               <div class="stats-head-right">
