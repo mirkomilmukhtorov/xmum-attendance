@@ -32,13 +32,13 @@ def run_windows_webview(args: Any) -> Optional[int]:
     )
     bridge = DesktopBridgeServer(controller)
     url = bridge.start()
-    win_h = 668 + (62 if controller.hud_enabled else 0)
+    win_h = 568 + (58 if controller.hud_enabled else 0)
 
     try:
         window = webview.create_window(
             "XMUM Attendance",
             url=url,
-            width=548,
+            width=504,
             height=win_h,
             resizable=False,
             background_color="#F5F5F7",

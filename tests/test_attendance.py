@@ -527,12 +527,16 @@ class TestAttendance(unittest.TestCase):
             pp = Path(tmp) / "prefs.json"
             self.assertEqual(
                 load_prefs(prefs_path=pp, platform="darwin"),
-                {"refresh_wifi": True, "watch_enabled": True, "sync_room_ap": True},
+                {"refresh_wifi": True, "watch_enabled": True, "sync_room_ap": True, "auto_checkin_ap": False},
             )
-            save_prefs({"refresh_wifi": False, "watch_enabled": False, "sync_room_ap": False}, prefs_path=pp, platform="darwin")
+            save_prefs(
+                {"refresh_wifi": False, "watch_enabled": False, "sync_room_ap": False, "auto_checkin_ap": True},
+                prefs_path=pp,
+                platform="darwin",
+            )
             self.assertEqual(
                 load_prefs(prefs_path=pp, platform="darwin"),
-                {"refresh_wifi": False, "watch_enabled": False, "sync_room_ap": False},
+                {"refresh_wifi": False, "watch_enabled": False, "sync_room_ap": False, "auto_checkin_ap": True},
             )
 
         # Notifier commands
@@ -4429,8 +4433,134 @@ const expectedRsa = process.argv[2];
             post_action({"action": "set_pref", "key": "refresh_wifi", "value": False})
             self.assertFalse(prefs_box["refresh_wifi"])
             self.assertFalse(ctrl.get_state()["prefs"]["refresh_wifi"])
+
+            # 6. Week stepping (step_day beyond +/-1) and open_portal action
+            post_action({"action": "step_day", "delta": -1})
+            st_d2 = wait_screen("schedule")
+            self.assertEqual(st_d2["view"]["dayOffset"], -2)
+            self.assertEqual(st_d2["view"]["dayKey"], "custom")
+            self.assertNotIn("CST2309001", st_d2["view"]["dateLabel"])
+
+            post_action({"action": "load_day", "dayKey": "today"})
+            st_back = wait_screen("today")
+            self.assertEqual(st_back["view"]["dayOffset"], 0)
         finally:
             bridge.stop()
+
+    def test_desktop_smart_auto_checkin_and_portal_shortcut(self):
+        from xmum_attendance.client import PORTAL_ATTENDANCE_URL
+        from xmum_attendance.desktop_bridge import DesktopController
+
+        prefs_box = {"refresh_wifi": True, "auto_checkin_ap": False}
+        opened_urls = []
+        notifications = []
+        restores = []
+        runner_calls = []
+        ap_state = {"status": "matched"}
+        fail_next = {"flag": False}
+
+        open_cls = {
+            "arrangeDate": "2026-12-16",
+            "courseCode": "CST305",
+            "courseName": "Computer Networks",
+            "roomName": "A2#G11",
+            "roomNumber": "120",
+            "startClassTime": "14:00",
+            "endClassTime": "16:00",
+            "settingId": "s_net",
+            "attendanceStatus": "0",
+            "studentCourseSign": "1",
+        }
+
+        def fake_runner(u, p, **kw):
+            runner_calls.append({"user": u, "target": kw.get("target_setting_id"), "do_refresh": kw.get("do_refresh")})
+            if fail_next["flag"]:
+                return {
+                    "status": "failed",
+                    "date_iso": "2026-12-16",
+                    "semester_id": "2026/09",
+                    "classes": [open_cls],
+                    "message": "Invalid PIN code",
+                }, {"on_campus": True}
+            signed = dict(open_cls, attendanceStatus="1")
+            return {
+                "status": "signed_in",
+                "date_iso": "2026-12-16",
+                "semester_id": "2026/09",
+                "results": [signed],
+                "classes": [signed],
+                "session": {"tok": 1},
+            }, {"on_campus": True}
+
+        args = argparse.Namespace(
+            reset=False,
+            no_ap_sync=False,
+            no_wifi_refresh=False,
+            no_wifi_switch=False,
+            status=False,
+            code="",
+            ap_hud=False,
+        )
+        ctrl = DesktopController(
+            args,
+            on_restore_window=lambda: restores.append(True),
+            checkin_runner=fake_runner,
+            load_creds_fn=lambda: ("CST2309001", "pw"),
+            list_accounts_fn=lambda: ["CST2309001"],
+            load_prefs_fn=lambda: dict(prefs_box),
+            save_prefs_fn=lambda p: prefs_box.update(p),
+            check_ap_fn=lambda room, **_kw: dict(ap_state),
+            notify_fn=lambda t, m: notifications.append((t, m)),
+            open_url_fn=lambda u: opened_urls.append(u),
+            enable_background_threads=False,
+        )
+
+        # Open Portal shortcut invokes hardcoded XMUM portal URL
+        res_portal = ctrl.handle_action({"action": "open_portal"})
+        self.assertTrue(res_portal["ok"])
+        self.assertEqual(opened_urls, [PORTAL_ATTENDANCE_URL])
+
+        # Default opt-in OFF: watcher shows open_alert, notifies, restores window, does NOT auto-submit
+        self.assertFalse(ctrl.get_state()["prefs"]["auto_checkin_ap"])
+        self.assertEqual(ctrl._handle_watcher_open([open_cls], [open_cls]), "alert")
+        self.assertEqual(len(runner_calls), 0)
+        self.assertEqual(len(restores), 1)
+        self.assertEqual(ctrl.get_state()["view"]["screen"], "open_alert")
+        self.assertEqual(notifications[-1][0], "Attendance open")
+
+        # Enable opt-in auto_checkin_ap, but AP is NOT matched -> still alerts, never auto-submits
+        ctrl.handle_action({"action": "set_pref", "key": "auto_checkin_ap", "value": True})
+        self.assertTrue(prefs_box["auto_checkin_ap"])
+        ap_state["status"] = "different_ap"
+        self.assertEqual(ctrl._handle_watcher_open([open_cls], [open_cls]), "alert")
+        self.assertEqual(len(runner_calls), 0)
+
+        # AP matched -> auto check-in runs with do_refresh=False and sends confirmation notification without popping window
+        ap_state["status"] = "matched"
+        restores_before = len(restores)
+        self.assertEqual(ctrl._handle_watcher_open([open_cls], [open_cls]), "auto_checkin")
+        deadline = time.time() + 3.0
+        while time.time() < deadline and ctrl.get_state()["view"].get("screen") != "today":
+            time.sleep(0.02)
+        self.assertEqual(ctrl.get_state()["view"]["screen"], "today")
+        self.assertEqual(ctrl.get_state()["view"]["headline"], "Signed in")
+        self.assertEqual(runner_calls[-1]["target"], "s_net")
+        self.assertFalse(runner_calls[-1]["do_refresh"])
+        self.assertEqual(len(restores), restores_before)
+        self.assertEqual(notifications[-1][0], "Signed in automatically")
+
+        # Auto check-in failure (PIN required) notifies AND restores window so student can enter PIN
+        ctrl._auto_checked_ids.clear()
+        fail_next["flag"] = True
+        self.assertEqual(ctrl._handle_watcher_open([open_cls], [open_cls]), "auto_checkin")
+        deadline = time.time() + 3.0
+        while time.time() < deadline and ctrl.get_state()["view"].get("screen") != "error":
+            time.sleep(0.02)
+        st_pin = ctrl.get_state()["view"]
+        self.assertEqual(st_pin["screen"], "error")
+        self.assertTrue(st_pin["askPin"])
+        self.assertEqual(len(restores), restores_before + 1)
+        self.assertEqual(notifications[-1][0], "PIN required")
 
 
 if __name__ == "__main__":

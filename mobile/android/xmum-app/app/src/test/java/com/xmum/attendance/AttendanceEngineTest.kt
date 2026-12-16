@@ -146,6 +146,29 @@ class AttendanceEngineTest {
     }
 
     @Test
+    fun countdownAndCompactDateFormatting() {
+        val cls = ClassSession(
+            arrangeDate = "2026-12-16",
+            courseCode = "MAT203",
+            courseName = "Statistics",
+            roomName = "A4#G10",
+            roomNumber = "140",
+            startClassTime = "15:00",
+            endClassTime = "17:00",
+            settingId = "s1",
+            attendanceStatus = "0",
+            signInStatus = "0"
+        )
+        assertEquals(Pair("In 18m", "soon"), AttendanceClient.formatCountdown(cls, "14:42"))
+        assertEquals(Pair("In 2h 15m", "later"), AttendanceClient.formatCountdown(cls, "12:45"))
+        assertEquals(Pair("Live · 45m left", "live"), AttendanceClient.formatCountdown(cls, "16:15"))
+        assertNull(AttendanceClient.formatCountdown(cls, "17:00"))
+        assertEquals("Wed, Dec 16", AttendanceClient.formatCompactDate("2026-12-16", "2026-12-16"))
+        assertEquals("Fri, Jan 1, 2027", AttendanceClient.formatCompactDate("2027-01-01", "2026-12-16"))
+        assertTrue(AttendanceClient.PORTAL_ATTENDANCE_URL.startsWith("https://acad.xmu.edu.my/"))
+    }
+
+    @Test
     fun updaterSemverAndHostAllowlist() {
         assertTrue(UpdateChecker.isNewerVersion("v1.7.0", "1.6.6"))
         assertFalse(UpdateChecker.isNewerVersion("v1.6.6", "1.6.6"))

@@ -248,6 +248,11 @@ def run_macos_webview(args: Any) -> int:
         if ctrl is not None:
             ctrl.start_checkin()
 
+    def _tray_portal(_self: Any, _cmd: Any, _sender: Any) -> None:
+        ctrl = controller_ref[0]
+        if ctrl is not None:
+            ctrl.handle_action({"action": "open_portal"})
+
     def _tray_quit(_self: Any, _cmd: Any, _sender: Any) -> None:
         stop_runloop()
 
@@ -260,6 +265,7 @@ def run_macos_webview(args: Any) -> int:
         (b"userContentController:didReceiveScriptMessage:", cb_v_obj2(_did_receive_script_msg), b"v@:@@"),
         (b"onTrayOpen:", cb_v_obj(_tray_open), b"v@:@"),
         (b"onTrayCheckIn:", cb_v_obj(_tray_checkin), b"v@:@"),
+        (b"onTrayPortal:", cb_v_obj(_tray_portal), b"v@:@"),
         (b"onTrayQuit:", cb_v_obj(_tray_quit), b"v@:@"),
     ]
     for s_name, cb, sig in methods:
@@ -333,6 +339,7 @@ def run_macos_webview(args: Any) -> int:
         msg_obj(tray_menu, sel(b"addItem:"), msg_void(cls(b"NSMenuItem"), sel(b"separatorItem")))
         msg_obj(tray_menu, sel(b"addItem:"), make_menu_item("Open Attendance", b"onTrayOpen:", "", target=delegate))
         msg_obj(tray_menu, sel(b"addItem:"), make_menu_item("Check In Now", b"onTrayCheckIn:", "", target=delegate))
+        msg_obj(tray_menu, sel(b"addItem:"), make_menu_item("Open Portal", b"onTrayPortal:", "", target=delegate))
         msg_obj(tray_menu, sel(b"addItem:"), msg_void(cls(b"NSMenuItem"), sel(b"separatorItem")))
         msg_obj(tray_menu, sel(b"addItem:"), make_menu_item("Quit", b"onTrayQuit:", "", target=delegate))
         msg_obj(si, sel(b"setMenu:"), tray_menu)
@@ -352,9 +359,9 @@ def run_macos_webview(args: Any) -> int:
     bridge_ref[0] = bridge
     url_str = bridge.start()
 
-    # Window geometry
-    win_w = 548.0
-    win_h = 664.0 + (62.0 if controller.hud_enabled else 0.0)
+    # Window geometry (compact native utility sheet)
+    win_w = 500.0
+    win_h = 560.0 + (58.0 if controller.hud_enabled else 0.0)
     rect = _NSRect(_NSPoint(0.0, 0.0), _NSSize(win_w, win_h))
 
     # Seamless Apple FullSizeContentView window tinted #F5F5F7

@@ -12,6 +12,7 @@ import java.time.LocalDate
 import java.time.ZoneOffset
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 class AuthError(message: String, val casCode: String = "") : Exception(message)
 class PortalError(message: String) : Exception(message)
@@ -98,6 +99,7 @@ object AttendanceClient {
     private const val ACAD_BASE = "https://acad.xmu.edu.my"
     private const val SHIRO_CAS_URL = "$ACAD_BASE/pc/shiro-cas"
     private const val TRY_LOGIN_URL = "$ACAD_BASE/pc/tryLoginUserInfo"
+    const val PORTAL_ATTENDANCE_URL = "$ACAD_BASE/pc/#/ly-cea-mlxyjw-jxgc-ktkq/student/myAttendance?index=grd"
     private const val DESKTOP_UA =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) " +
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -123,6 +125,46 @@ object AttendanceClient {
 
     fun getMytHHmm(): String {
         return ZonedDateTime.now(MYT_OFFSET).format(DateTimeFormatter.ofPattern("HH:mm"))
+    }
+
+    fun formatCompactDate(dateIso: String, todayIso: String = getMytDateIso(0L)): String {
+        return try {
+            val d = LocalDate.parse(dateIso.trim().take(10))
+            val refYear = try {
+                LocalDate.parse(todayIso.trim().take(10)).year
+            } catch (_: Exception) {
+                d.year
+            }
+            val pattern = if (d.year == refYear) "EEE, MMM d" else "EEE, MMM d, yyyy"
+            d.format(DateTimeFormatter.ofPattern(pattern, Locale.ENGLISH))
+        } catch (_: Exception) {
+            dateIso
+        }
+    }
+
+    fun formatCountdown(cls: ClassSession, nowHHmm: String = getMytHHmm()): Pair<String, String>? {
+        val nowM = toMinutes(nowHHmm)
+        val startM = toMinutes(cls.startClassTime)
+        val endM = toMinutes(cls.endClassTime)
+        if (nowM < 0 || startM < 0 || endM < 0) return null
+        fun fmtDur(mins: Int): String {
+            if (mins <= 0) return "now"
+            val h = mins / 60
+            val m = mins % 60
+            return when {
+                h > 0 && m > 0 -> "${h}h ${m}m"
+                h > 0 -> "${h}h"
+                else -> "${m}m"
+            }
+        }
+        if (nowM in startM until endM) {
+            return Pair("Live · ${fmtDur(endM - nowM)} left", "live")
+        }
+        if (nowM < startM) {
+            val diff = startM - nowM
+            return Pair("In ${fmtDur(diff)}", if (diff <= 30) "soon" else "later")
+        }
+        return null
     }
 
     fun inferSemesterId(date: LocalDate = ZonedDateTime.now(MYT_OFFSET).toLocalDate()): String {

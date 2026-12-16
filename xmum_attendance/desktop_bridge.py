@@ -9,12 +9,14 @@ import secrets
 import sys
 import threading
 import urllib.parse
+import webbrowser
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import __version__
 from .background import disable_background_watch, is_background_watch_installed
 from .client import (
+    PORTAL_ATTENDANCE_URL,
     AuthError,
     fetch_classes_for_date,
     get_kl_now,
@@ -54,9 +56,43 @@ def _resource_path(rel: str) -> Path:
     return base / rel
 
 
-def _serialize_class(cls: Dict[str, Any], day_key: str) -> Dict[str, Any]:
+def _day_key_for_offset(offset: int) -> str:
+    if offset == -1:
+        return "yesterday"
+    if offset == 0:
+        return "today"
+    if offset == 1:
+        return "tomorrow"
+    return "custom"
+
+
+def _format_compact_date(date_iso: str, today_iso: Optional[str] = None) -> str:
+    try:
+        d = _dt.date.fromisoformat(str(date_iso)[:10])
+    except Exception:
+        return str(date_iso or "")
+    ref_year = d.year
+    if today_iso:
+        try:
+            ref_year = _dt.date.fromisoformat(str(today_iso)[:10]).year
+        except Exception:
+            pass
+    base = f"{d.strftime('%a, %b')} {d.day}"
+    return base if d.year == ref_year else f"{base}, {d.year}"
+
+
+def _today_idle_status(classes: List[Dict[str, Any]]) -> str:
+    relevant = [c for c in (classes or []) if get_status_code(c) != "2"]
+    if relevant and all(is_signed_in(c) for c in relevant):
+        return "All signed in"
+    return "No open attendance"
+
+
+def _serialize_class(cls: Dict[str, Any], day_key: str, *, day_offset: Optional[int] = None) -> Dict[str, Any]:
+    if day_offset is None:
+        day_offset = -1 if day_key == "yesterday" else (1 if day_key == "tomorrow" else 0)
     signed = is_signed_in(cls)
-    open_now = (day_key == "today") and is_open_for_student(cls)
+    open_now = (day_offset == 0) and is_open_for_student(cls)
     code_st = get_status_code(cls)
     ended = is_class_ended(cls)
 
@@ -66,9 +102,9 @@ def _serialize_class(cls: Dict[str, Any], day_key: str) -> Dict[str, Any]:
         badge, tone = "Open", "warn"
     elif code_st == "2":
         badge, tone = "N/A", "neutral"
-    elif day_key == "tomorrow":
+    elif day_offset > 0:
         badge, tone = "Upcoming", "neutral"
-    elif day_key == "yesterday":
+    elif day_offset < 0:
         badge, tone = ("Absent" if cls.get("settingId") else "Past"), "neutral"
     elif ended:
         badge, tone = ("Absent" if cls.get("settingId") else "Ended"), "neutral"
@@ -77,7 +113,6 @@ def _serialize_class(cls: Dict[str, Any], day_key: str) -> Dict[str, Any]:
 
     room = str(cls.get("roomName") or "Campus").strip() or "Campus"
     room_num = str(cls.get("roomNumber") or "").strip()
-    room_label = f"{room} (#{room_num})" if (room_num and room_num not in room) else room
     title = " ".join(p for p in (cls.get("courseCode"), cls.get("courseName")) if p) or "Class"
     start_t = str(cls.get("startClassTime") or "--:--")
     end_t = str(cls.get("endClassTime") or "--:--")
@@ -88,7 +123,7 @@ def _serialize_class(cls: Dict[str, Any], day_key: str) -> Dict[str, Any]:
         "title": title,
         "roomName": room,
         "roomNumber": room_num,
-        "roomLabel": room_label,
+        "roomLabel": room,
         "startClassTime": start_t,
         "endClassTime": end_t,
         "timeRange": f"{start_t} – {end_t}",
@@ -102,10 +137,8 @@ def _serialize_class(cls: Dict[str, Any], day_key: str) -> Dict[str, Any]:
 def _serialize_course_summary(course: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     if not isinstance(course, dict):
         return None
-    title = " ".join(p for p in (course.get("courseCode"), course.get("courseName")) if p) or "Classroom Session"
+    title = " ".join(p for p in (course.get("courseCode"), course.get("courseName")) if p) or "Class"
     room = str(course.get("roomName") or "Campus").strip() or "Campus"
-    room_num = str(course.get("roomNumber") or "").strip()
-    room_label = f"Room {room}" + (f" (#{room_num})" if (room_num and room_num not in room) else "")
     start_t = str(course.get("startClassTime") or "")
     end_t = str(course.get("endClassTime") or "")
     return {
@@ -113,7 +146,7 @@ def _serialize_course_summary(course: Optional[Dict[str, Any]]) -> Optional[Dict
         "courseName": str(course.get("courseName") or ""),
         "title": title,
         "roomName": room,
-        "roomLabel": room_label,
+        "roomLabel": room,
         "startClassTime": start_t,
         "endClassTime": end_t,
         "timeRange": f"{start_t} – {end_t}" if (start_t and end_t) else "",
@@ -150,6 +183,8 @@ class DesktopController:
         update_check_fn: Callable[..., Optional[Dict[str, Any]]] = check_for_update,
         update_apply_fn: Callable[..., Dict[str, Any]] = apply_update,
         heartbeat_fn: Callable[..., Any] = send_active_heartbeat,
+        notify_fn: Callable[[str, str], Any] = send_notification,
+        open_url_fn: Callable[[str], Any] = webbrowser.open,
         watcher_cls: Any = AttendanceWatcher,
         enable_background_threads: bool = True,
     ) -> None:
@@ -181,6 +216,8 @@ class DesktopController:
         self._update_check_fn = update_check_fn
         self._update_apply_fn = update_apply_fn
         self._heartbeat_fn = heartbeat_fn
+        self._notify_fn = notify_fn
+        self._open_url_fn = open_url_fn
         self._watcher_cls = watcher_cls
         self._enable_bg = enable_background_threads
 
@@ -209,15 +246,18 @@ class DesktopController:
         self._schedule_cache: Dict[str, Dict[str, Any]] = {}
         self._last_today: Dict[str, Any] = {}
         self._active_req_id = 0
+        self._active_offset = 0
+        self._auto_checked_ids: set[str] = set()
         self._watcher: Optional[Any] = None
         self._bg_watch_cleaned = False
         self._update_raw: Optional[Dict[str, Any]] = None
 
         self._view: Dict[str, Any] = {
             "screen": "loading",
-            "headline": "Starting XMUM Attendance…",
+            "headline": "Starting…",
             "detail": "",
             "activeDay": "today",
+            "dayOffset": 0,
         }
         self._wifi_chip: Dict[str, Any] = {
             "state": "checking",
@@ -264,6 +304,7 @@ class DesktopController:
                 "hudEnabled": self.hud_enabled,
                 "prefs": {
                     "refresh_wifi": bool(self._prefs.get("refresh_wifi", True)),
+                    "auto_checkin_ap": bool(self._prefs.get("auto_checkin_ap", False)),
                 },
                 "activeUser": active_user,
                 "savedAccounts": saved,
@@ -292,6 +333,41 @@ class DesktopController:
             except Exception:
                 pass
 
+    def _handle_watcher_open(
+        self,
+        newly_opened: List[Dict[str, Any]],
+        all_classes: List[Dict[str, Any]],
+    ) -> str:
+        if not newly_opened or self._stop_event.is_set():
+            return "noop"
+        first = newly_opened[0]
+        room = str(first.get("roomName") or "").strip()
+        sid = str(first.get("settingId") or "").strip()
+        code_lbl = str(first.get("courseCode") or first.get("courseName") or "Class").strip()
+
+        auto_on = bool(self._prefs.get("auto_checkin_ap", False))
+        if auto_on and room and sid and sid not in self._auto_checked_ids:
+            try:
+                ap_res = self._check_ap_fn(room, sync_enabled=self._sync_on)
+            except Exception:
+                ap_res = {}
+            if isinstance(ap_res, dict) and ap_res.get("status") == "matched":
+                self._auto_checked_ids.add(sid)
+                self.start_checkin(target_setting_id=sid, auto_triggered=True)
+                return "auto_checkin"
+
+        try:
+            self._notify_fn("Attendance open", f"{code_lbl} ({room or 'Campus'}) is open.")
+        except Exception:
+            pass
+        self._show_open_alert(first, all_classes)
+        if self._on_restore_window is not None:
+            try:
+                self._on_restore_window()
+            except Exception:
+                pass
+        return "alert"
+
     def _start_watcher(self) -> None:
         self._stop_watcher()
         if not self._enable_bg or self._stop_event.is_set():
@@ -301,16 +377,11 @@ class DesktopController:
             return
 
         def on_open(newly_opened: List[Dict[str, Any]], all_classes: List[Dict[str, Any]]) -> None:
-            if newly_opened and not self._stop_event.is_set():
-                self._show_open_alert(newly_opened[0], all_classes)
-                if self._on_restore_window is not None:
-                    try:
-                        self._on_restore_window()
-                    except Exception:
-                        pass
+            self._handle_watcher_open(newly_opened, all_classes)
 
         try:
-            w = self._watcher_cls(u, p, on_open_classes=on_open, notify_fn=send_notification)
+            # Controller handles notifications inside _handle_watcher_open to avoid duplicates on auto check-in.
+            w = self._watcher_cls(u, p, on_open_classes=on_open, notify_fn=lambda _t, _m: True)
             self._watcher = w
             w.start()
         except Exception:
@@ -374,10 +445,11 @@ class DesktopController:
             return
         with self._cond:
             self._update_raw = dict(info)
+            ver = str(info.get("latest_version") or info.get("tag") or "").lstrip("vV")
             self._update_view = {
-                "version": str(info.get("latest_version") or info.get("tag") or ""),
-                "headline": "New update available — ready to install",
-                "note": str(info.get("preserves_login_note") or "Saved login & settings stay preserved."),
+                "version": ver,
+                "headline": f"v{ver} available" if ver else "Update available",
+                "note": "Login stays saved",
                 "state": "ready",
                 "error": "",
             }
@@ -475,23 +547,22 @@ class DesktopController:
             saved = [priority] + [a for a in saved if a != priority]
         with self._cond:
             self._active_req_id += 1
+            self._active_offset = 0
+            self._auto_checked_ids.clear()
             self._session = None
             self._semester_id = None
             self._schedule_cache.clear()
             self._last_today.clear()
             self._view = {
                 "screen": "login",
-                "heading": "Update XMUM CAS Login" if clean_prefill else "Sign in with XMUM CAS",
-                "subtitle": (
-                    f"Enter updated credentials for {clean_prefill}."
-                    if clean_prefill
-                    else "Saved locally on this device."
-                ),
+                "heading": "Update password" if clean_prefill else "Sign in",
+                "subtitle": clean_prefill if clean_prefill else "XMUM CAS · Saved locally",
                 "prefillUser": clean_prefill,
                 "focusPassword": bool(focus_password),
                 "savedAccounts": saved,
                 "error": error,
                 "activeDay": "today",
+                "dayOffset": 0,
             }
             self._emit_locked()
 
@@ -507,13 +578,15 @@ class DesktopController:
                     "semester_id": self._semester_id,
                     "session": self._session,
                 }
+            self._active_offset = 0
             self._view = {
                 "screen": "open_alert",
                 "activeDay": "today",
+                "dayOffset": 0,
                 "course": summary,
                 "apStatus": "checking",
-                "apMessage": "Checking classroom Wi-Fi AP…",
-                "ctaLabel": "Refresh Wi-Fi & Check In" if self._prefs.get("refresh_wifi", True) else "Check In Now",
+                "apMessage": "Checking room AP…",
+                "ctaLabel": "Check in",
             }
             self._emit_locked()
         code_lbl = course.get("courseCode") or course.get("courseName") or "Class"
@@ -550,9 +623,11 @@ class DesktopController:
         with self._cond:
             if is_auth_error:
                 self._last_today.clear()
+            self._active_offset = 0
             self._view = {
                 "screen": "error",
                 "activeDay": "today",
+                "dayOffset": 0,
                 "headline": headline,
                 "message": msg,
                 "askPin": bool(ask_pin),
@@ -561,7 +636,7 @@ class DesktopController:
                 "casCode": clean_code,
                 "canInlinePw": can_inline_pw,
                 "targetSettingId": str(target_setting_id or ""),
-                "btnLabel": "Update Student ID & Password" if clean_code == "NOUSER" else "Update Credentials",
+                "btnLabel": "Update login" if clean_code == "NOUSER" else "Update credentials",
             }
             self._emit_locked()
         self._set_tray(headline, "exclamationmark.triangle")
@@ -570,7 +645,13 @@ class DesktopController:
         else:
             self._start_watcher()
 
-    def start_checkin(self, *, pin_code: str = "", target_setting_id: str = "") -> None:
+    def start_checkin(
+        self,
+        *,
+        pin_code: str = "",
+        target_setting_id: str = "",
+        auto_triggered: bool = False,
+    ) -> None:
         from .app import _auth_error_headline, _is_pin_error
 
         username, password = self._load_creds()
@@ -582,25 +663,32 @@ class DesktopController:
             (not bool(getattr(self.args, "no_wifi_refresh", False)))
             and bool(self._prefs.get("refresh_wifi", True))
             and not bool(pin_code)
+            and not bool(auto_triggered)
         )
         no_wifi_switch = bool(getattr(self.args, "no_wifi_switch", False))
         status_only = bool(getattr(self.args, "status", False))
         init_status = (
-            "Refreshing campus Wi-Fi AP…"
-            if (do_refresh and not no_wifi_switch and not status_only)
-            else "Checking campus Wi-Fi…"
+            "Auto checking in…"
+            if auto_triggered
+            else (
+                "Refreshing Wi-Fi…"
+                if (do_refresh and not no_wifi_switch and not status_only)
+                else "Checking in…"
+            )
         )
 
         with self._cond:
             self._active_req_id += 1
+            self._active_offset = 0
             req_id = self._active_req_id
             cur_session = self._session
             cur_sem = self._semester_id
             self._view = {
                 "screen": "loading",
                 "activeDay": "today",
+                "dayOffset": 0,
                 "headline": init_status,
-                "detail": f"Account · {username}",
+                "detail": "",
             }
             self._emit_locked()
 
@@ -648,16 +736,19 @@ class DesktopController:
                     }
 
                 st = outcome["status"]
+                date_label = _format_compact_date(date_iso, date_iso)
                 if st == "signed_in":
                     first = outcome["results"][0]
                     today_view = {
                         "screen": "today",
                         "activeDay": "today",
+                        "dayOffset": 0,
                         "kind": "signed_in",
-                        "headline": "Attendance Confirmed",
+                        "headline": "Signed in",
                         "course": _serialize_course_summary(first),
-                        "classes": [_serialize_class(c, "today") for c in classes],
+                        "classes": [_serialize_class(c, "today", day_offset=0) for c in classes],
                         "dateIso": date_iso,
+                        "dateLabel": date_label,
                         "username": username,
                     }
                     with self._cond:
@@ -665,7 +756,13 @@ class DesktopController:
                         self._view = dict(today_view)
                         self._emit_locked()
                     code_lbl = first.get("courseCode") or first.get("courseName") or "Class"
+                    room_lbl = first.get("roomName") or "Campus"
                     self._set_tray(f"Signed in: {code_lbl}", "checkmark.circle.fill")
+                    if auto_triggered:
+                        try:
+                            self._notify_fn("Signed in automatically", f"{code_lbl} · {room_lbl}")
+                        except Exception:
+                            pass
                     self._launch_ap_report(first)
                     self._start_watcher()
                     self._cleanup_legacy_bg_once()
@@ -674,11 +771,13 @@ class DesktopController:
                     today_view = {
                         "screen": "today",
                         "activeDay": "today",
+                        "dayOffset": 0,
                         "kind": "already_signed_in",
-                        "headline": "Already Signed In",
+                        "headline": "Already signed in",
                         "course": _serialize_course_summary(course),
-                        "classes": [_serialize_class(c, "today") for c in classes],
+                        "classes": [_serialize_class(c, "today", day_offset=0) for c in classes],
                         "dateIso": date_iso,
+                        "dateLabel": date_label,
                         "username": username,
                     }
                     with self._cond:
@@ -691,15 +790,17 @@ class DesktopController:
                     self._start_watcher()
                     self._cleanup_legacy_bg_once()
                 elif st in ("none_open", "status_only"):
-                    headline = "No Open Attendance Right Now" if st == "none_open" else "Today's Classes"
+                    headline = _today_idle_status(classes) if st == "none_open" else ""
                     today_view = {
                         "screen": "today",
                         "activeDay": "today",
+                        "dayOffset": 0,
                         "kind": st,
                         "headline": headline,
                         "course": None,
-                        "classes": [_serialize_class(c, "today") for c in classes],
+                        "classes": [_serialize_class(c, "today", day_offset=0) for c in classes],
                         "dateIso": date_iso,
+                        "dateLabel": date_label,
                         "username": username,
                     }
                     with self._cond:
@@ -723,13 +824,24 @@ class DesktopController:
                     self._start_watcher()
                     self._cleanup_legacy_bg_once()
                 else:
-                    msg = outcome.get("message") or "Ensure you are connected to Student / Student-5G Wi-Fi in class."
+                    msg = outcome.get("message") or "Connect to Student or Student-5G Wi-Fi in class."
+                    ask_pin = _is_pin_error(msg)
                     self._show_error(
-                        "Sign-In Failed",
+                        "PIN required" if ask_pin else "Sign-in failed",
                         msg,
-                        ask_pin=_is_pin_error(msg),
+                        ask_pin=ask_pin,
                         target_setting_id=target_setting_id,
                     )
+                    if auto_triggered:
+                        try:
+                            self._notify_fn("PIN required" if ask_pin else "Auto check-in failed", msg)
+                        except Exception:
+                            pass
+                        if self._on_restore_window is not None:
+                            try:
+                                self._on_restore_window()
+                            except Exception:
+                                pass
             except AuthError as exc:
                 with self._cond:
                     if req_id != self._active_req_id:
@@ -742,6 +854,11 @@ class DesktopController:
                     auth_user=username,
                     cas_code=getattr(exc, "cas_code", ""),
                 )
+                if auto_triggered and self._on_restore_window is not None:
+                    try:
+                        self._on_restore_window()
+                    except Exception:
+                        pass
             except Exception as exc:
                 with self._cond:
                     if req_id != self._active_req_id:
@@ -749,18 +866,38 @@ class DesktopController:
                     self._session = None
                 err_msg = str(exc)
                 if wifi and not wifi.get("skipped") and not wifi.get("on_campus"):
-                    reason = wifi.get("error") or "Wi-Fi not connected to Student / Student-5G"
+                    reason = wifi.get("error") or "Connect to Student / Student-5G Wi-Fi"
                     err_msg = f"{reason}.\n\n{err_msg}"
-                self._show_error("Connection Error", err_msg)
+                self._show_error("Connection error", err_msg)
+                if auto_triggered and self._on_restore_window is not None:
+                    try:
+                        self._on_restore_window()
+                    except Exception:
+                        pass
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def load_schedule_day(self, day_key: str, *, force_refresh: bool = False) -> None:
+    def load_schedule_day(
+        self,
+        day_key: Optional[str] = None,
+        *,
+        day_offset: Optional[int] = None,
+        force_refresh: bool = False,
+    ) -> None:
         from .app import _auth_error_headline
 
-        key = day_key if day_key in ("yesterday", "today", "tomorrow") else "today"
-        if key == "today" and not force_refresh and self._last_today.get("view"):
+        if day_offset is not None:
+            try:
+                delta = max(-14, min(14, int(day_offset)))
+            except (TypeError, ValueError):
+                delta = 0
+        else:
+            delta = -1 if day_key == "yesterday" else (1 if day_key == "tomorrow" else 0)
+        key = _day_key_for_offset(delta)
+
+        if delta == 0 and not force_refresh and self._last_today.get("view"):
             with self._cond:
+                self._active_offset = 0
                 self._view = dict(self._last_today["view"])
                 self._emit_locked()
             return
@@ -771,11 +908,11 @@ class DesktopController:
             return
 
         today_iso, _, _, _ = get_kl_now()
-        delta = -1 if key == "yesterday" else (1 if key == "tomorrow" else 0)
         target_iso = offset_date_iso(today_iso, delta)
-        pretty_date = _dt.date.fromisoformat(target_iso).strftime("%a, %b %d, %Y")
+        date_label = _format_compact_date(target_iso, today_iso)
 
         with self._cond:
+            self._active_offset = delta
             cached = self._schedule_cache.get(target_iso)
             if not force_refresh and cached is not None:
                 classes = list(cached.get("classes") or [])
@@ -783,11 +920,11 @@ class DesktopController:
                     "screen": "schedule",
                     "activeDay": key,
                     "dayKey": key,
-                    "heading": f"{key.capitalize()}'s Schedule",
-                    "subtitle": f"{pretty_date} · {username}",
+                    "dayOffset": delta,
                     "dateIso": target_iso,
+                    "dateLabel": date_label,
                     "loading": False,
-                    "classes": [_serialize_class(c, key) for c in classes],
+                    "classes": [_serialize_class(c, key, day_offset=delta) for c in classes],
                 }
                 self._emit_locked()
                 return
@@ -800,9 +937,9 @@ class DesktopController:
                 "screen": "schedule",
                 "activeDay": key,
                 "dayKey": key,
-                "heading": f"Loading {key}'s classes…",
-                "subtitle": target_iso,
+                "dayOffset": delta,
                 "dateIso": target_iso,
+                "dateLabel": date_label,
                 "loading": True,
                 "classes": [],
             }
@@ -829,15 +966,17 @@ class DesktopController:
                         "semester_id": self._semester_id,
                         "session": self._session,
                     }
-                    if key == "today":
+                    if delta == 0:
                         today_view = {
                             "screen": "today",
                             "activeDay": "today",
+                            "dayOffset": 0,
                             "kind": "none_open",
-                            "headline": f"Today's Classes ({target_iso})",
+                            "headline": _today_idle_status(classes),
                             "course": None,
-                            "classes": [_serialize_class(c, "today") for c in classes],
+                            "classes": [_serialize_class(c, "today", day_offset=0) for c in classes],
                             "dateIso": target_iso,
+                            "dateLabel": date_label,
                             "username": username,
                         }
                         if not self._last_today:
@@ -848,11 +987,11 @@ class DesktopController:
                             "screen": "schedule",
                             "activeDay": key,
                             "dayKey": key,
-                            "heading": f"{key.capitalize()}'s Schedule",
-                            "subtitle": f"{pretty_date} · {username}",
+                            "dayOffset": delta,
                             "dateIso": target_iso,
+                            "dateLabel": date_label,
                             "loading": False,
-                            "classes": [_serialize_class(c, key) for c in classes],
+                            "classes": [_serialize_class(c, key, day_offset=delta) for c in classes],
                         }
                     self._emit_locked()
             except AuthError as exc:
@@ -871,7 +1010,7 @@ class DesktopController:
                 with self._cond:
                     if req_id != self._active_req_id:
                         return
-                self._show_error("Schedule Error", str(exc))
+                self._show_error("Schedule error", str(exc))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -886,10 +1025,29 @@ class DesktopController:
             return {"ok": True}
 
         if action == "load_day":
+            raw_off = payload.get("dayOffset")
             self.load_schedule_day(
-                str(payload.get("dayKey") or "today"),
+                str(payload.get("dayKey") or "today") if raw_off is None else None,
+                day_offset=raw_off,
                 force_refresh=bool(payload.get("forceRefresh", False)),
             )
+            return {"ok": True}
+
+        if action == "step_day":
+            try:
+                step = int(payload.get("delta") or 0)
+            except (TypeError, ValueError):
+                step = 0
+            step = -1 if step < 0 else (1 if step > 0 else 0)
+            if step != 0:
+                self.load_schedule_day(day_offset=self._active_offset + step)
+            return {"ok": True}
+
+        if action == "open_portal":
+            try:
+                self._open_url_fn(PORTAL_ATTENDANCE_URL)
+            except Exception:
+                return {"ok": False, "error": "Could not open browser"}
             return {"ok": True}
 
         if action == "login_save":
@@ -898,9 +1056,9 @@ class DesktopController:
             if not u or not p:
                 with self._cond:
                     if self._view.get("screen") == "login":
-                        self._view["error"] = "Both Student ID and password are required."
+                        self._view["error"] = "Enter Student ID and password."
                         self._emit_locked()
-                return {"ok": False, "error": "Both Student ID and password are required."}
+                return {"ok": False, "error": "Enter Student ID and password."}
             self._save_creds(u, p)
             self.start_checkin()
             return {"ok": True}
@@ -909,7 +1067,7 @@ class DesktopController:
             u = str(payload.get("username") or "").strip().upper()
             p = str(payload.get("password") or "")
             if not u or not p:
-                return {"ok": False, "error": "Enter your CAS password."}
+                return {"ok": False, "error": "Enter CAS password."}
             self._save_creds(u, p)
             with self._cond:
                 self._session = None
@@ -948,9 +1106,10 @@ class DesktopController:
 
         if action == "set_pref":
             key = str(payload.get("key") or "")
-            if key == "refresh_wifi":
+            if key in ("refresh_wifi", "auto_checkin_ap"):
+                default_val = key == "refresh_wifi"
                 with self._cond:
-                    self._prefs["refresh_wifi"] = bool(payload.get("value", True))
+                    self._prefs[key] = bool(payload.get("value", default_val))
                     self._save_prefs(self._prefs)
                     self._emit_locked()
                 return {"ok": True}

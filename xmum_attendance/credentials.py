@@ -628,6 +628,7 @@ _DEFAULT_PREFS: Dict[str, Any] = {
     "refresh_wifi": True,
     "watch_enabled": True,
     "sync_room_ap": True,
+    "auto_checkin_ap": False,
 }
 
 
