@@ -365,7 +365,7 @@
     .seg-control {
       position: relative;
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
+      grid-template-columns: repeat(4, 1fr);
       padding: 3.5px;
       border-radius: 999px;
       background: var(--platter);
@@ -380,7 +380,7 @@
       position: absolute;
       top: 3.5px;
       left: 3.5px;
-      width: calc((100% - 7px) / 3);
+      width: calc((100% - 7px) / 4);
       height: calc(100% - 7px);
       border-radius: 999px;
       background: var(--surface);
@@ -780,6 +780,134 @@
     .pill[data-tone="warn"] { background: var(--warn-bg); color: var(--warn-fg); }
     .pill[data-tone="danger"] { background: var(--danger-bg); color: var(--danger-fg); }
     .pill[data-tone="neutral"] { background: var(--neutral-bg); color: var(--neutral-fg); }
+
+    /* Attendance % & Safe skips tracker */
+    .stats-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .stats-head-left {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .stats-sem {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .stats-min {
+      font-size: 12px;
+      color: var(--subtle);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .stats-head-right {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .stat-list {
+      display: flex;
+      flex-direction: column;
+    }
+
+    .stat-row {
+      padding: 10px 2px;
+      border-top: 1px solid var(--divider);
+      animation: rowIn 220ms var(--ease-apple-out) both;
+      animation-delay: calc(var(--row-i, 0) * 32ms);
+    }
+
+    .stat-row:first-child { border-top: 0; padding-top: 4px; }
+
+    .stat-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .stat-title {
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--ink);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+
+    .stat-right {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .stat-pct {
+      font-size: 13.5px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+    }
+
+    .stat-pct[data-tone="success"] { color: var(--success-fg); }
+    .stat-pct[data-tone="warn"] { color: var(--warn-fg); }
+    .stat-pct[data-tone="danger"] { color: var(--danger-fg); }
+    .stat-pct[data-tone="neutral"] { color: var(--subtle); }
+
+    .stat-bar-track {
+      position: relative;
+      height: 5px;
+      border-radius: 999px;
+      background: var(--platter);
+      margin: 7px 0 5px;
+    }
+
+    .stat-bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: var(--action);
+      transition: width 320ms var(--ease-apple-out);
+    }
+
+    .stat-bar-fill[data-tone="warn"] { background: #c27803; }
+    .stat-bar-fill[data-tone="danger"] { background: #dc2626; }
+    .stat-bar-fill[data-tone="neutral"] { background: #a1a1a6; }
+
+    .stat-bar-mark {
+      position: absolute;
+      top: -2px;
+      width: 1.5px;
+      height: 9px;
+      border-radius: 1px;
+      background: rgba(29, 29, 31, 0.34);
+      pointer-events: none;
+    }
+
+    .stat-meta {
+      font-size: 11.5px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      user-select: text;
+      -webkit-user-select: text;
+    }
 
     .empty-state {
       flex: 1;
@@ -1225,11 +1353,12 @@
     <div class="top-stack" id="top-stack"></div>
 
     <section class="main-card" aria-label="Attendance">
-      <div class="seg-control" id="seg-control" role="tablist" aria-label="Schedule day" hidden>
+      <div class="seg-control" id="seg-control" role="tablist" aria-label="Views" hidden>
         <div class="seg-thumb" aria-hidden="true"></div>
         <button type="button" class="seg-btn" role="tab" data-day="yesterday" aria-selected="false">Yesterday</button>
         <button type="button" class="seg-btn" role="tab" data-day="today" aria-selected="true">Today</button>
         <button type="button" class="seg-btn" role="tab" data-day="tomorrow" aria-selected="false">Tomorrow</button>
+        <button type="button" class="seg-btn" role="tab" data-day="stats" aria-selected="false">Stats</button>
       </div>
       <div class="card-body" id="card-body"></div>
     </section>
@@ -1300,7 +1429,7 @@
       const elModalConfirm = document.getElementById("modal-confirm");
       const elToast = document.getElementById("copy-toast");
 
-      const DAY_INDEX = { yesterday: 0, today: 1, tomorrow: 2 };
+      const DAY_INDEX = { yesterday: 0, today: 1, tomorrow: 2, stats: 3 };
 
       function esc(val) {
         return String(val == null ? "" : val)
@@ -1375,7 +1504,11 @@
           const key = btn.getAttribute("data-day") || "today";
           const prevDay = (state.view && state.view.activeDay) || "today";
           updateSegmented(key);
-          sendAction("load_day", { dayKey: key, forceRefresh: key === "today" && prevDay !== "today" });
+          if (key === "stats") {
+            sendAction("load_stats", { forceRefresh: false });
+          } else {
+            sendAction("load_day", { dayKey: key, forceRefresh: key === "today" && prevDay !== "today" && prevDay !== "stats" });
+          }
         });
       });
 
@@ -1453,6 +1586,7 @@
         else if (k === "1") { e.preventDefault(); sendAction("load_day", { dayKey: "yesterday" }); }
         else if (k === "2") { e.preventDefault(); sendAction("load_day", { dayKey: "today" }); }
         else if (k === "3") { e.preventDefault(); sendAction("load_day", { dayKey: "tomorrow" }); }
+        else if (k === "4") { e.preventDefault(); sendAction("load_stats", { forceRefresh: false }); }
         else if (k === "[") { e.preventDefault(); sendAction("step_day", { delta: -1 }); }
         else if (k === "]") { e.preventDefault(); sendAction("step_day", { delta: 1 }); }
         else if (k === ",") { e.preventDefault(); elSwitchAcct.click(); }
@@ -1538,6 +1672,10 @@
 
       function svgChevRight() {
         return `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18l6-6-6-6"/></svg>`;
+      }
+
+      function svgRefresh() {
+        return `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>`;
       }
 
       function renderDateStrip(dateLabel, statusText, statusTone) {
@@ -1643,7 +1781,7 @@
       function renderView(nextState) {
         const v = nextState.view || {};
         const screen = v.screen || "loading";
-        const showTabs = screen === "today" || screen === "schedule" || screen === "open_alert" || screen === "error";
+        const showTabs = screen === "today" || screen === "schedule" || screen === "stats" || screen === "open_alert" || screen === "error";
         const showFooter = screen !== "loading" && screen !== "login";
 
         elSeg.hidden = !showTabs;
@@ -1684,6 +1822,8 @@
           error: v.error,
           classesLen: (v.classes || []).length,
           classesKey: (v.classes || []).map((c) => `${c.settingId}:${c.badge}`).join("|"),
+          statsKey: (v.courses || []).map((c) => `${c.courseCode}:${c.ratePercent}:${c.skipLabel}`).join("|"),
+          overallRate: v.overallRatePercent,
           savedKey: (v.savedAccounts || []).join(","),
           prefill: v.prefillUser,
         });
@@ -1751,6 +1891,61 @@
               ${renderClassesHtml(list, v.dayOffset === 0)}
             </div>`;
           wireDateStepper(elCardBody);
+          return;
+        }
+
+        if (screen === "stats") {
+          const sem = v.semesterId || "";
+          const thresh = v.thresholdPercent || 80;
+          const avg = v.overallRatePercent;
+          const avgTone = avg == null ? "neutral" : (avg < thresh ? "danger" : (avg < 85 ? "warn" : "success"));
+          const headHtml = `
+            <div class="stats-strip">
+              <div class="stats-head-left">
+                <span class="stats-sem">${esc(sem || "Semester")}</span>
+                <span class="stats-min">· ${esc(thresh)}% min</span>
+              </div>
+              <div class="stats-head-right">
+                ${avg != null ? `<span class="pill" data-tone="${avgTone}">${esc(avg)}% avg</span>` : ""}
+                <button type="button" class="step-btn" id="btn-refresh-stats" aria-label="Refresh attendance stats" title="Refresh stats">${svgRefresh()}</button>
+              </div>
+            </div>`;
+          if (v.loading) {
+            elCardBody.innerHTML = `
+              <div class="view-stage">
+                ${headHtml}
+                <div class="loading-center">
+                  <div class="progress-track" role="progressbar" aria-label="Loading attendance rates"><div class="progress-fill"></div></div>
+                </div>
+              </div>`;
+            return;
+          }
+          const courses = Array.isArray(v.courses) ? v.courses : [];
+          let listHtml = `<div class="empty-state">No attendance records yet</div>`;
+          if (courses.length > 0) {
+            listHtml = `<div class="stat-list">${courses.map((c, i) => {
+              const pct = c.ratePercent != null ? Math.max(0, Math.min(100, Number(c.ratePercent))) : 0;
+              const fillTone = c.rateTone || "neutral";
+              return `
+                <div class="stat-row" style="--row-i:${Math.min(i, 5)}">
+                  <div class="stat-top">
+                    <div class="stat-title" title="${esc(c.title)}">${esc(c.title)}</div>
+                    <div class="stat-right">
+                      <span class="stat-pct" data-tone="${esc(fillTone)}">${esc(c.rateLabel || "N/A")}</span>
+                      <span class="pill" data-tone="${esc(c.skipTone || "neutral")}">${esc(c.skipLabel || "N/A")}</span>
+                    </div>
+                  </div>
+                  <div class="stat-bar-track" aria-hidden="true">
+                    <div class="stat-bar-fill" data-tone="${esc(fillTone)}" style="width:${pct}%"></div>
+                    <div class="stat-bar-mark" style="left:${thresh}%"></div>
+                  </div>
+                  <div class="stat-meta">${esc(c.meta || "")}</div>
+                </div>`;
+            }).join("")}</div>`;
+          }
+          elCardBody.innerHTML = `<div class="view-stage">${headHtml}${listHtml}</div>`;
+          const btnRef = document.getElementById("btn-refresh-stats");
+          if (btnRef) btnRef.addEventListener("click", () => sendAction("load_stats", { forceRefresh: true }));
           return;
         }
 

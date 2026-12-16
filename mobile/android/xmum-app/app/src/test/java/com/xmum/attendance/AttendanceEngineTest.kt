@@ -169,6 +169,62 @@ class AttendanceEngineTest {
     }
 
     @Test
+    fun attendanceRateAndSafeSkipsCalculation() {
+        val records = listOf(
+            JSONObject(
+                """{"courseId":"1","courseCode":"MAT315","courseName":"Time Series","attendedCount":19,"absentCount":4,"attendedLearningTime":38,"absenceHours":8,"actualLearningTime":46,"attendanceRatePercent":83,"noPhysicalClass":false}"""
+            ),
+            JSONObject(
+                """{"courseId":"2","courseCode":"AIT103","courseName":"Intelligence App","attendedCount":20,"absentCount":3,"attendedLearningTime":29,"absenceHours":5,"actualLearningTime":34,"attendanceRatePercent":85,"noPhysicalClass":false}"""
+            )
+        )
+        val upcoming = (0 until 5).map { i ->
+            ClassSession(
+                arrangeDate = "2026-12-${20 + i}",
+                courseCode = "MAT315",
+                courseName = "Time Series",
+                roomName = "A2#G11",
+                roomNumber = "110",
+                startClassTime = "13:00",
+                endClassTime = "15:00",
+                settingId = null,
+                attendanceStatus = "",
+                signInStatus = "",
+                studentCourseSign = "0",
+                courseId = "1"
+            )
+        } + listOf("09:00" to "10:00", "09:00" to "11:00", "09:00" to "11:00", "09:00" to "10:00", "09:00" to "11:00").mapIndexed { idx, (s, e) ->
+            ClassSession(
+                arrangeDate = "2026-12-${20 + idx}",
+                courseCode = "AIT103",
+                courseName = "Intelligence App",
+                roomName = "A1#101",
+                roomNumber = "10",
+                startClassTime = s,
+                endClassTime = e,
+                settingId = null,
+                attendanceStatus = "",
+                signInStatus = "",
+                studentCourseSign = "0",
+                courseId = "2"
+            )
+        }
+        val summary = AttendanceClient.computeAttendanceSummary(
+            courseRecords = records,
+            semesterClasses = upcoming,
+            semesterId = "2026/09",
+            nowDateIso = "2026-12-16",
+            nowHHmm = "16:00"
+        )
+        val byCode = summary.courses.associateBy { it.courseCode }
+        assertEquals(83, byCode["MAT315"]?.ratePercent)
+        assertEquals("1 skip left", byCode["MAT315"]?.skipLabel)
+        assertEquals("warn", byCode["MAT315"]?.skipTone)
+        assertEquals("1–2 skips", byCode["AIT103"]?.skipLabel)
+        assertEquals(84, summary.overallRatePercent)
+    }
+
+    @Test
     fun updaterSemverAndHostAllowlist() {
         assertTrue(UpdateChecker.isNewerVersion("v1.7.0", "1.6.6"))
         assertFalse(UpdateChecker.isNewerVersion("v1.6.6", "1.6.6"))

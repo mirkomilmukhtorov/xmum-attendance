@@ -18,6 +18,7 @@ from .background import disable_background_watch, is_background_watch_installed
 from .client import (
     PORTAL_ATTENDANCE_URL,
     AuthError,
+    fetch_attendance_summary,
     fetch_classes_for_date,
     get_kl_now,
     get_status_code,
@@ -167,6 +168,7 @@ class DesktopController:
         on_window_drag: Optional[Callable[[], None]] = None,
         checkin_runner: Optional[Callable[..., Tuple[Optional[Dict[str, Any]], Dict[str, Any]]]] = None,
         fetch_date_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+        fetch_stats_fn: Optional[Callable[..., Dict[str, Any]]] = None,
         load_creds_fn: Callable[[], Tuple[str, str]] = load_credentials,
         save_creds_fn: Callable[[str, str], Any] = save_credentials,
         list_accounts_fn: Callable[[], List[str]] = list_saved_accounts,
@@ -200,6 +202,7 @@ class DesktopController:
             checkin_runner = _run_checkin_with_ap_refresh
         self._checkin_runner = checkin_runner
         self._fetch_date_fn = fetch_date_fn or fetch_classes_for_date
+        self._fetch_stats_fn = fetch_stats_fn or fetch_attendance_summary
         self._load_creds = load_creds_fn
         self._save_creds = save_creds_fn
         self._list_accounts = list_accounts_fn
@@ -244,6 +247,7 @@ class DesktopController:
         self._session: Optional[Dict[str, Any]] = None
         self._semester_id: Optional[str] = None
         self._schedule_cache: Dict[str, Dict[str, Any]] = {}
+        self._stats_cache: Optional[Dict[str, Any]] = None
         self._last_today: Dict[str, Any] = {}
         self._active_req_id = 0
         self._active_offset = 0
@@ -552,6 +556,7 @@ class DesktopController:
             self._session = None
             self._semester_id = None
             self._schedule_cache.clear()
+            self._stats_cache = None
             self._last_today.clear()
             self._view = {
                 "screen": "login",
@@ -752,6 +757,7 @@ class DesktopController:
                         "username": username,
                     }
                     with self._cond:
+                        self._stats_cache = None
                         self._last_today = {"raw_classes": classes, "view": today_view, "classes": classes}
                         self._view = dict(today_view)
                         self._emit_locked()
@@ -781,6 +787,7 @@ class DesktopController:
                         "username": username,
                     }
                     with self._cond:
+                        self._stats_cache = None
                         self._last_today = {"raw_classes": classes, "view": today_view, "classes": classes}
                         self._view = dict(today_view)
                         self._emit_locked()
@@ -804,6 +811,7 @@ class DesktopController:
                         "username": username,
                     }
                     with self._cond:
+                        self._stats_cache = None
                         self._last_today = {"raw_classes": classes, "view": today_view, "classes": classes}
                         self._view = dict(today_view)
                         self._emit_locked()
@@ -1014,6 +1022,95 @@ class DesktopController:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def load_attendance_stats(self, *, force_refresh: bool = False) -> None:
+        from .app import _auth_error_headline
+
+        username, password = self._load_creds()
+        if not username or not password:
+            self.show_login()
+            return
+
+        with self._cond:
+            if not force_refresh and self._stats_cache is not None:
+                cached = dict(self._stats_cache)
+                self._view = {
+                    "screen": "stats",
+                    "activeDay": "stats",
+                    "dayOffset": self._active_offset,
+                    "loading": False,
+                    **cached,
+                }
+                self._emit_locked()
+                return
+
+            self._active_req_id += 1
+            req_id = self._active_req_id
+            cur_session = self._session
+            cur_sem = self._semester_id
+            self._view = {
+                "screen": "stats",
+                "activeDay": "stats",
+                "dayOffset": self._active_offset,
+                "loading": True,
+                "semesterId": cur_sem or "",
+                "thresholdPercent": 80,
+                "overallRatePercent": None,
+                "atRiskCount": 0,
+                "courses": [],
+            }
+            self._emit_locked()
+
+        def worker() -> None:
+            try:
+                res = self._fetch_stats_fn(
+                    username,
+                    password,
+                    session=cur_session,
+                    semester_id=cur_sem,
+                )
+                with self._cond:
+                    if req_id != self._active_req_id or self._stop_event.is_set():
+                        return
+                    if res.get("session") is not None:
+                        self._session = res.get("session")
+                    if res.get("semesterId"):
+                        self._semester_id = str(res["semesterId"])
+                    payload = {
+                        "semesterId": str(res.get("semesterId") or self._semester_id or ""),
+                        "thresholdPercent": int(res.get("thresholdPercent") or 80),
+                        "overallRatePercent": res.get("overallRatePercent"),
+                        "atRiskCount": int(res.get("atRiskCount") or 0),
+                        "courses": list(res.get("courses") or []),
+                    }
+                    self._stats_cache = dict(payload)
+                    self._view = {
+                        "screen": "stats",
+                        "activeDay": "stats",
+                        "dayOffset": self._active_offset,
+                        "loading": False,
+                        **payload,
+                    }
+                    self._emit_locked()
+            except AuthError as exc:
+                with self._cond:
+                    if req_id != self._active_req_id:
+                        return
+                    self._session = None
+                self._show_error(
+                    _auth_error_headline(exc),
+                    str(exc),
+                    is_auth_error=True,
+                    auth_user=username,
+                    cas_code=getattr(exc, "cas_code", ""),
+                )
+            except Exception as exc:
+                with self._cond:
+                    if req_id != self._active_req_id:
+                        return
+                self._show_error("Stats error", str(exc))
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def handle_action(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         action = str(payload.get("action") or "").strip()
 
@@ -1022,6 +1119,10 @@ class DesktopController:
                 pin_code=str(payload.get("pinCode") or "").strip(),
                 target_setting_id=str(payload.get("targetSettingId") or "").strip(),
             )
+            return {"ok": True}
+
+        if action == "load_stats":
+            self.load_attendance_stats(force_refresh=bool(payload.get("forceRefresh", False)))
             return {"ok": True}
 
         if action == "load_day":

@@ -4562,6 +4562,147 @@ const expectedRsa = process.argv[2];
         self.assertEqual(len(restores), restores_before + 1)
         self.assertEqual(notifications[-1][0], "PIN required")
 
+    def test_attendance_rate_safe_skips_and_desktop_stats_tab(self):
+        from xmum_attendance.client import compute_attendance_summary
+        from xmum_attendance.desktop_bridge import DesktopController
+
+        course_records = [
+            {
+                "courseId": "1",
+                "courseCode": "MAT315",
+                "courseName": "Time Series",
+                "termId": "2026/09",
+                "attendedCount": 19,
+                "absentCount": 4,
+                "attendedLearningTime": 38,
+                "absenceHours": 8,
+                "actualLearningTime": 46,
+                "attendanceRatePercent": 83,
+                "noPhysicalClass": False,
+            },
+            {
+                "courseId": "2",
+                "courseCode": "AIT103",
+                "courseName": "Intelligence App",
+                "termId": "2026/09",
+                "attendedCount": 20,
+                "absentCount": 3,
+                "attendedLearningTime": 29,
+                "absenceHours": 5,
+                "actualLearningTime": 34,
+                "attendanceRatePercent": 85,
+                "noPhysicalClass": False,
+            },
+            {
+                "courseId": "3",
+                "courseCode": "CST100",
+                "courseName": "Tight Course",
+                "termId": "2026/09",
+                "attendedCount": 16,
+                "absentCount": 5,
+                "attendedLearningTime": 32,
+                "absenceHours": 10,
+                "actualLearningTime": 42,
+                "attendanceRatePercent": 76,
+                "noPhysicalClass": False,
+            },
+            {
+                "courseId": "4",
+                "courseCode": "CST000",
+                "courseName": "Barred Course",
+                "termId": "2026/09",
+                "attendedCount": 10,
+                "absentCount": 8,
+                "attendedLearningTime": 20,
+                "absenceHours": 16,
+                "actualLearningTime": 36,
+                "attendanceRatePercent": 56,
+                "noPhysicalClass": False,
+            },
+        ]
+        # Remaining upcoming classes for each course
+        semester_classes = (
+            # MAT315: 5 x 2h = 10h remaining -> total 56h, max absent 11.2h, buffer 3.2h -> 1 skip left
+            [{"courseId": "1", "courseCode": "MAT315", "arrangeDate": f"2026-12-{20+i}", "startClassTime": "13:00", "endClassTime": "15:00", "studentCourseSign": "0"} for i in range(5)]
+            # AIT103: mixed [1h, 2h, 2h, 1h, 2h] = 8h remaining -> total 42h, max absent 8.4h, buffer 3.4h -> 1-2 skips
+            + [
+                {"courseId": "2", "courseCode": "AIT103", "arrangeDate": "2026-12-20", "startClassTime": "09:00", "endClassTime": "10:00", "studentCourseSign": "0"},
+                {"courseId": "2", "courseCode": "AIT103", "arrangeDate": "2026-12-21", "startClassTime": "09:00", "endClassTime": "11:00", "studentCourseSign": "0"},
+                {"courseId": "2", "courseCode": "AIT103", "arrangeDate": "2026-12-22", "startClassTime": "09:00", "endClassTime": "11:00", "studentCourseSign": "0"},
+                {"courseId": "2", "courseCode": "AIT103", "arrangeDate": "2026-12-23", "startClassTime": "09:00", "endClassTime": "10:00", "studentCourseSign": "0"},
+                {"courseId": "2", "courseCode": "AIT103", "arrangeDate": "2026-12-24", "startClassTime": "09:00", "endClassTime": "11:00", "studentCourseSign": "0"},
+            ]
+            # CST100: 5 x 2h = 10h remaining -> total 52h, max absent 10.4h, buffer 0.4h (< 2h) -> 0 skips left!
+            + [{"courseId": "3", "courseCode": "CST100", "arrangeDate": f"2026-12-{20+i}", "startClassTime": "10:00", "endClassTime": "12:00", "studentCourseSign": "0"} for i in range(5)]
+            # CST000: 2 x 2h = 4h remaining -> total 40h, max absent 8h, already 16h absent -> Below 80%
+            + [{"courseId": "4", "courseCode": "CST000", "arrangeDate": f"2026-12-{20+i}", "startClassTime": "10:00", "endClassTime": "12:00", "studentCourseSign": "0"} for i in range(2)]
+        )
+
+        summary = compute_attendance_summary(
+            course_records,
+            semester_classes,
+            semester_id="2026/09",
+            today_iso="2026-12-16",
+            now_hhmm="16:00",
+        )
+        by_code = {c["courseCode"]: c for c in summary["courses"]}
+        self.assertEqual(by_code["MAT315"]["ratePercent"], 83)
+        self.assertEqual(by_code["MAT315"]["skipLabel"], "1 skip left")
+        self.assertEqual(by_code["MAT315"]["skipTone"], "warn")
+        self.assertAlmostEqual(by_code["MAT315"]["safeSkipHours"], 3.2, places=1)
+
+        self.assertEqual(by_code["AIT103"]["skipLabel"], "1–2 skips")
+        self.assertEqual(by_code["AIT103"]["safeSkipMin"], 1)
+        self.assertEqual(by_code["AIT103"]["safeSkipMax"], 2)
+
+        self.assertEqual(by_code["CST100"]["skipLabel"], "0 skips left")
+        self.assertEqual(by_code["CST100"]["skipTone"], "danger")
+
+        self.assertEqual(by_code["CST000"]["skipLabel"], "Below 80%")
+        self.assertEqual(by_code["CST000"]["skipTone"], "danger")
+        # Riskiest courses sorted first (0 skips / Below 80% before 1 skip)
+        self.assertIn(summary["courses"][0]["courseCode"], ("CST000", "CST100"))
+
+        # Fallback when queryStudentCourse returns empty uses semester_classes directly
+        fb_classes = [
+            {"courseCode": "MAT203", "courseName": "Stats", "arrangeDate": "2026-12-01", "startClassTime": "10:00", "endClassTime": "12:00", "settingId": "s1", "attendanceStatus": "1", "studentCourseSign": "2"},
+            {"courseCode": "MAT203", "courseName": "Stats", "arrangeDate": "2026-12-08", "startClassTime": "10:00", "endClassTime": "12:00", "settingId": "s2", "attendanceStatus": "0", "studentCourseSign": "2"},
+            {"courseCode": "MAT203", "courseName": "Stats", "arrangeDate": "2026-12-22", "startClassTime": "10:00", "endClassTime": "12:00", "studentCourseSign": "0"},
+        ]
+        fb = compute_attendance_summary([], fb_classes, semester_id="2026/09", today_iso="2026-12-16", now_hhmm="16:00")
+        self.assertEqual(fb["courses"][0]["ratePercent"], 50)
+        self.assertEqual(fb["courses"][0]["absentCount"], 1)
+
+        # DesktopController load_stats caches and refreshes on demand
+        stats_calls = []
+        args = argparse.Namespace(reset=False, no_ap_sync=True, no_wifi_refresh=True, no_wifi_switch=True, status=True, code="", ap_hud=False)
+        ctrl = DesktopController(
+            args,
+            fetch_stats_fn=lambda u, p, **_kw: (stats_calls.append(u) or dict(summary, session={"tok": 1})),
+            load_creds_fn=lambda: ("CST2309001", "pw"),
+            list_accounts_fn=lambda: ["CST2309001"],
+            load_prefs_fn=lambda: {"refresh_wifi": True, "auto_checkin_ap": False},
+            save_prefs_fn=lambda _p: None,
+            enable_background_threads=False,
+        )
+        ctrl.handle_action({"action": "load_stats"})
+        deadline = time.time() + 3.0
+        while time.time() < deadline and (ctrl.get_state()["view"].get("screen") != "stats" or ctrl.get_state()["view"].get("loading")):
+            time.sleep(0.02)
+        st = ctrl.get_state()["view"]
+        self.assertEqual(st["screen"], "stats")
+        self.assertEqual(len(st["courses"]), 4)
+        self.assertEqual(len(stats_calls), 1)
+        # Second load without forceRefresh serves cache
+        ctrl.handle_action({"action": "load_stats", "forceRefresh": False})
+        self.assertEqual(len(stats_calls), 1)
+        # forceRefresh refetches
+        ctrl.handle_action({"action": "load_stats", "forceRefresh": True})
+        deadline = time.time() + 3.0
+        while time.time() < deadline and len(stats_calls) < 2:
+            time.sleep(0.02)
+        self.assertEqual(len(stats_calls), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

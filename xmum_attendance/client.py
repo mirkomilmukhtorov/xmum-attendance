@@ -472,6 +472,25 @@ def fetch_current_semester(session: Dict[str, Any], now: Optional[_dt.datetime] 
     return infer_semester_id(now)
 
 
+def _normalize_class_record(raw: Dict[str, Any], default_date: str = "") -> Dict[str, Any]:
+    return {
+        "arrangeDate": str(raw.get("arrangeDate") or default_date).strip()[:10],
+        "courseId": str(raw.get("courseId") or "").strip(),
+        "courseCode": str(raw.get("courseCode") or "").strip(),
+        "courseName": str(raw.get("courseName") or raw.get("openGroupName") or "").strip(),
+        "roomName": str(raw.get("roomName") or raw.get("classroomName") or "").strip(),
+        "roomNumber": str(raw.get("roomNumber") or raw.get("roomIdRanges") or "").strip(),
+        "startClassTime": str(raw.get("startClassTime") or raw.get("startTime") or "").strip()[:5],
+        "endClassTime": str(raw.get("endClassTime") or raw.get("endTime") or "").strip()[:5],
+        "settingId": str(raw.get("settingId")) if raw.get("settingId") else None,
+        "attendanceStatus": str(raw.get("attendanceStatus") or "").strip(),
+        "signInStatus": str(raw.get("signInStatus") or "").strip(),
+        "studentCourseSign": str(raw.get("studentCourseSign") or "").strip(),
+        "isEnd": _is_truthy_flag(raw.get("isEnd")),
+        "teacherMarkedAbsentLocked": _is_truthy_flag(raw.get("teacherMarkedAbsentLocked")),
+    }
+
+
 def fetch_daily_classes(
     session: Dict[str, Any],
     date_iso: Optional[str] = None,
@@ -506,27 +525,374 @@ def fetch_daily_classes(
     records = data.get("records") or data.get("list") or data.get("rows") or []
     if not isinstance(records, list):
         raise PortalError("Academic API returned non-list records on attendance query/opt")
-    normalized = []
-    for raw in records:
-        normalized.append(
-            {
-                "arrangeDate": str(raw.get("arrangeDate") or target_date).strip(),
-                "courseCode": str(raw.get("courseCode") or "").strip(),
-                "courseName": str(raw.get("courseName") or raw.get("openGroupName") or "").strip(),
-                "roomName": str(raw.get("roomName") or raw.get("classroomName") or "").strip(),
-                "roomNumber": str(raw.get("roomNumber") or raw.get("roomIdRanges") or "").strip(),
-                "startClassTime": str(raw.get("startClassTime") or raw.get("startTime") or "").strip()[:5],
-                "endClassTime": str(raw.get("endClassTime") or raw.get("endTime") or "").strip()[:5],
-                "settingId": str(raw.get("settingId")) if raw.get("settingId") else None,
-                "attendanceStatus": str(raw.get("attendanceStatus") or "").strip(),
-                "signInStatus": str(raw.get("signInStatus") or "").strip(),
-                "studentCourseSign": str(raw.get("studentCourseSign") or "").strip(),
-                "isEnd": _is_truthy_flag(raw.get("isEnd")),
-                "teacherMarkedAbsentLocked": _is_truthy_flag(raw.get("teacherMarkedAbsentLocked")),
-            }
-        )
+    normalized = [_normalize_class_record(raw, default_date=target_date) for raw in records]
     normalized.sort(key=lambda r: r["startClassTime"])
     return normalized
+
+
+def fetch_semester_classes(
+    session: Dict[str, Any],
+    semester_id: Optional[str] = None,
+    now: Optional[_dt.datetime] = None,
+) -> List[Dict[str, Any]]:
+    """Fetch all scheduled class sessions for the full semester via query/opt (no arrangeDate filter)."""
+    sem = semester_id or fetch_current_semester(session, now=now)
+    res = acad_request(
+        session,
+        "/mobile/api/jwxt-ktkq/mobile/attendanceStudent/query/opt",
+        method="POST",
+        body={
+            "pageNo": 1,
+            "pageSize": 1000,
+            "param": {
+                "menuType": "4",
+                "semesterId": sem,
+            },
+        },
+    )
+    meta = res.get("meta") if isinstance(res.get("meta"), dict) else {}
+    if meta.get("success") is False:
+        raise PortalError(str(meta.get("message") or "Academic API returned success=false"))
+    data = res.get("data")
+    if not isinstance(data, dict):
+        return []
+    records = data.get("records") or data.get("list") or data.get("rows") or []
+    if not isinstance(records, list):
+        return []
+    normalized = [_normalize_class_record(raw) for raw in records]
+    normalized.sort(key=lambda r: (r["arrangeDate"], r["startClassTime"]))
+    return normalized
+
+
+def fetch_course_attendance_records(
+    session: Dict[str, Any],
+    semester_id: Optional[str] = None,
+    now: Optional[_dt.datetime] = None,
+) -> List[Dict[str, Any]]:
+    """Fetch official per-course attendance stats (hours & rate %) from queryStudentCourse."""
+    sem = semester_id or fetch_current_semester(session, now=now)
+    res = acad_request(
+        session,
+        "/mobile/api/jwxt-ktkq/mobile/attendance/queryStudentCourse",
+        method="POST",
+        body={"pageNo": 1, "pageSize": 500, "param": {"termId": sem}},
+    )
+    meta = res.get("meta") if isinstance(res.get("meta"), dict) else {}
+    if meta.get("success") is False:
+        raise PortalError(str(meta.get("message") or "queryStudentCourse returned success=false"))
+    data = res.get("data")
+    records = (data.get("records") or data.get("list") or []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    if not isinstance(records, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    for raw in records:
+        if not isinstance(raw, dict):
+            continue
+        term = str(raw.get("termId") or raw.get("semesterId") or "").strip()
+        if sem and term and term != sem:
+            continue
+        out.append(raw)
+    return out
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None or val == "":
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or val == "":
+        return default
+    try:
+        return int(round(float(val)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _session_duration_hours(cls: Dict[str, Any]) -> float:
+    s = _to_minutes(cls.get("startClassTime") or cls.get("startTime") or "")
+    e = _to_minutes(cls.get("endClassTime") or cls.get("endTime") or "")
+    if s >= 0 and e > s:
+        return round((e - s) / 60.0, 2)
+    return 2.0
+
+
+def _fmt_hours(val: float) -> str:
+    rounded = round(float(val), 1)
+    if abs(rounded - round(rounded)) < 0.05:
+        return f"{int(round(rounded))}h"
+    return f"{rounded:.1f}h"
+
+
+def _count_skippable_sessions(durations: List[float], budget_hours: float, *, reverse: bool) -> int:
+    if not durations or budget_hours <= 1e-6:
+        return 0
+    ordered = sorted(durations, reverse=reverse)
+    used = 0.0
+    count = 0
+    for d in ordered:
+        if d <= 0:
+            continue
+        if used + d <= budget_hours + 1e-6:
+            used += d
+            count += 1
+        else:
+            break
+    return count
+
+
+def compute_attendance_summary(
+    course_records: Optional[List[Dict[str, Any]]],
+    semester_classes: Optional[List[Dict[str, Any]]],
+    *,
+    semester_id: str = "",
+    today_iso: Optional[str] = None,
+    now_hhmm: Optional[str] = None,
+    now: Optional[_dt.datetime] = None,
+    threshold: float = 0.80,
+) -> Dict[str, Any]:
+    """Compute per-course official attendance % and safe skips left against XMUM's 80% rule."""
+    cur_date, cur_hhmm, _, _ = get_kl_now(now)
+    ref_date = str(today_iso or cur_date).strip()[:10]
+    ref_hhmm = str(now_hhmm or cur_hhmm).strip()
+
+    # Group remaining upcoming session durations & fallback past stats from full-semester schedule
+    rem_by_id: Dict[str, List[float]] = {}
+    rem_by_code: Dict[str, List[float]] = {}
+    fallback_courses: Dict[str, Dict[str, Any]] = {}
+
+    for cls in semester_classes or []:
+        cid = str(cls.get("courseId") or "").strip()
+        code = str(cls.get("courseCode") or "").strip()
+        name = str(cls.get("courseName") or "").strip()
+        dur = _session_duration_hours(cls)
+        st = get_status_code(cls)
+        ended = is_class_ended(cls, today_iso=ref_date, now_hhmm=ref_hhmm)
+        arr_date = str(cls.get("arrangeDate") or "").strip()[:10]
+        is_future_or_active = (
+            st not in ("0", "1", "2")
+            and str(cls.get("studentCourseSign") or "").strip() != "2"
+            and not ended
+            and (not arr_date or arr_date >= ref_date)
+        )
+        if is_future_or_active:
+            if cid:
+                rem_by_id.setdefault(cid, []).append(dur)
+            if code:
+                rem_by_code.setdefault(code, []).append(dur)
+
+        key = code or cid
+        if key:
+            fb = fallback_courses.setdefault(
+                key,
+                {
+                    "courseId": cid,
+                    "courseCode": code,
+                    "courseName": name,
+                    "attendedCount": 0,
+                    "absentCount": 0,
+                    "attendedLearningTime": 0.0,
+                    "absenceHours": 0.0,
+                    "actualLearningTime": 0.0,
+                    "leaveLearningTime": 0.0,
+                    "attendanceRatePercent": None,
+                    "noPhysicalClass": False,
+                },
+            )
+            if name and not fb["courseName"]:
+                fb["courseName"] = name
+            if st == "1":
+                fb["attendedCount"] += 1
+                fb["attendedLearningTime"] += dur
+                fb["actualLearningTime"] += dur
+            elif st == "0" and cls.get("settingId") and ended:
+                fb["absentCount"] += 1
+                fb["absenceHours"] += dur
+                fb["actualLearningTime"] += dur
+
+    source_rows = list(course_records or [])
+    if not source_rows:
+        source_rows = list(fallback_courses.values())
+
+    courses_out: List[Dict[str, Any]] = []
+    for raw in source_rows:
+        cid = str(raw.get("courseId") or "").strip()
+        code = str(raw.get("courseCode") or "").strip()
+        name = str(raw.get("courseName") or raw.get("courseEnglishName") or "").strip()
+        if not code and not name:
+            continue
+
+        no_phys = bool(raw.get("noPhysicalClass"))
+        attended_cnt = _safe_int(raw.get("attendedCount"), 0)
+        absent_cnt = _safe_int(raw.get("absentCount"), 0)
+        attended_h = _safe_float(raw.get("attendedLearningTime"), 0.0)
+        absent_h = _safe_float(raw.get("absenceHours"), 0.0)
+        leave_h = _safe_float(raw.get("leaveLearningTime"), 0.0)
+        conducted_h = _safe_float(raw.get("actualLearningTime"), 0.0)
+        if conducted_h <= 0 and (attended_h > 0 or absent_h > 0):
+            conducted_h = attended_h + absent_h + leave_h
+
+        rem_durs = list(rem_by_id.get(cid) or rem_by_code.get(code) or [])
+        rem_count = len(rem_durs)
+        rem_h = round(sum(rem_durs), 2)
+        projected_total_h = round(conducted_h + rem_h, 2)
+
+        raw_pct = raw.get("attendanceRatePercent")
+        rate_pct: Optional[int]
+        if raw_pct is not None and raw_pct != "":
+            rate_pct = _safe_int(raw_pct, 0)
+        elif conducted_h > 0:
+            rate_pct = int(round(100.0 * max(0.0, conducted_h - absent_h) / conducted_h))
+        else:
+            rate_pct = None
+
+        max_absent_h = projected_total_h * (1.0 - float(threshold))
+        safe_skip_h = round(min(rem_h, max(0.0, max_absent_h - absent_h)), 2) if projected_total_h > 0 else 0.0
+        safe_min = _count_skippable_sessions(rem_durs, safe_skip_h, reverse=True)
+        safe_max = _count_skippable_sessions(rem_durs, safe_skip_h, reverse=False)
+        best_final_pct = (
+            round(100.0 * max(0.0, projected_total_h - absent_h) / projected_total_h, 1)
+            if projected_total_h > 0
+            else 100.0
+        )
+
+        if no_phys or (conducted_h <= 0 and rem_count == 0):
+            skip_label, skip_tone, rate_tone = "N/A", "neutral", "neutral"
+        elif best_final_pct + 1e-6 < threshold * 100.0:
+            skip_label, skip_tone, rate_tone = "Below 80%", "danger", "danger"
+        elif rem_count == 0:
+            ok_final = (rate_pct is None) or (rate_pct >= int(round(threshold * 100)))
+            skip_label = "Final" if ok_final else "Below 80%"
+            skip_tone = "success" if ok_final else "danger"
+            rate_tone = "success" if ok_final else "danger"
+        elif safe_max == 0:
+            skip_label, skip_tone = "0 skips left", "danger"
+            rate_tone = "danger" if (rate_pct is not None and rate_pct < 80) else "warn"
+        elif safe_min == 0:
+            # Can only skip a shorter upcoming session (e.g. 1h), not a longer 2h session
+            skip_label = f"{_fmt_hours(safe_skip_h)} left"
+            skip_tone = "warn"
+            rate_tone = "warn" if (rate_pct is not None and rate_pct < 85) else "success"
+        elif safe_min == 1:
+            skip_label = "1 skip left" if safe_max == 1 else f"1–{safe_max} skips"
+            skip_tone = "warn"
+            rate_tone = "warn" if (rate_pct is not None and rate_pct < 85) else "success"
+        else:
+            skip_label = f"{safe_min} skips left" if safe_min == safe_max else f"{safe_min}–{safe_max} skips"
+            skip_tone = "success"
+            rate_tone = "success" if (rate_pct is None or rate_pct >= 85) else "warn"
+
+        meta_parts: List[str] = []
+        if conducted_h > 0:
+            meta_parts.append(f"{_fmt_hours(attended_h)}/{_fmt_hours(conducted_h)}")
+        if absent_cnt > 0:
+            meta_parts.append(f"{absent_cnt} absent")
+        elif conducted_h > 0:
+            meta_parts.append("0 absent")
+        if rem_count > 0:
+            meta_parts.append(f"{rem_count} left")
+        if rem_count > 0 and safe_skip_h > 0:
+            meta_parts.append(f"{_fmt_hours(safe_skip_h)} buffer")
+
+        title = " ".join(p for p in (code, name) if p) or "Course"
+        courses_out.append(
+            {
+                "courseId": cid,
+                "courseCode": code,
+                "courseName": name,
+                "title": title,
+                "ratePercent": rate_pct,
+                "rateLabel": f"{rate_pct}%" if rate_pct is not None else "N/A",
+                "rateTone": rate_tone,
+                "attendedCount": attended_cnt,
+                "absentCount": absent_cnt,
+                "attendedHours": round(attended_h, 2),
+                "absentHours": round(absent_h, 2),
+                "conductedHours": round(conducted_h, 2),
+                "remainingCount": rem_count,
+                "remainingHours": rem_h,
+                "projectedTotalHours": projected_total_h,
+                "safeSkipHours": safe_skip_h,
+                "safeSkipMin": safe_min,
+                "safeSkipMax": safe_max,
+                "skipLabel": skip_label,
+                "skipTone": skip_tone,
+                "bestFinalPercent": best_final_pct,
+                "meta": " · ".join(meta_parts) or "No records yet",
+                "noPhysicalClass": no_phys,
+            }
+        )
+
+    # Sort riskiest courses first; N/A / non-physical courses at bottom
+    courses_out.sort(
+        key=lambda c: (
+            1 if (c["noPhysicalClass"] or c["ratePercent"] is None) else 0,
+            c["safeSkipMin"],
+            c["safeSkipHours"],
+            c["ratePercent"] if c["ratePercent"] is not None else 999,
+            c["courseCode"],
+        )
+    )
+
+    rated = [c["ratePercent"] for c in courses_out if c["ratePercent"] is not None and not c["noPhysicalClass"]]
+    overall_rate = int(round(sum(rated) / len(rated))) if rated else None
+    at_risk_count = sum(1 for c in courses_out if c["skipTone"] in ("danger", "warn"))
+
+    return {
+        "semesterId": semester_id,
+        "thresholdPercent": int(round(threshold * 100)),
+        "overallRatePercent": overall_rate,
+        "atRiskCount": at_risk_count,
+        "courses": courses_out,
+    }
+
+
+def fetch_attendance_summary(
+    username: str,
+    password: str,
+    *,
+    session: Optional[Dict[str, Any]] = None,
+    semester_id: Optional[str] = None,
+    login_fn: Optional[Callable[[str, str], Dict[str, Any]]] = None,
+    now: Optional[_dt.datetime] = None,
+) -> Dict[str, Any]:
+    """Authenticate (reusing session when valid) and return official per-course attendance % & safe skips."""
+    auth_fn = login_fn or login_cas_http
+    sess = session
+    sem = semester_id
+
+    if sess is None:
+        sess = auth_fn(username, password)
+        sem = sem or fetch_current_semester(sess, now=now)
+
+    def _pull(active_sess: Dict[str, Any], active_sem: str) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        try:
+            course_recs = fetch_course_attendance_records(active_sess, semester_id=active_sem, now=now)
+        except PortalError as exc:
+            if "expired" in str(exc).lower() or "401" in str(exc):
+                raise
+            course_recs = []
+        sem_classes = fetch_semester_classes(active_sess, semester_id=active_sem, now=now)
+        return course_recs, sem_classes
+
+    try:
+        if not sem:
+            sem = fetch_current_semester(sess, now=now)
+        course_recs, sem_classes = _pull(sess, sem)
+    except PortalError:
+        if session is None:
+            raise
+        sess = auth_fn(username, password)
+        sem = fetch_current_semester(sess, now=now)
+        course_recs, sem_classes = _pull(sess, sem)
+
+    summary = compute_attendance_summary(course_recs, sem_classes, semester_id=sem, now=now)
+    summary["session"] = sess
+    return summary
 
 
 def is_submit_success(res: Optional[Dict[str, Any]]) -> bool:

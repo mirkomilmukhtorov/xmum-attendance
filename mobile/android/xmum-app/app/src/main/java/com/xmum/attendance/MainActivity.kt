@@ -67,6 +67,7 @@ class MainActivity : AppCompatActivity() {
     private var activeDayKey = "today"
     private var activeDayOffset = 0L
     private val scheduleCache = HashMap<String, List<ClassSession>>()
+    private var statsCache: AttendanceSummary? = null
     private var lastTodayOutcome: CheckinOutcome? = null
     private var reducedMotion = false
 
@@ -327,24 +328,28 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        val items = listOf("yesterday" to "Yesterday", "today" to "Today", "tomorrow" to "Tomorrow")
+        val items = listOf("yesterday" to "Yesterday", "today" to "Today", "tomorrow" to "Tomorrow", "stats" to "Stats")
         segTabs.clear()
         items.forEachIndexed { idx, (key, label) ->
             val tab = TextView(this).apply {
                 text = label
                 gravity = Gravity.CENTER
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                 setTextColor(if (key == activeDayKey) cText else cMuted)
                 setTypeface(null, if (key == activeDayKey) Typeface.BOLD else Typeface.NORMAL)
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
                 setOnClickListener {
                     performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                    val off = when (key) {
-                        "yesterday" -> -1L
-                        "tomorrow" -> 1L
-                        else -> 0L
+                    if (key == "stats") {
+                        loadStatsTab(forceRefresh = false)
+                    } else {
+                        val off = when (key) {
+                            "yesterday" -> -1L
+                            "tomorrow" -> 1L
+                            else -> 0L
+                        }
+                        loadScheduleOffset(off)
                     }
-                    loadScheduleOffset(off)
                 }
             }
             segTabs.add(tab)
@@ -357,7 +362,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateSegmentedSelection(key: String, animate: Boolean) {
         activeDayKey = key
-        val keys = listOf("yesterday", "today", "tomorrow")
+        val keys = listOf("yesterday", "today", "tomorrow", "stats")
         val targetIdx = keys.indexOf(key)
         segTabs.forEachIndexed { i, tv ->
             val selected = targetIdx >= 0 && i == targetIdx
@@ -366,7 +371,7 @@ class MainActivity : AppCompatActivity() {
         }
         val innerW = (segContainer.width - segContainer.paddingLeft - segContainer.paddingRight).coerceAtLeast(0)
         if (innerW <= 0) return
-        val tabW = innerW / 3
+        val tabW = innerW / 4
         val lp = segThumb.layoutParams
         if (lp.width != tabW) {
             lp.width = tabW
@@ -564,6 +569,7 @@ class MainActivity : AppCompatActivity() {
         currentSession = null
         currentSemester = null
         scheduleCache.clear()
+        statsCache = null
         lastTodayOutcome = null
         segContainer.visibility = View.GONE
         headerMeta.text = "v${currentVersionName()}"
@@ -750,6 +756,7 @@ class MainActivity : AppCompatActivity() {
                 currentSession = outcome.session
                 currentSemester = outcome.semesterId
                 scheduleCache[outcome.dateIso] = outcome.classes
+                statsCache = null
                 lastTodayOutcome = outcome
 
                 var apMatch: ApMatchResult? = null
@@ -894,6 +901,210 @@ class MainActivity : AppCompatActivity() {
         val countText = if (classes.isNotEmpty()) "${classes.size} ${if (classes.size == 1) "class" else "classes"}" else ""
         cardContainer.addView(buildDateStepper(dateIso, countText))
         renderClassesList(classes, dayOffset)
+        renderFooter()
+        animateContentReveal(cardContainer)
+    }
+
+    private fun loadStatsTab(forceRefresh: Boolean) {
+        updateSegmentedSelection("stats", animate = true)
+        if (!forceRefresh && statsCache != null) {
+            renderStatsScreen(statsCache!!)
+            return
+        }
+        val creds = credStore.load() ?: run {
+            showLoginScreen()
+            return
+        }
+        val reqId = ++activeReqId
+        showLoading("Loading rates…", currentSemester.orEmpty())
+        executor.execute {
+            try {
+                val res = AttendanceClient.fetchAttendanceSummary(
+                    username = creds.first,
+                    password = creds.second,
+                    existingSession = currentSession,
+                    existingSemester = currentSemester
+                )
+                if (reqId != activeReqId) return@execute
+                currentSession = res.session
+                if (res.semesterId.isNotBlank()) currentSemester = res.semesterId
+                statsCache = res
+                safeUi {
+                    if (reqId == activeReqId) renderStatsScreen(res)
+                }
+            } catch (auth: AuthError) {
+                safeUi { showLoginScreen(prefillUser = creds.first, errorMessage = auth.message ?: "CAS login failed.") }
+            } catch (exc: Exception) {
+                safeUi { renderErrorCard("Stats error", exc.message ?: "Could not load attendance rates.", showWifiButton = false) }
+            }
+        }
+    }
+
+    private fun toneColors(tone: String): Pair<Int, Int> = when (tone) {
+        "success" -> Pair(cSuccessBg, cSuccessFg)
+        "warn" -> Pair(cWarnBg, cWarnFg)
+        "danger" -> Pair(cDangerBg, cDangerFg)
+        else -> Pair(cNeutralBg, cNeutralFg)
+    }
+
+    private fun renderStatsScreen(summary: AttendanceSummary) {
+        segContainer.visibility = View.VISIBLE
+        cardContainer.removeAllViews()
+
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+        val semText = TextView(this).apply {
+            text = "${summary.semesterId.ifBlank { "Semester" }} · ${summary.thresholdPercent}% min"
+            setTextColor(cText)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(null, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        head.addView(semText)
+        val avg = summary.overallRatePercent
+        if (avg != null) {
+            val tone = when {
+                avg < summary.thresholdPercent -> "danger"
+                avg < 85 -> "warn"
+                else -> "success"
+            }
+            val (bg, fg) = toneColors(tone)
+            head.addView(makePill("$avg% avg", bg, fg).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(6) }
+            })
+        }
+        val refreshBtn = TextView(this).apply {
+            text = "↻"
+            gravity = Gravity.CENTER
+            setTextColor(cMuted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            background = roundedBg(cPlatter, 999)
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
+            attachApplePressScale(this)
+            setOnClickListener { loadStatsTab(forceRefresh = true) }
+        }
+        head.addView(refreshBtn)
+        cardContainer.addView(head)
+
+        if (summary.courses.isEmpty()) {
+            cardContainer.addView(TextView(this).apply {
+                text = "No attendance records yet"
+                gravity = Gravity.CENTER
+                setTextColor(cMuted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+                setPadding(0, dp(56), 0, dp(64))
+            })
+        } else {
+            summary.courses.forEachIndexed { idx, c ->
+                if (idx > 0) {
+                    cardContainer.addView(View(this).apply {
+                        setBackgroundColor(cDivider)
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
+                    })
+                }
+                val item = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(0, dp(10), 0, dp(10))
+                }
+                val top = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                top.addView(TextView(this).apply {
+                    text = c.title
+                    setTextColor(cText)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                    setTypeface(null, Typeface.BOLD)
+                    maxLines = 1
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        marginEnd = dp(8)
+                    }
+                })
+                val (_, rateFg) = toneColors(c.rateTone)
+                top.addView(TextView(this).apply {
+                    text = c.rateLabel
+                    fontFeatureSettings = "tnum"
+                    setTextColor(rateFg)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                    setTypeface(null, Typeface.BOLD)
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { marginEnd = dp(8) }
+                })
+                val (skipBg, skipFg) = toneColors(c.skipTone)
+                top.addView(makePill(c.skipLabel, skipBg, skipFg))
+                item.addView(top)
+
+                // Progress bar with 80% threshold marker
+                val barWrap = FrameLayout(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        dp(9)
+                    ).apply {
+                        topMargin = dp(6)
+                        bottomMargin = dp(4)
+                    }
+                }
+                val track = View(this).apply {
+                    background = roundedBg(cPlatter, 999)
+                    layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(5)).apply {
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                }
+                val pct = (c.ratePercent ?: 0).coerceIn(0, 100)
+                val fillColor = when (c.rateTone) {
+                    "danger" -> cDangerFg
+                    "warn" -> Color.parseColor("#C27803")
+                    "success" -> cPrimary
+                    else -> cSubtle
+                }
+                val fill = View(this).apply {
+                    background = roundedBg(fillColor, 999)
+                    layoutParams = FrameLayout.LayoutParams(0, dp(5)).apply {
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                }
+                val tick = View(this).apply {
+                    background = roundedBg(Color.parseColor("#551D1D1F"), 2)
+                    layoutParams = FrameLayout.LayoutParams(dp(2), dp(9))
+                }
+                barWrap.addView(track)
+                barWrap.addView(fill)
+                barWrap.addView(tick)
+                barWrap.post {
+                    val w = barWrap.width
+                    if (w > 0) {
+                        fill.layoutParams = (fill.layoutParams as FrameLayout.LayoutParams).apply {
+                            width = (w * pct) / 100
+                        }
+                        tick.translationX = (w * summary.thresholdPercent / 100f)
+                    }
+                }
+                item.addView(barWrap)
+
+                item.addView(TextView(this).apply {
+                    text = c.meta
+                    fontFeatureSettings = "tnum"
+                    setTextColor(cMuted)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                })
+                cardContainer.addView(item)
+            }
+        }
         renderFooter()
         animateContentReveal(cardContainer)
     }

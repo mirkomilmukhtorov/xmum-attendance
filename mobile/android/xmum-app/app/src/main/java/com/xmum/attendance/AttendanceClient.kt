@@ -30,7 +30,8 @@ data class ClassSession(
     val signInStatus: String,
     val studentCourseSign: String = "",
     val isEnd: Boolean = false,
-    val teacherMarkedAbsentLocked: Boolean = false
+    val teacherMarkedAbsentLocked: Boolean = false,
+    val courseId: String = ""
 ) {
     val title: String
         get() = listOf(courseCode, courseName).filter { it.isNotBlank() }.joinToString(" ").ifBlank { "Class" }
@@ -91,6 +92,39 @@ data class CheckinOutcome(
     val primaryClass: ClassSession? = null,
     val message: String = "",
     val needsPin: Boolean = false,
+    val session: PortalSession? = null
+)
+
+data class CourseAttendanceStat(
+    val courseId: String,
+    val courseCode: String,
+    val courseName: String,
+    val title: String,
+    val ratePercent: Int?,
+    val rateLabel: String,
+    val rateTone: String, // success, warn, danger, neutral
+    val attendedCount: Int,
+    val absentCount: Int,
+    val attendedHours: Double,
+    val absentHours: Double,
+    val conductedHours: Double,
+    val remainingCount: Int,
+    val remainingHours: Double,
+    val safeSkipHours: Double,
+    val safeSkipMin: Int,
+    val safeSkipMax: Int,
+    val skipLabel: String,
+    val skipTone: String, // success, warn, danger, neutral
+    val meta: String,
+    val noPhysicalClass: Boolean = false
+)
+
+data class AttendanceSummary(
+    val semesterId: String,
+    val thresholdPercent: Int,
+    val overallRatePercent: Int?,
+    val atRiskCount: Int,
+    val courses: List<CourseAttendanceStat>,
     val session: PortalSession? = null
 )
 
@@ -545,7 +579,8 @@ object AttendanceClient {
                     signInStatus = raw.optString("signInStatus").trim(),
                     studentCourseSign = raw.optString("studentCourseSign").trim(),
                     isEnd = isTruthyFlag(raw.opt("isEnd")),
-                    teacherMarkedAbsentLocked = isTruthyFlag(raw.opt("teacherMarkedAbsentLocked"))
+                    teacherMarkedAbsentLocked = isTruthyFlag(raw.opt("teacherMarkedAbsentLocked")),
+                    courseId = raw.optString("courseId").trim()
                 )
             )
         }
@@ -695,5 +730,311 @@ object AttendanceClient {
             needsPin = isPinError(primaryFailMsg),
             session = sess
         )
+    }
+
+    private fun sessionDurationHours(cls: ClassSession): Double {
+        val s = toMinutes(cls.startClassTime)
+        val e = toMinutes(cls.endClassTime)
+        return if (s >= 0 && e > s) kotlin.math.round(((e - s) / 60.0) * 100.0) / 100.0 else 2.0
+    }
+
+    private fun formatHours(v: Double): String {
+        val r = kotlin.math.round(v * 10.0) / 10.0
+        val whole = kotlin.math.round(r)
+        return if (kotlin.math.abs(r - whole) < 0.05) "${whole.toInt()}h" else String.format(Locale.ENGLISH, "%.1fh", r)
+    }
+
+    private fun countSkippable(durations: List<Double>, budget: Double, reverse: Boolean): Int {
+        if (durations.isEmpty() || budget <= 1e-6) return 0
+        val ordered = if (reverse) durations.sortedDescending() else durations.sorted()
+        var used = 0.0
+        var count = 0
+        for (d in ordered) {
+            if (d <= 0.0) continue
+            if (used + d <= budget + 1e-6) {
+                used += d
+                count++
+            } else {
+                break
+            }
+        }
+        return count
+    }
+
+    private fun optDoubleSafe(obj: JSONObject, key: String): Double {
+        val raw = obj.opt(key)
+        if (raw == null || raw == JSONObject.NULL) return 0.0
+        return when (raw) {
+            is Number -> raw.toDouble()
+            else -> raw.toString().trim().toDoubleOrNull() ?: 0.0
+        }
+    }
+
+    private fun optIntNullable(obj: JSONObject, key: String): Int? {
+        val raw = obj.opt(key)
+        if (raw == null || raw == JSONObject.NULL) return null
+        val d = when (raw) {
+            is Number -> raw.toDouble()
+            else -> raw.toString().trim().toDoubleOrNull()
+        } ?: return null
+        return kotlin.math.round(d).toInt()
+    }
+
+    fun fetchSemesterClasses(session: PortalSession, semesterId: String): List<ClassSession> {
+        val body = JSONObject().apply {
+            put("pageNo", 1)
+            put("pageSize", 1000)
+            put(
+                "param",
+                JSONObject().apply {
+                    put("menuType", "4")
+                    put("semesterId", semesterId)
+                }
+            )
+        }
+        val res = acadRequest(
+            session,
+            "/mobile/api/jwxt-ktkq/mobile/attendanceStudent/query/opt",
+            method = "POST",
+            body = body
+        )
+        return parseQueryClassesResponse(res)
+    }
+
+    fun fetchCourseAttendanceRecords(session: PortalSession, semesterId: String): List<JSONObject> {
+        val body = JSONObject().apply {
+            put("pageNo", 1)
+            put("pageSize", 500)
+            put("param", JSONObject().apply { put("termId", semesterId) })
+        }
+        val res = acadRequest(
+            session,
+            "/mobile/api/jwxt-ktkq/mobile/attendance/queryStudentCourse",
+            method = "POST",
+            body = body
+        )
+        val meta = res.optJSONObject("meta")
+        if (meta != null && meta.has("success") && !meta.optBoolean("success", true)) {
+            throw PortalError(meta.optString("message").ifBlank { "queryStudentCourse failed" })
+        }
+        val data = res.opt("data")
+        val records = when (data) {
+            is JSONObject -> data.optJSONArray("records") ?: data.optJSONArray("list") ?: JSONArray()
+            is JSONArray -> data
+            else -> JSONArray()
+        }
+        val out = ArrayList<JSONObject>()
+        for (i in 0 until records.length()) {
+            val row = records.optJSONObject(i) ?: continue
+            val term = row.optString("termId").ifBlank { row.optString("semesterId") }.trim()
+            if (semesterId.isNotBlank() && term.isNotBlank() && term != semesterId) continue
+            out.add(row)
+        }
+        return out
+    }
+
+    fun computeAttendanceSummary(
+        courseRecords: List<JSONObject>,
+        semesterClasses: List<ClassSession>,
+        semesterId: String = "",
+        nowDateIso: String = getMytDateIso(),
+        nowHHmm: String = getMytHHmm(),
+        threshold: Double = 0.80
+    ): AttendanceSummary {
+        val remById = HashMap<String, MutableList<Double>>()
+        val remByCode = HashMap<String, MutableList<Double>>()
+        val fallbackMap = LinkedHashMap<String, JSONObject>()
+
+        for (cls in semesterClasses) {
+            val dur = sessionDurationHours(cls)
+            val st = cls.statusCode
+            val ended = cls.isEnded(nowDateIso, nowHHmm)
+            val arrDate = cls.arrangeDate.trim().take(10)
+            val isFutureOrActive = st !in setOf("0", "1", "2") &&
+                cls.studentCourseSign.trim() != "2" &&
+                !ended &&
+                (arrDate.isEmpty() || arrDate >= nowDateIso)
+            if (isFutureOrActive) {
+                if (cls.courseId.isNotBlank()) remById.getOrPut(cls.courseId) { ArrayList() }.add(dur)
+                if (cls.courseCode.isNotBlank()) remByCode.getOrPut(cls.courseCode) { ArrayList() }.add(dur)
+            }
+
+            val key = cls.courseCode.ifBlank { cls.courseId }
+            if (key.isNotBlank()) {
+                val fb = fallbackMap.getOrPut(key) {
+                    JSONObject().apply {
+                        put("courseId", cls.courseId)
+                        put("courseCode", cls.courseCode)
+                        put("courseName", cls.courseName)
+                        put("attendedCount", 0)
+                        put("absentCount", 0)
+                        put("attendedLearningTime", 0.0)
+                        put("absenceHours", 0.0)
+                        put("actualLearningTime", 0.0)
+                        put("leaveLearningTime", 0.0)
+                        put("noPhysicalClass", false)
+                    }
+                }
+                if (cls.courseName.isNotBlank() && fb.optString("courseName").isBlank()) {
+                    fb.put("courseName", cls.courseName)
+                }
+                if (st == "1") {
+                    fb.put("attendedCount", fb.optInt("attendedCount") + 1)
+                    fb.put("attendedLearningTime", fb.optDouble("attendedLearningTime") + dur)
+                    fb.put("actualLearningTime", fb.optDouble("actualLearningTime") + dur)
+                } else if (st == "0" && !cls.settingId.isNullOrBlank() && ended) {
+                    fb.put("absentCount", fb.optInt("absentCount") + 1)
+                    fb.put("absenceHours", fb.optDouble("absenceHours") + dur)
+                    fb.put("actualLearningTime", fb.optDouble("actualLearningTime") + dur)
+                }
+            }
+        }
+
+        val source = if (courseRecords.isNotEmpty()) courseRecords else fallbackMap.values.toList()
+        val stats = ArrayList<CourseAttendanceStat>()
+        for (raw in source) {
+            val cid = raw.optString("courseId").trim()
+            val code = raw.optString("courseCode").trim()
+            val name = raw.optString("courseName").ifBlank { raw.optString("courseEnglishName") }.trim()
+            if (code.isBlank() && name.isBlank()) continue
+
+            val noPhys = raw.optBoolean("noPhysicalClass", false)
+            val attendedCnt = optIntNullable(raw, "attendedCount") ?: 0
+            val absentCnt = optIntNullable(raw, "absentCount") ?: 0
+            val attendedH = optDoubleSafe(raw, "attendedLearningTime")
+            val absentH = optDoubleSafe(raw, "absenceHours")
+            val leaveH = optDoubleSafe(raw, "leaveLearningTime")
+            var conductedH = optDoubleSafe(raw, "actualLearningTime")
+            if (conductedH <= 0.0 && (attendedH > 0.0 || absentH > 0.0)) {
+                conductedH = attendedH + absentH + leaveH
+            }
+
+            val remDurs = remById[cid] ?: remByCode[code] ?: emptyList()
+            val remCount = remDurs.size
+            val remH = kotlin.math.round(remDurs.sum() * 100.0) / 100.0
+            val projTotalH = kotlin.math.round((conductedH + remH) * 100.0) / 100.0
+
+            val ratePct: Int? = optIntNullable(raw, "attendanceRatePercent") ?: if (conductedH > 0.0) {
+                kotlin.math.round(100.0 * kotlin.math.max(0.0, conductedH - absentH) / conductedH).toInt()
+            } else {
+                null
+            }
+
+            val maxAbsentH = projTotalH * (1.0 - threshold)
+            val safeSkipH = if (projTotalH > 0.0) {
+                kotlin.math.round(kotlin.math.min(remH, kotlin.math.max(0.0, maxAbsentH - absentH)) * 100.0) / 100.0
+            } else {
+                0.0
+            }
+            val safeMin = countSkippable(remDurs, safeSkipH, reverse = true)
+            val safeMax = countSkippable(remDurs, safeSkipH, reverse = false)
+            val bestFinal = if (projTotalH > 0.0) 100.0 * kotlin.math.max(0.0, projTotalH - absentH) / projTotalH else 100.0
+
+            val (skipLabel, skipTone, rateTone) = when {
+                noPhys || (conductedH <= 0.0 && remCount == 0) -> Triple("N/A", "neutral", "neutral")
+                bestFinal + 1e-6 < threshold * 100.0 -> Triple("Below 80%", "danger", "danger")
+                remCount == 0 -> {
+                    val ok = ratePct == null || ratePct >= kotlin.math.round(threshold * 100.0).toInt()
+                    Triple(if (ok) "Final" else "Below 80%", if (ok) "success" else "danger", if (ok) "success" else "danger")
+                }
+                safeMax == 0 -> Triple("0 skips left", "danger", if (ratePct != null && ratePct < 80) "danger" else "warn")
+                safeMin == 0 -> Triple("${formatHours(safeSkipH)} left", "warn", if (ratePct != null && ratePct < 85) "warn" else "success")
+                safeMin == 1 -> Triple(
+                    if (safeMax == 1) "1 skip left" else "1–$safeMax skips",
+                    "warn",
+                    if (ratePct != null && ratePct < 85) "warn" else "success"
+                )
+                else -> Triple(
+                    if (safeMin == safeMax) "$safeMin skips left" else "$safeMin–$safeMax skips",
+                    "success",
+                    if (ratePct == null || ratePct >= 85) "success" else "warn"
+                )
+            }
+
+            val metaParts = ArrayList<String>()
+            if (conductedH > 0.0) metaParts.add("${formatHours(attendedH)}/${formatHours(conductedH)}")
+            if (absentCnt > 0) metaParts.add("$absentCnt absent") else if (conductedH > 0.0) metaParts.add("0 absent")
+            if (remCount > 0) metaParts.add("$remCount left")
+            if (remCount > 0 && safeSkipH > 0.0) metaParts.add("${formatHours(safeSkipH)} buffer")
+
+            val title = listOf(code, name).filter { it.isNotBlank() }.joinToString(" ").ifBlank { "Course" }
+            stats.add(
+                CourseAttendanceStat(
+                    courseId = cid,
+                    courseCode = code,
+                    courseName = name,
+                    title = title,
+                    ratePercent = ratePct,
+                    rateLabel = if (ratePct != null) "$ratePct%" else "N/A",
+                    rateTone = rateTone,
+                    attendedCount = attendedCnt,
+                    absentCount = absentCnt,
+                    attendedHours = attendedH,
+                    absentHours = absentH,
+                    conductedHours = conductedH,
+                    remainingCount = remCount,
+                    remainingHours = remH,
+                    safeSkipHours = safeSkipH,
+                    safeSkipMin = safeMin,
+                    safeSkipMax = safeMax,
+                    skipLabel = skipLabel,
+                    skipTone = skipTone,
+                    meta = metaParts.joinToString(" · ").ifBlank { "No records yet" },
+                    noPhysicalClass = noPhys
+                )
+            )
+        }
+
+        stats.sortWith(
+            compareBy<CourseAttendanceStat>(
+                { if (it.noPhysicalClass || it.ratePercent == null) 1 else 0 },
+                { it.safeSkipMin },
+                { it.safeSkipHours },
+                { it.ratePercent ?: 999 },
+                { it.courseCode }
+            )
+        )
+        val rated = stats.mapNotNull { if (!it.noPhysicalClass) it.ratePercent else null }
+        val overall = if (rated.isNotEmpty()) kotlin.math.round(rated.average()).toInt() else null
+        val atRisk = stats.count { it.skipTone == "danger" || it.skipTone == "warn" }
+        return AttendanceSummary(
+            semesterId = semesterId,
+            thresholdPercent = kotlin.math.round(threshold * 100.0).toInt(),
+            overallRatePercent = overall,
+            atRiskCount = atRisk,
+            courses = stats
+        )
+    }
+
+    fun fetchAttendanceSummary(
+        username: String,
+        password: String,
+        existingSession: PortalSession? = null,
+        existingSemester: String? = null
+    ): AttendanceSummary {
+        var sess = existingSession ?: loginCas(username, password)
+        var sem = existingSemester?.takeIf { it.isNotBlank() } ?: fetchCurrentSemester(sess)
+
+        fun pull(s: PortalSession, semester: String): Pair<List<JSONObject>, List<ClassSession>> {
+            val recs = try {
+                fetchCourseAttendanceRecords(s, semester)
+            } catch (exc: PortalError) {
+                val msg = exc.message.orEmpty().lowercase()
+                if (msg.contains("expired") || msg.contains("401")) throw exc
+                emptyList()
+            }
+            val classes = fetchSemesterClasses(s, semester)
+            return Pair(recs, classes)
+        }
+
+        val (recs, classes) = try {
+            pull(sess, sem)
+        } catch (exc: PortalError) {
+            if (existingSession == null) throw exc
+            sess = loginCas(username, password)
+            sem = fetchCurrentSemester(sess)
+            pull(sess, sem)
+        }
+        return computeAttendanceSummary(recs, classes, semesterId = sem).copy(session = sess)
     }
 }
