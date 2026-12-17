@@ -24,12 +24,15 @@ STAGED_APP="$TMP_DIR/$APP_NAME"
 mkdir -p "$MNT_DIR"
 
 cleanup() {
-  local real_mnt
+  local real_mnt mounts
   real_mnt="$(cd "$MNT_DIR" 2>/dev/null && pwd -P || echo "$MNT_DIR")"
-  if [[ -d "$MNT_DIR" ]] && (mount | grep -qF "on $real_mnt " || mount | grep -qF "on $MNT_DIR "); then
-    hdiutil detach -quiet "$real_mnt" >/dev/null 2>&1 || hdiutil detach -force -quiet "$real_mnt" >/dev/null 2>&1 || true
+  if [[ -d "$MNT_DIR" ]]; then
+    mounts="$(mount 2>/dev/null || true)"
+    if grep -qF "on $real_mnt " <<< "$mounts" || grep -qF "on $MNT_DIR " <<< "$mounts"; then
+      hdiutil detach -quiet "$real_mnt" >/dev/null 2>&1 || hdiutil detach -force -quiet "$real_mnt" >/dev/null 2>&1 || true
+    fi
   fi
-  rm -rf "$TMP_DIR"
+  rm -rf "$TMP_DIR" || true
 }
 trap cleanup EXIT
 
@@ -47,7 +50,7 @@ fi
 echo "Installing to $TARGET_APP..."
 ditto "$MNT_DIR/$APP_NAME" "$STAGED_APP"
 hdiutil detach -quiet "$MNT_DIR" >/dev/null 2>&1 || true
-xattr -cr "$STAGED_APP"
+xattr -cr "$STAGED_APP" >/dev/null 2>&1 || true
 
 if pgrep -x "Attendance" >/dev/null 2>&1; then
   osascript -e 'tell application "Attendance" to quit' >/dev/null 2>&1 || true
@@ -67,6 +70,7 @@ if mv "$STAGED_APP" "$TARGET_APP"; then
   rm -rf "$BACKUP_APP"
 else
   if [[ -e "$BACKUP_APP" ]]; then
+    rm -rf "$TARGET_APP"
     mv "$BACKUP_APP" "$TARGET_APP"
   fi
   echo "Error: Failed to move $APP_NAME into $INSTALL_ROOT." >&2

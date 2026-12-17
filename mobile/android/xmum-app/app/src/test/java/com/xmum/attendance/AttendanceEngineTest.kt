@@ -364,8 +364,8 @@ class AttendanceEngineTest {
             .put("week", 14)
             .put("isCurrentWeek", "1")
             .put("monday", "14")
-            .put("mondayFestival", JSONObject.NULL)
-            .put("mondayRemark", JSONObject.NULL)
+            .put("monFestivalName", JSONObject.NULL)
+            .put("monRemark", JSONObject.NULL)
         val cal = AttendanceClient.parseAcademicCalendar(listOf(calRow), "2026/09", "2026-12-14")
         assertEquals(14, cal.weeksByDate["2026-12-14"])
         assertEquals("", cal.holidaysByDate["2026-12-14"].orEmpty())
@@ -499,5 +499,14 @@ class AttendanceEngineTest {
         assertEquals(Pair(ThemePalette.DARK.successBg, ThemePalette.DARK.successFg), ThemePalette.DARK.toneColors("success"))
         assertEquals(Pair(ThemePalette.LIGHT.dangerBg, ThemePalette.LIGHT.dangerFg), ThemePalette.LIGHT.toneColors("danger"))
         assertEquals(Pair(ThemePalette.LIGHT.neutralBg, ThemePalette.LIGHT.neutralFg), ThemePalette.LIGHT.toneColors("other"))
+    }
+
+    @Test
+    fun wave6BuildConfigVersionAndUnpaddedBssidAndManifestHardening() {
+        assertEquals("1.9.20", BuildConfig.VERSION_NAME)
+        assertEquals(10920, BuildConfig.VERSION_CODE)
+        assertEquals("bc:62:0e:09:fe:41", RoomApManager.normalizeBssid("bc:62:e:9:fe:41"))
+        assertEquals("00:0a:0b:0c:0d:0e", RoomApManager.normalizeBssid("0:a:b:c:d:e"))
+        assertEquals("", RoomApManager.normalizeBssid("00:00:00:00:00:00"))
     }
 }

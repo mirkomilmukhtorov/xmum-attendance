@@ -472,7 +472,7 @@
       position: absolute;
       inset: 0;
       border-radius: 999px;
-      border: 1.5px solid var(--action);
+      border: 1.5px solid var(--accent-text);
       opacity: 0;
       pointer-events: none;
     }
@@ -754,7 +754,7 @@
       inset-block: 0;
       width: 38%;
       border-radius: 999px;
-      background: var(--action);
+      background: var(--accent-text);
       opacity: 0;
       pointer-events: none;
       transition: opacity 200ms var(--ease-apple-out);
@@ -2146,7 +2146,7 @@
         </div>
         <div class="brand-text">
           <h1 class="brand-title">XMUM Attendance</h1>
-          <p class="brand-meta" id="brand-meta">v1.9.19</p>
+          <p class="brand-meta" id="brand-meta">v1.9.20</p>
         </div>
       </div>
       <div class="wifi-chip" id="wifi-chip" data-state="checking" role="status" aria-live="polite">
@@ -2216,6 +2216,7 @@
       let modalPrevFocus = null;
       let toastTimer = null;
 
+      const elShell = document.querySelector(".app-shell");
       const elHeader = document.getElementById("app-header");
       const elBrandMeta = document.getElementById("brand-meta");
       const elWifiChip = document.getElementById("wifi-chip");
@@ -2274,6 +2275,7 @@
         elModalTitle.textContent = title;
         elModalBody.textContent = body;
         elModalConfirm.textContent = confirmLabel || "Continue";
+        if (elShell) elShell.inert = true;
         elModal.inert = false;
         elModal.setAttribute("aria-hidden", "false");
         elModal.classList.add("open");
@@ -2290,6 +2292,7 @@
         elModal.classList.remove("open");
         elModal.setAttribute("aria-hidden", "true");
         elModal.inert = true;
+        if (elShell) elShell.inert = false;
         const restoreEl = modalPrevFocus;
         modalPrevFocus = null;
         const fn = modalResolve;
@@ -3297,10 +3300,13 @@
             return;
           }
           const list = v.classes || [];
-          const countLbl = list.length ? `${list.length} ${list.length === 1 ? "class" : "classes"}` : "";
+          const countLbl = v.offline
+            ? "Offline · cached"
+            : (list.length ? `${list.length} ${list.length === 1 ? "class" : "classes"}` : "");
+          const countTone = v.offline ? "warn" : "neutral";
           elCardBody.innerHTML = `
             <div class="${stageCls}">
-              ${renderDateStrip(dateLabel, countLbl, "neutral", v.weekLabel || "", v.holiday || "", showTodayJump)}
+              ${renderDateStrip(dateLabel, countLbl, countTone, v.weekLabel || "", v.holiday || "", showTodayJump)}
               ${renderClassesHtml(list, v.dayOffset === 0)}
             </div>`;
           wireDateStepper(elCardBody);
@@ -3322,6 +3328,7 @@
                 <span class="stats-min">· ${esc(thresh)}% min</span>
               </div>
               <div class="stats-head-right">
+                ${v.offline ? `<span class="pill" data-tone="warn">Offline</span>` : ""}
                 ${avg != null ? `<span class="pill" data-tone="${avgTone}">${esc(avg)}% avg</span>` : ""}
                 <button type="button" class="step-btn" id="btn-refresh-stats" aria-label="Refresh attendance stats" title="Refresh stats"${v.loading ? ' disabled aria-busy="true"' : ""}>${svgRefresh()}</button>
               </div>

@@ -5,8 +5,8 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val appVersionName = "1.9.19"
-val appVersionCode = 10919
+val appVersionName = "1.9.20"
+val appVersionCode = 10920
 
 android {
     namespace = "com.xmum.attendance"
@@ -56,6 +56,10 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     kotlinOptions {

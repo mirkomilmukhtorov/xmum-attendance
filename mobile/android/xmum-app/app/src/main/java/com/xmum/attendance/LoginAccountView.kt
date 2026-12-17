@@ -31,9 +31,9 @@ internal object LoginAccountView {
 
     data class Callbacks(
         val onBack: () -> Unit,
-        val onSwitchAccount: (acct: String) -> Boolean,
+        val onSwitchAccount: (acct: String, onFailed: () -> Unit) -> Unit,
         val onDeleteAccount: (acct: String) -> Unit,
-        val onSaveCredentials: (user: String, pass: String) -> Boolean,
+        val onSaveCredentials: (user: String, pass: String, onFailed: () -> Unit) -> Unit,
         val showTrackedDialog: (AlertDialog) -> Unit,
     )
 
@@ -282,7 +282,7 @@ internal object LoginAccountView {
                     setPadding(0, ui.dp(4), 0, ui.dp(4))
                     ui.attachApplePressScale(this)
                     setOnClickListener {
-                        if (!callbacks.onSwitchAccount(acct)) {
+                        callbacks.onSwitchAccount(acct) {
                             revealForm(acct, focusPassword = true)
                             errView.text = "Saved credentials could not be unlocked — re-enter password."
                             errView.visibility = View.VISIBLE
@@ -422,7 +422,13 @@ internal object LoginAccountView {
                 errView.visibility = View.VISIBLE
                 return@makeButton
             }
-            if (!callbacks.onSaveCredentials(u, pass)) {
+            saveBtn.isEnabled = false
+            saveBtn.alpha = 0.6f
+            errView.text = ""
+            errView.visibility = View.GONE
+            callbacks.onSaveCredentials(u, pass) {
+                saveBtn.isEnabled = true
+                saveBtn.alpha = 1f
                 errView.text = "Could not securely save credentials. Please try again."
                 errView.visibility = View.VISIBLE
             }

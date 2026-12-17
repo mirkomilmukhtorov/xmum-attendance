@@ -11,16 +11,21 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from ._platform import parse_hhmm_minutes as _hhmm_to_minutes
 from .client import (
     AuthError,
+    PortalError,
+    _is_truthy_flag,
+    close_session,
     fetch_classes_for_date,
     get_kl_now,
     get_status_code,
     is_class_ended,
+    is_open_for_student,
     is_signed_in,
     select_open_classes,
 )
-from .notifier import _hhmm_to_minutes, send_notification
+from .notifier import send_notification
 
 SUCCESS_STATUSES = ("signed_in", "already_signed_in")
 
@@ -32,30 +37,41 @@ def pending_classes(
     today_iso: Optional[str] = None,
     now_hhmm: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Unsigned, non-cancelled classes that have not ended yet."""
+    """Unsigned, non-cancelled classes that have not ended yet (including active +5 min grace)."""
     out: List[Dict[str, Any]] = []
     for c in classes or []:
         if (
             is_signed_in(c)
             or get_status_code(c) == "2"
-            or bool(c.get("teacherMarkedAbsentLocked"))
+            or _is_truthy_flag(c.get("teacherMarkedAbsentLocked"))
             or is_class_ended(c, today_iso=today_iso, now_hhmm=now_hhmm)
         ):
             continue
         end_m = _hhmm_to_minutes(str(c.get("endClassTime") or ""))
         start_m = _hhmm_to_minutes(str(c.get("startClassTime") or ""))
-        if start_m is None or end_m is None or now_m > end_m:
+        if start_m is None or end_m is None:
+            continue
+        if now_m > end_m and not is_open_for_student(c, today_iso=today_iso, now_hhmm=now_hhmm):
             continue
         out.append(c)
     return out
 
 
-def in_window(c: Dict[str, Any], now_m: int, lead_minutes: int) -> bool:
+def in_window(
+    c: Dict[str, Any],
+    now_m: int,
+    lead_minutes: int,
+    *,
+    today_iso: Optional[str] = None,
+    now_hhmm: Optional[str] = None,
+) -> bool:
     start_m = _hhmm_to_minutes(str(c.get("startClassTime") or ""))
     end_m = _hhmm_to_minutes(str(c.get("endClassTime") or ""))
     if start_m is None or end_m is None:
         return False
-    return (start_m - lead_minutes) <= now_m <= end_m
+    if (start_m - lead_minutes) <= now_m <= end_m:
+        return True
+    return now_m > end_m and is_open_for_student(c, today_iso=today_iso, now_hhmm=now_hhmm)
 
 
 def seconds_until_next_window(pending: List[Dict[str, Any]], now_m: int, lead_minutes: int) -> Optional[float]:
@@ -98,6 +114,8 @@ class AutoCheckinRunner:
         self._session: Optional[Dict[str, Any]] = None
         self._semester_id: Optional[str] = None
         self._done_keys: set = set()
+        self._last_date: str = ""
+        self._had_classes_today: bool = False
         self.next_wake: Optional[float] = None
 
     def stop(self) -> None:
@@ -114,6 +132,10 @@ class AutoCheckinRunner:
     def step(self) -> Tuple[str, float]:
         """One iteration. Returns (state, sleep_seconds); state in {'idle','wait','active','done'}."""
         date_now, now_hhmm, _, _ = self.now_fn()
+        if self._last_date and self._last_date != date_now:
+            self._had_classes_today = False
+            self._done_keys.clear()
+        self._last_date = date_now
         now_m = _hhmm_to_minutes(now_hhmm) or 0
         outcome = self.fetch_fn(
             self.username,
@@ -122,9 +144,18 @@ class AutoCheckinRunner:
             session=self._session,
             semester_id=self._semester_id,
         )
-        self._session = outcome.get("session")
+        new_sess = outcome.get("session")
+        if new_sess is not self._session:
+            close_session(self._session)
+        self._session = new_sess
         self._semester_id = outcome.get("semester_id")
         classes = list(outcome.get("classes") or [])
+        if not classes and self._had_classes_today:
+            close_session(self._session)
+            self._session = None
+            raise PortalError("Transient empty schedule response while classes are scheduled today")
+        if classes:
+            self._had_classes_today = True
         pending = [
             c
             for c in pending_classes(classes, now_m, today_iso=date_now, now_hhmm=now_hhmm)
@@ -134,7 +165,7 @@ class AutoCheckinRunner:
         if not pending:
             return "idle", 0.0
 
-        active = [c for c in pending if in_window(c, now_m, self.lead_minutes)]
+        active = [c for c in pending if in_window(c, now_m, self.lead_minutes, today_iso=date_now, now_hhmm=now_hhmm)]
         if not active:
             wait = seconds_until_next_window(pending, now_m, self.lead_minutes)
             return "wait", float(wait if wait is not None else 3600.0)
@@ -179,10 +210,13 @@ class AutoCheckinRunner:
                 errors = 0
             except AuthError as exc:
                 self.log(f"Auth error, stopping: {exc}")
+                close_session(self._session)
+                self._session = None
                 self.notify_fn("XMUM Attendance", "Background check-in stopped: login failed. Update your password.")
                 return 0
             except Exception as exc:  # network etc.
                 self.log(f"Error: {exc}")
+                close_session(self._session)
                 self._session = None
                 errors += 1
                 if errors >= 5:

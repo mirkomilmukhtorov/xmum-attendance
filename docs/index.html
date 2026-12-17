@@ -179,6 +179,10 @@
       overflow-x: clip;
     }
 
+    [hidden] {
+      display: none !important;
+    }
+
     html[data-sheet-open], html[data-sheet-open] body {
       overflow: hidden;
     }
@@ -261,10 +265,6 @@
       line-height: 1.4;
     }
 
-    .inapp-banner[hidden] {
-      display: none;
-    }
-
     .inapp-banner-inner {
       display: flex;
       align-items: center;
@@ -321,10 +321,6 @@
       justify-content: space-between;
       gap: 12px;
       animation: dlHintIn 220ms var(--ease-apple-out) both;
-    }
-
-    .dl-hint[hidden] {
-      display: none;
     }
 
     @keyframes dlHintIn {
@@ -1907,7 +1903,7 @@
           </svg>
           <span>Phone</span>
         </button>
-        <span id="version-label">v1.9.19</span>
+        <span id="version-label">v1.9.20</span>
       </nav>
     </div>
     <div class="scroll-progress" id="scroll-progress" aria-hidden="true"></div>
@@ -2734,6 +2730,7 @@
           sheetBody.querySelectorAll("[data-copy]").forEach(bindCopy);
         }
         sheet.hidden = false;
+        void sheet.offsetWidth;
         setBackgroundInert(true);
         document.documentElement.setAttribute("data-sheet-open", "");
         requestAnimationFrame(function () {
@@ -2757,9 +2754,13 @@
         sheet.classList.remove("open");
         document.documentElement.removeAttribute("data-sheet-open");
         setBackgroundInert(false);
+        var restoreEl = prevFocus;
+        prevFocus = null;
+        if (restoreEl && typeof restoreEl.focus === "function" && document.contains(restoreEl)) {
+          try { restoreEl.focus(); } catch (e) {}
+        }
         sheetCloseTimer = setTimeout(function () {
           sheet.hidden = true;
-          if (prevFocus && prevFocus.focus) prevFocus.focus();
         }, isReducedMotion() ? 0 : 240);
       }
 
@@ -2769,7 +2770,7 @@
       sheetClose.addEventListener("click", closeSheet);
       sheet.addEventListener("click", function (e) { if (e.target === sheet) closeSheet(); });
       window.addEventListener("keydown", function (e) {
-        if (sheet.hidden) return;
+        if (!activeSheetKey || sheet.hidden) return;
         if (e.key === "Escape") {
           e.preventDefault();
           closeSheet();

@@ -113,18 +113,50 @@ def detect_install_mode(
     return {"mode": "manual"}
 
 
+def _is_readonly_macos_mount(app_path: Path) -> bool:
+    posix = app_path.as_posix()
+    return posix.startswith("/Volumes/") or "apptranslocation" in posix.lower()
+
+
+def _is_dir_writable(path: Path) -> bool:
+    if not path.is_dir():
+        return False
+    if sys.platform == "win32":
+        if not os.access(path, os.W_OK):
+            return False
+        fd = None
+        probe_path = ""
+        try:
+            fd, probe_path = tempfile.mkstemp(prefix=".xmum-write-test-", dir=str(path))
+            return True
+        except OSError:
+            return False
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if probe_path:
+                try:
+                    os.unlink(probe_path)
+                except OSError:
+                    pass
+    return os.access(path, os.W_OK)
+
+
 def can_auto_update(install_info: Optional[Dict[str, Any]] = None) -> bool:
     """Return True only when the active installation is a writable packaged desktop app."""
     info = install_info or detect_install_mode()
     mode = info.get("mode", "manual")
     if mode == "macos_app":
         app_path = Path(info["app_path"])
-        if str(app_path).startswith("/Volumes/"):
+        if _is_readonly_macos_mount(app_path):
             return False
-        return os.access(app_path.parent, os.W_OK)
+        return _is_dir_writable(app_path.parent)
     if mode == "windows_exe":
         exe_path = Path(info["exe_path"])
-        return os.access(exe_path.parent, os.W_OK)
+        return _is_dir_writable(exe_path.parent)
     return False
 
 
@@ -576,7 +608,7 @@ def stage_update(
 
     if mode == "macos_app":
         app_path = Path(info["app_path"])
-        if str(app_path).startswith("/Volumes/") or not os.access(app_path.parent, os.W_OK):
+        if _is_readonly_macos_mount(app_path) or not _is_dir_writable(app_path.parent):
             return {"status": "unsupported", "mode": mode, "reason": "not_writable"}
 
         tmp_dir = Path(tempfile.mkdtemp(prefix="xmum-update-"))
@@ -628,7 +660,7 @@ def stage_update(
 
     if mode == "windows_exe":
         exe_path = Path(info["exe_path"])
-        if not os.access(exe_path.parent, os.W_OK):
+        if not _is_dir_writable(exe_path.parent):
             return {"status": "unsupported", "mode": mode, "reason": "not_writable"}
         tmp_exe = exe_path.with_suffix(".exe.new")
         try:
@@ -693,7 +725,7 @@ def commit_staged_update(
             "  rm -rf \"$STAGE_DIR\"\n"
             f"{relaunch_line}"
             "else\n"
-            "  if [ -e \"$BACKUP\" ]; then mv \"$BACKUP\" \"$APP\"; fi\n"
+            "  if [ -e \"$BACKUP\" ]; then rm -rf \"$APP\" && mv \"$BACKUP\" \"$APP\"; fi\n"
             "  rm -rf \"$STAGE_DIR\"\n"
             "  exit 1\n"
             "fi\n",
@@ -728,12 +760,17 @@ def commit_staged_update(
             "set RETRIES=0\r\n"
             ":swap\r\n"
             'if exist "!DST!" if exist "!OLD!" del /F /Q "!OLD!" >NUL 2>&1\r\n'
-            'move /Y "!SRC!" "!DST!" >NUL 2>&1\r\n'
-            "if errorlevel 1 (\r\n"
-            '  if exist "!SRC!" if exist "!DST!" move /Y "!DST!" "!OLD!" >NUL 2>&1\r\n'
-            '  if exist "!SRC!" move /Y "!SRC!" "!DST!" >NUL 2>&1\r\n'
+            'set "SWAP_OK=0"\r\n'
+            'if exist "!SRC!" (\r\n'
+            '  move /Y "!SRC!" "!DST!" >NUL 2>&1\r\n'
+            '  if not errorlevel 1 if exist "!DST!" set "SWAP_OK=1"\r\n'
+            '  if "!SWAP_OK!"=="0" (\r\n'
+            '    if exist "!SRC!" if exist "!DST!" move /Y "!DST!" "!OLD!" >NUL 2>&1\r\n'
+            '    if exist "!SRC!" move /Y "!SRC!" "!DST!" >NUL 2>&1\r\n'
+            '    if not errorlevel 1 if exist "!DST!" set "SWAP_OK=1"\r\n'
+            "  )\r\n"
             ")\r\n"
-            "if errorlevel 1 (\r\n"
+            'if "!SWAP_OK!"=="0" (\r\n'
             "  set /a RETRIES+=1\r\n"
             "  if !RETRIES! LSS 15 (\r\n"
             "    ping -n 2 127.0.0.1 >NUL\r\n"
@@ -743,17 +780,20 @@ def commit_staged_update(
             '  if exist "!SRC!" del /F /Q "!SRC!" >NUL 2>&1\r\n'
             "  goto done\r\n"
             ")\r\n"
-            'if exist "!OLD!" del /F /Q "!OLD!" >NUL 2>&1\r\n'
+            'if exist "!DST!" if exist "!OLD!" del /F /Q "!OLD!" >NUL 2>&1\r\n'
             f"{relaunch_line}"
             ":done\r\n"
+            "endlocal\r\n"
             'del "%~f0"\r\n',
             encoding="utf-8",
         )
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        bat_env = _clean_relaunch_env()
+        bat_env["XMUM_UPD_BAT"] = str(bat_path)
         subprocess.Popen(
-            ["cmd", "/d", "/c", "call", str(bat_path)],
+            ["cmd", "/d", "/c", "call", "%XMUM_UPD_BAT%"],
             creationflags=creationflags,
-            env=_clean_relaunch_env(),
+            env=bat_env,
         )
         return {
             "status": "restarting" if relaunch else "scheduled_on_quit",
@@ -836,7 +876,7 @@ def apply_update(
 
     if mode == "macos_app":
         app_path = Path(info["app_path"])
-        if not str(app_path).startswith("/Volumes/") and os.access(app_path.parent, os.W_OK):
+        if not _is_readonly_macos_mount(app_path) and _is_dir_writable(app_path.parent):
             staged = stage_update(
                 update_info,
                 on_progress=on_progress,
@@ -849,15 +889,19 @@ def apply_update(
         tmp_dir = Path(tempfile.mkdtemp(prefix="xmum-update-"))
         dmg_path = tmp_dir / "XMUM-Attendance-macOS.dmg"
         emit_phase("connecting", "Connecting to GitHub…", progress=0.0, indeterminate=True)
-        _download_file(
-            asset_url,
-            dmg_path,
-            on_progress=on_progress,
-            on_detail=on_detail,
-            expected_sha256=str(update_info.get("asset_sha256") or "").strip().lower(),
-        )
+        try:
+            _download_file(
+                asset_url,
+                dmg_path,
+                on_progress=on_progress,
+                on_detail=on_detail,
+                expected_sha256=str(update_info.get("asset_sha256") or "").strip().lower(),
+            )
+        except Exception:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
         subprocess.run(["open", str(dmg_path)], check=False)
-        if str(app_path).startswith("/Volumes/"):
+        if _is_readonly_macos_mount(app_path):
             return {"status": "manual_dmg", "message": "Drag Attendance.app to Applications first so 1-click updates work."}
         return {"status": "manual_dmg", "message": "Opened installer DMG. Drag Attendance.app to Applications."}
 
@@ -993,8 +1037,7 @@ def install_app_to_standard_location(
             raise
 
         can_remove_src = (
-            not str(app_path).startswith("/Volumes/")
-            and "apptranslocation" not in str(app_path).lower()
+            not _is_readonly_macos_mount(app_path)
             and ((home / "Downloads") in app_path.parents or (home / "Desktop") in app_path.parents)
         )
         rm_src_line = f"  rm -rf {shlex.quote(str(app_path))}\n" if can_remove_src else ""
@@ -1016,7 +1059,7 @@ def install_app_to_standard_location(
             "  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f \"$TARGET\" >/dev/null 2>&1 || true\n"
             "  open -a \"$TARGET\"\n"
             "else\n"
-            "  if [ -e \"$BACKUP\" ]; then mv \"$BACKUP\" \"$TARGET\"; fi\n"
+            "  if [ -e \"$BACKUP\" ]; then rm -rf \"$TARGET\" && mv \"$BACKUP\" \"$TARGET\"; fi\n"
             "  rm -rf \"$STAGE_DIR\"\n"
             "  exit 1\n"
             "fi\n",

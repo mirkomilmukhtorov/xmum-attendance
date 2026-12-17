@@ -122,14 +122,15 @@ object UpdateChecker {
     }
 
     fun checkForUpdate(currentVersion: String): ReleaseUpdate? {
-        val conn = (URL(RELEASES_API_URL).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 4000
-            readTimeout = 4000
-            setRequestProperty("Accept", "application/vnd.github+json")
-            setRequestProperty("User-Agent", "xmum-attendance-android/$currentVersion")
-        }
+        var conn: HttpURLConnection? = null
         return try {
+            conn = (URL(RELEASES_API_URL).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 4000
+                readTimeout = 4000
+                setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("User-Agent", "xmum-attendance-android/$currentVersion")
+            }
             if (conn.responseCode != 200) return null
             val body = conn.inputStream.bufferedReader().use { it.readText() }
             val data = JSONObject(body)
@@ -170,7 +171,7 @@ object UpdateChecker {
         } catch (_: Exception) {
             null
         } finally {
-            conn.disconnect()
+            conn?.disconnect()
         }
     }
 

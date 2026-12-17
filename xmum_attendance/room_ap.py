@@ -46,7 +46,6 @@ _WIN_META_KEYS = frozenset({
 })
 _AP_CACHE_LOCK = threading.RLock()
 _INSTALL_STATE_LOCK = threading.RLock()
-_is_campus_ssid_str = is_campus_ssid
 
 
 def get_registry_url(override: Optional[str] = None, env: Optional[Dict[str, str]] = None) -> str:
@@ -162,11 +161,7 @@ def rssi_dbm_to_signal_pct(rssi_dbm: Any) -> Optional[int]:
 
 
 def default_ap_hud_flag_path(platform: Optional[str] = None) -> Path:
-    plat = platform or sys.platform
-    if plat == "win32":
-        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
-        return Path(base) / "XMUM-Attendance" / "ap_hud.enabled"
-    return Path.home() / ".xmum-attendance-ap-hud"
+    return app_data_path("ap_hud.enabled", ".xmum-attendance-ap-hud", platform=platform)
 
 
 def is_ap_hud_enabled(
@@ -338,6 +333,13 @@ def request_macos_location_access() -> bool:
         cls_mgr = objc.objc_getClass(b"CLLocationManager")
         if not cls_mgr:
             return False
+        if _LOCATION_MGR_REF:
+            mgr = _LOCATION_MGR_REF[0]
+            status = int(msg_int(mgr, objc.sel_registerName(b"authorizationStatus")))
+            if status != 0:
+                return status in (3, 4)
+            msg_void(mgr, objc.sel_registerName(b"requestWhenInUseAuthorization"))
+            return True
         mgr = msg_obj(msg_obj(cls_mgr, objc.sel_registerName(b"alloc")), objc.sel_registerName(b"init"))
         if not mgr:
             return False
@@ -411,6 +413,7 @@ class MacOSWifiObserver:
         store = None
         source = None
         rl = None
+        rl_retained = False
         cf_strings: List[Any] = []
         patterns_arr = None
         name_str = None
@@ -484,6 +487,7 @@ class MacOSWifiObserver:
                 self._ready_evt.set()
                 return
             cf.CFRetain(rl)
+            rl_retained = True
             cf.CFRunLoopAddSource(rl, source, mode_val)
 
             with self._rl_lock:
@@ -507,7 +511,7 @@ class MacOSWifiObserver:
                         cf.CFRunLoopRemoveSource(rl, source, mode_val)
                 except Exception:
                     pass
-                for ptr in (source, store, patterns_arr, name_str, rl, *cf_strings):
+                for ptr in (source, store, patterns_arr, name_str, rl if rl_retained else None, *cf_strings):
                     if ptr:
                         try:
                             cf.CFRelease(ptr)
@@ -720,7 +724,7 @@ def report_verified_room_ap(
         return {"recorded_local": False, "synced": False, "reason": "weak_signal"}
 
     ssid = str(wifi_info.get("ssid") or "").strip()
-    if ssid and not _is_campus_ssid_str(ssid):
+    if ssid and not is_campus_ssid(ssid):
         return {"recorded_local": False, "synced": False, "reason": "off_campus_ssid"}
     band = str(wifi_info.get("band") or "").strip()
     record_local_room_ap(
@@ -1094,8 +1098,7 @@ def get_live_wifi_telemetry(
     tx_mbps = info.get("tx_mbps")
     redacted = bool(info.get("redacted")) and not bool(bssid)
 
-    campus_ssids = {"student", "student-5g", "student 5g"}
-    on_campus = is_campus_ip(ip) or (ssid.lower() in campus_ssids)
+    on_campus = is_campus_ip(ip) or is_campus_ssid(ssid)
     norm_room = normalize_room_name(target_room)
 
     ap_status = "off_campus" if not on_campus else ("redacted" if redacted else "unknown")

@@ -6,7 +6,7 @@
 // Runs directly on your iPhone over Campus Wi-Fi (Student / Student-5G) with iOS Keychain credentials.
 // Supports Smart Wi-Fi AP Refresh + post-refresh Room-AP Recheck via Apple Shortcuts.
 
-const SCRIPT_VERSION = "1.9.19";
+const SCRIPT_VERSION = "1.9.20";
 const REPO_SLUG = "mirkomilmukhtorov/xmum-attendance";
 const RELEASES_API_URL = `https://api.github.com/repos/${REPO_SLUG}/releases/latest`;
 const CAS_BASE = "https://cas.xmu.edu.my/lyuapServer";
@@ -1422,7 +1422,7 @@ function createKeychainAccountStore(kc = typeof Keychain !== "undefined" ? Keych
     const seen = new Set();
     for (const item of list) {
       const u = String(item || "").trim().toUpperCase();
-      if (u && !seen.has(u)) {
+      if (u && !seen.has(u) && safeGet(passKeyFor(u))) {
         seen.add(u);
         clean.push(u);
       }
@@ -1438,6 +1438,9 @@ function createKeychainAccountStore(kc = typeof Keychain !== "undefined" ? Keych
       if (activePass) {
         safeSet(KEY_USER, active);
         safeSet(KEY_PASS, activePass);
+      } else {
+        safeRemove(KEY_USER);
+        safeRemove(KEY_PASS);
       }
     }
     return clean;
@@ -1768,8 +1771,22 @@ function offsetDateISO(dateISO, deltaDays) {
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
 }
 
+function classifyClassBadge(cls, dayOffset = 0, nowParts = null) {
+  const parts = nowParts || getMytParts();
+  const signed = isSignedIn(cls);
+  const open = dayOffset === 0 && isOpenForStudent(cls, parts);
+  if (signed) return { label: "Signed In", tone: "accent" };
+  if (open) return { label: "Open", tone: "warn" };
+  if (isTruthyFlag(cls && cls.teacherMarkedAbsentLocked)) return { label: "Absent", tone: "danger" };
+  if (getStatusCode(cls) === "2") return { label: "N/A", tone: "muted" };
+  if (dayOffset > 0) return { label: "Upcoming", tone: "info" };
+  if (dayOffset < 0) return (cls && cls.settingId) ? { label: "Absent", tone: "danger" } : { label: "Past", tone: "muted" };
+  if (isClassEnded(cls, parts)) return (cls && cls.settingId) ? { label: "Absent", tone: "danger" } : { label: "Ended", tone: "muted" };
+  return { label: "Not Open", tone: "muted" };
+}
+
 function assertAcadMetaOk(json, label, { allowListData = false } = {}) {
-  const meta = json && typeof json.meta === "object" ? json.meta : {};
+  const meta = json && json.meta && typeof json.meta === "object" ? json.meta : {};
   if (meta.success === false) {
     throw new Error(meta.message || `${label} returned success=false`);
   }
@@ -1779,7 +1796,7 @@ function assertAcadMetaOk(json, label, { allowListData = false } = {}) {
   }
   const d = json && json.data;
   if (allowListData) {
-    if (!d || (typeof d !== "object" && !Array.isArray(d))) {
+    if (!d || typeof d !== "object") {
       throw new Error(`Network error: invalid data payload on ${label}`);
     }
     const records = Array.isArray(d) ? d : (d.records || d.list || []);
@@ -2672,31 +2689,14 @@ async function presentIosSheet(
           mainCell.titleColor = ink;
           mainCell.subtitleColor = muted;
 
-          const signed = isSignedIn(c);
-          const open = activeDay === "today" && isOpenForStudent(c, nowParts);
-          const ended = isClassEnded(c, nowParts);
-          const badge = signed
-            ? "Signed In"
-            : open
-            ? "Open"
-            : getStatusCode(c) === "2"
-            ? "N/A"
-            : activeDay === "tomorrow"
-            ? "Upcoming"
-            : activeDay === "yesterday"
-            ? c.settingId
-              ? "Absent"
-              : "Past"
-            : ended
-            ? c.settingId
-              ? "Absent"
-              : "Ended"
-            : "Not Open";
-          const badgeCell = row.addText(badge);
+          const dayOffset = activeDay === "tomorrow" ? 1 : activeDay === "yesterday" ? -1 : 0;
+          const badgeInfo = classifyClassBadge(c, dayOffset, nowParts);
+          const badgeCell = row.addText(badgeInfo.label);
           badgeCell.widthWeight = 30;
           badgeCell.rightAligned();
           badgeCell.titleFont = Font.semiboldSystemFont(13);
-          badgeCell.titleColor = signed ? accent : open ? warn : badge === "Absent" ? danger : badge === "Upcoming" ? info : muted;
+          const toneMap = { accent, warn, danger, info, muted };
+          badgeCell.titleColor = toneMap[badgeInfo.tone] || muted;
           table.addRow(row);
         }
       }
@@ -2953,7 +2953,7 @@ async function executeAttendanceFlow(opts, deps) {
         return !arr || arr === todayISO;
       };
       const hasUnsignedNow = classes.some((c) => {
-        if (!isSameDay(c) || isSignedIn(c) || isClassEnded(c, todayISO, timeHHMM) || getStatusCode(c) === "2" || isTruthyFlag(c.teacherMarkedAbsentLocked)) {
+        if (!isSameDay(c) || isSignedIn(c) || isClassEnded(c, nowParts) || getStatusCode(c) === "2" || isTruthyFlag(c.teacherMarkedAbsentLocked)) {
           return false;
         }
         const sM = toMinutes(c.startClassTime || c.startTime || "");
@@ -3309,6 +3309,8 @@ if (typeof module !== "undefined" && module.exports) {
     getStatusCode,
     isClassEnded,
     isOpenForStudent,
+    classifyClassBadge,
+    assertAcadMetaOk,
     prioritizeOpenClasses,
     isSignedIn,
     isCampusSsid,

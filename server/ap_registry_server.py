@@ -67,7 +67,14 @@ def normalize_room_name(raw: Any) -> str:
 
 
 def normalize_bssid(raw: Any) -> str:
-    hex_only = re.sub(r"[^0-9a-fA-F]", "", str(raw or "").strip()).lower()
+    text = str(raw or "").strip()
+    hex_only = ""
+    if ":" in text or "-" in text:
+        parts = re.split(r"[:\-]", text)
+        if len(parts) == 6 and all(re.fullmatch(r"[0-9a-fA-F]{1,2}", p) for p in parts):
+            hex_only = "".join(p.zfill(2).lower() for p in parts)
+    if not hex_only:
+        hex_only = re.sub(r"[^0-9a-fA-F]", "", text).lower()
     if not _HEX_MAC_RE.match(hex_only):
         raise ValueError("Invalid bssid MAC address")
     mac = ":".join(hex_only[i : i + 2] for i in range(0, 12, 2))

@@ -7446,6 +7446,179 @@ const mod = require({json.dumps(str(ios_script))});
             ac_mod.termux_notify("Title", "Body")
         self.assertTrue(timeouts_seen and all(t == 4 for t in timeouts_seen))
 
+    def test_wave6_bug_hunt_and_architecture_regressions(self):
+        """Regression suite for Wave 6 bug fixes, dead-code removal, and architectural cleanups."""
+        import xmum_attendance._platform as plat_mod
+        import xmum_attendance.app as app_mod
+        import xmum_attendance.autorunner as ar_mod
+        import xmum_attendance.background as bg_mod
+        import xmum_attendance.client as client_mod
+        import xmum_attendance.credentials as creds_mod
+        import xmum_attendance.desktop_bridge as bridge_mod
+        import xmum_attendance.notifier as notif_mod
+        import xmum_attendance.room_ap as rap_mod
+        import xmum_attendance.updater as upd_mod
+        import xmum_attendance.wifi as wifi_mod
+        from server.ap_registry_server import normalize_bssid as srv_norm_bssid
+
+        repo_root = Path(__file__).resolve().parent.parent
+
+        # 1. Unpadded macOS/Apple ether_ntoa MAC octets parsed in _platform, room_ap, and server
+        self.assertEqual(plat_mod.normalize_bssid("bc:62:e:9:fe:41"), "bc:62:0e:09:fe:41")
+        self.assertEqual(srv_norm_bssid("bc:62:e:9:fe:41"), "bc:62:0e:09:fe:41")
+        parsed_mac = rap_mod.parse_macos_wifi_summary("SSID : Student-5G\nBSSID : bc:62:e:9:fe:41\n")
+        self.assertEqual(parsed_mac["bssid"], "bc:62:0e:09:fe:41")
+        self.assertFalse(parsed_mac["redacted"])
+        self.assertIsNone(plat_mod.parse_hhmm_minutes("-1:30"))
+        self.assertIsNone(plat_mod.parse_hhmm_minutes("25:00"))
+        self.assertEqual(plat_mod.parse_hhmm_minutes("09:05"), 545)
+
+        # 2. Windows .bat updater guards !DST! existence + passes XMUM_UPD_BAT env var + endlocal before del
+        with tempfile.TemporaryDirectory() as td:
+            amp_dir = Path(td) / "A&B!Dir"
+            amp_dir.mkdir()
+            exe_p = amp_dir / "XMUM-Attendance-Windows.exe"
+            staged_p = amp_dir / "XMUM-Attendance-Windows.exe.new"
+            exe_p.write_bytes(b"MZ" + b"\x00" * 64)
+            staged_p.write_bytes(b"MZ" + b"\x00" * 64)
+            pop_calls = []
+            with mock.patch("xmum_attendance.updater.subprocess.Popen", side_effect=lambda cmd, **kw: pop_calls.append((cmd, kw))):
+                upd_mod.commit_staged_update(
+                    {"status": "staged", "mode": "windows_exe", "exe_path": str(exe_p), "staged_exe": str(staged_p)},
+                    relaunch=True,
+                )
+            bat = (amp_dir / "_xmum_update.bat").read_text(encoding="utf-8")
+            self.assertIn('set "SWAP_OK=0"', bat)
+            self.assertIn('if not errorlevel 1 if exist "!DST!" set "SWAP_OK=1"', bat)
+            self.assertIn('if exist "!DST!" if exist "!OLD!" del /F /Q "!OLD!"', bat)
+            self.assertIn('endlocal\r\ndel "%~f0"', bat.replace("\n", "\r\n").replace("\r\r\n", "\r\n"))
+            self.assertEqual(pop_calls[0][0], ["cmd", "/d", "/c", "call", "%XMUM_UPD_BAT%"])
+            self.assertEqual(pop_calls[0][1]["env"]["XMUM_UPD_BAT"], str(amp_dir / "_xmum_update.bat"))
+
+        # 3. macOS Keychain sibling migration & switch_saved_account prefer Keychain over stale .env
+        kc = {
+            ("xmum-attendance", "CST2309001"): "xmum-b64:" + __import__("base64").b64encode(b"NEW_KC_1").decode(),
+            ("xmum-attendance", "AIT2309002"): "xmum-b64:" + __import__("base64").b64encode(b"NEW_KC_2").decode(),
+        }
+        def fake_kc(args, stdin_text=None):
+            if args[:2] == ["find-generic-password", "-s"] and "-a" in args:
+                acct = args[args.index("-a") + 1]
+                val = kc.get((args[2], acct))
+                return (0, val + "\n", "") if val else (44, "", "not found")
+            if args[:2] == ["delete-generic-password", "-s"]:
+                acct = args[args.index("-a") + 1] if "-a" in args else ""
+                kc.pop((args[2], acct), None)
+                return 0, "", ""
+            if args == ["-i"] and stdin_text:
+                m = re.search(r'-a "([^"]+)" -s "([^"]+)" -X ([0-9a-fA-F]+)', stdin_text)
+                if m:
+                    kc[(m.group(2), m.group(1))] = bytes.fromhex(m.group(3)).decode("utf-8")
+                    return 0, "", ""
+            return 1, "", "err"
+
+        with tempfile.TemporaryDirectory() as td:
+            legacy = Path(td) / ".xmum-attendance.env"
+            creds_mod.save_credentials("CST2309001", "STALE_1", platform="darwin", posix_path=legacy, use_keychain=False)
+            creds_mod.save_credentials("AIT2309002", "STALE_2", platform="darwin", posix_path=legacy, use_keychain=False)
+            sw_u, sw_p = creds_mod.switch_saved_account(
+                "AIT2309002", platform="darwin", posix_path=legacy, use_keychain=True, security_run_fn=fake_kc
+            )
+            self.assertEqual((sw_u, sw_p), ("AIT2309002", "NEW_KC_2"))
+            # Saving a 3rd account must NOT overwrite CST2309001's newer Keychain password with STALE_1
+            creds_mod.save_credentials("SWE2309003", "PASS_3", platform="darwin", posix_path=legacy, use_keychain=True, security_run_fn=fake_kc)
+            self.assertEqual(creds_mod._decode_keychain_secret(kc[("xmum-attendance", "CST2309001")]), "NEW_KC_1")
+
+        # 4. HttpTransport never retries TimeoutError as a stale keep-alive socket
+        transport = client_mod.HttpTransport()
+        checkout_calls = []
+        class _TimeoutConn:
+            def request(self, *a, **kw):
+                raise TimeoutError("timed out")
+            def close(self):
+                pass
+        def fake_checkout(scheme, host, port, force_new=False):
+            checkout_calls.append(force_new)
+            return _TimeoutConn(), (not force_new)
+        with mock.patch.object(transport, "_checkout", side_effect=fake_checkout):
+            with self.assertRaises(client_mod.PortalError):
+                transport.request("https://acad.xmu.edu.my/test", method="POST", data=b"{}")
+        self.assertEqual(len(checkout_calls), 1)
+
+        # 5. should_skip_wifi_refresh checks primary prioritized open class (not older grace-window room)
+        c_new = {"arrangeDate": "2026-12-10", "courseCode": "CST102", "roomName": "B1#202", "startClassTime": "12:00", "endClassTime": "14:00", "settingId": "s2", "studentCourseSign": "1", "attendanceStatus": "0", "signInStatus": "0"}
+        c_old = {"arrangeDate": "2026-12-10", "courseCode": "CST101", "roomName": "A1#101", "startClassTime": "10:00", "endClassTime": "12:00", "settingId": "s1", "studentCourseSign": "1", "attendanceStatus": "0", "signInStatus": "0"}
+        with mock.patch("xmum_attendance.client.get_kl_now", return_value=("2026-12-10", "12:01", 2026, 12)):
+            skip_b2b, _ = wifi_mod.should_skip_wifi_refresh(
+                [c_old, c_new],
+                lookup_fn=lambda _: "10.68.102.2",
+                check_ap_fn=lambda room, sync_enabled=True: {"status": "matched" if room == "A1#101" else "different_ap"},
+                platform="win32",
+            )
+        self.assertFalse(skip_b2b)
+
+        # 6. AutoCheckinRunner transient empty schedule raises PortalError instead of silently going idle
+        fetch_seq = iter([
+            {"classes": [c_new], "session": {}, "semester_id": "2026/09"},
+            {"classes": [], "session": {}, "semester_id": "2026/09"},
+        ])
+        runner = ar_mod.AutoCheckinRunner(
+            "u", "p",
+            checkin_fn=lambda *a, **kw: ({"status": "none_open"}, {}),
+            fetch_fn=lambda *a, **kw: next(fetch_seq),
+            now_fn=lambda: ("2026-12-10", "11:00", 2026, 12),
+        )
+        st1, _ = runner.step()
+        self.assertEqual(st1, "wait")
+        with self.assertRaises(client_mod.PortalError):
+            runner.step()
+
+        # 7. AttendanceWatcher stopped mid-poll never emits callbacks; _next_error_delay passes today_iso
+        cb_hits = []
+        watcher = notif_mod.AttendanceWatcher(
+            "u", "p",
+            check_fn=lambda u, p, status_only=True: (watcher.stop() or {"date_iso": "2026-12-10", "classes": [c_new]}),
+            on_open_classes=lambda n, a: cb_hits.append("open"),
+            on_status_update=lambda o: cb_hits.append("status"),
+            notify_fn=lambda t, b: cb_hits.append("notify") or True,
+            now_fn=lambda: ("2026-12-10", "12:05", 2026, 12),
+        )
+        watcher.poll_once()
+        self.assertEqual(cb_hits, [])
+
+        # 8. DesktopController tags disk-hydrated stats _offline and refreshes live; schedule_next_wake restores RunAtLoad=true
+        with tempfile.TemporaryDirectory() as td:
+            pl = Path(td) / "com.xmum.attendance.watch.plist"
+            pl.write_text("<plist/>", encoding="utf-8")
+            cmds = []
+            with mock.patch("xmum_attendance.background.subprocess.Popen", side_effect=lambda cmd, **kw: cmds.append(cmd)):
+                bg_mod.schedule_next_wake(time.time() + 1800, cmd=["/app", "--watch"], platform="darwin", plist_path=pl)
+            self.assertTrue(cmds and "<true/>" in cmds[0][-1])
+
+        # 9. desktop.html Dark Mode contrast + offline badges + docs/index.html global [hidden]
+        desk_html = (repo_root / "xmum_attendance" / "ui_assets" / "desktop.html").read_text(encoding="utf-8")
+        self.assertIn("Offline · cached", desk_html)
+        self.assertIn("if (elShell) elShell.inert = true;", desk_html)
+        self.assertNotIn("background: var(--action);\n      opacity: 0;", desk_html)
+        site_html = (repo_root / "docs" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("[hidden] {\n      display: none !important;\n    }", site_html)
+        self.assertIn("if (!activeSheetKey || sheet.hidden) return;", site_html)
+        self.assertFalse(hasattr(app_mod, "Path"))
+        self.assertFalse(hasattr(bridge_mod, "is_class_ended"))
+
+        # 10. iOS assertAcadMetaOk handles meta:null & classifyClassBadge handles teacherMarkedAbsentLocked
+        if shutil.which("node"):
+            ios_script = repo_root / "mobile" / "ios" / "XMUM-Attendance-Scriptable.js"
+            node_w6 = f"""
+const assert = require("assert");
+const mod = require({json.dumps(str(ios_script))});
+assert.deepStrictEqual(mod.assertAcadMetaOk({{ meta: null, data: {{ records: [{{ id: 1 }}] }} }}, "test"), [{{ id: 1 }}]);
+const locked = {{ arrangeDate: "2026-12-10", startClassTime: "10:00", endClassTime: "12:00", attendanceStatus: "0", signInStatus: "0", teacherMarkedAbsentLocked: true }};
+assert.strictEqual(mod.classifyClassBadge(locked, 0, {{ dateISO: "2026-12-10", timeHHMM: "11:00" }}).label, "Absent");
+assert.strictEqual(mod.classifyClassBadge(locked, 0, {{ dateISO: "2026-12-10", timeHHMM: "11:00" }}).tone, "danger");
+"""
+            proc6 = subprocess.run(["node", "-e", node_w6], capture_output=True, text=True, check=False)
+            self.assertEqual(proc6.returncode, 0, f"iOS Wave 6 node test failed:\n{proc6.stderr}\n{proc6.stdout}")
+
 
 if __name__ == "__main__":
     unittest.main()

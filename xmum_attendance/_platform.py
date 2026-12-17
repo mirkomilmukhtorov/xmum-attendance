@@ -110,7 +110,13 @@ def parse_bssid_bytes(bssid: Any) -> Optional[bytes]:
     text = str(bssid or "").strip()
     if not text or "redacted" in text.lower():
         return None
-    hex_only = re.sub(r"[^0-9a-fA-F]", "", text).lower()
+    hex_only = ""
+    if ":" in text or "-" in text:
+        parts = re.split(r"[:\-]", text)
+        if len(parts) == 6 and all(re.fullmatch(r"[0-9a-fA-F]{1,2}", p) for p in parts):
+            hex_only = "".join(p.zfill(2).lower() for p in parts)
+    if not hex_only:
+        hex_only = re.sub(r"[^0-9a-fA-F]", "", text).lower()
     if len(hex_only) != 12:
         return None
     raw = bytes.fromhex(hex_only)
@@ -152,9 +158,13 @@ def parse_hhmm_minutes(hhmm: Any) -> Optional[int]:
     if len(parts) < 2:
         return None
     try:
-        return int(parts[0]) * 60 + int(parts[1][:2])
+        h = int(parts[0])
+        m = int(parts[1][:2])
     except ValueError:
         return None
+    if not (0 <= h <= 23 and 0 <= m <= 59):
+        return None
+    return h * 60 + m
 
 
 def resource_path(rel_path: str) -> Path:

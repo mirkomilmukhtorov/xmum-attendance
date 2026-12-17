@@ -24,7 +24,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-APP_VERSION = "1.9.19"
+APP_VERSION = "1.9.20"
 REPO_SLUG = "mirkomilmukhtorov/xmum-attendance"
 RELEASES_API_URL = f"https://api.github.com/repos/{REPO_SLUG}/releases/latest"
 AP_REGISTRY_URL = "https://xmum-ap.149-118-48-80.sslip.io"
@@ -142,14 +142,26 @@ def load_creds() -> tuple[str, str]:
 def save_creds(username: str, password: str) -> None:
     clean_u = username.strip().upper()
     clean_p = password.replace("\r", "").replace("\n", "")
-    CRED_PATH.write_text(
-        f"XMUM_USERNAME={clean_u}\nXMUM_CAS_PASSWORD={json.dumps(clean_p)}\n",
-        encoding="utf-8",
-    )
+    CRED_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".xmum-cred-", dir=str(CRED_PATH.parent))
     try:
-        os.chmod(CRED_PATH, 0o600)
+        try:
+            os.chmod(tmp_name, 0o600)
+        except Exception:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(f"XMUM_USERNAME={clean_u}\nXMUM_CAS_PASSWORD={json.dumps(clean_p)}\n")
+        os.replace(tmp_name, CRED_PATH)
+        try:
+            os.chmod(CRED_PATH, 0o600)
+        except Exception:
+            pass
     except Exception:
-        pass
+        try:
+            os.unlink(tmp_name)
+        except Exception:
+            pass
+        raise
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):

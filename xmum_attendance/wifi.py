@@ -145,7 +145,7 @@ def select_best_visible_room_ap(
 
     cand_list = [str(s or "").strip().lower() for s in (candidates or []) if str(s or "").strip()]
     cand_set = set(cand_list)
-    best_by_key: Dict[tuple[str, str], tuple[float, int, Dict[str, Any]]] = {}
+    best_by_key: Dict[tuple[str, str], tuple[int, float, int, Dict[str, Any]]] = {}
 
     for item in visible_aps or []:
         mac = normalize_bssid_str(item.get("bssid"))
@@ -947,6 +947,196 @@ def _connect_windows_bssid(
     }
 
 
+class _CoreWlanBridge:
+    """Shared macOS CoreWLAN + Objective-C ctypes bridge with GIL-releasing CFUNCTYPE calls."""
+
+    def __init__(self) -> None:
+        self.objc = ctypes.cdll.LoadLibrary("/usr/lib/libobjc.A.dylib")
+        ctypes.cdll.LoadLibrary("/System/Library/Frameworks/Foundation.framework/Foundation")
+        self.cw = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreWLAN.framework/CoreWLAN")
+        self.objc.objc_getClass.restype = ctypes.c_void_p
+        self.objc.objc_getClass.argtypes = [ctypes.c_char_p]
+        self.objc.sel_registerName.restype = ctypes.c_void_p
+        self.objc.sel_registerName.argtypes = [ctypes.c_char_p]
+
+        self.msg_obj = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", self.objc))
+        self.msg_void = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", self.objc))
+        self.msg_bool = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", self.objc))
+        self.msg_ulong = ctypes.CFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", self.objc))
+        self.msg_long = ctypes.CFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", self.objc))
+        self.msg_cstr = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", self.objc))
+        self.msg_idx = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong)(("objc_msgSend", self.objc))
+        self.msg_nsstr = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p)(("objc_msgSend", self.objc))
+        self.msg_nsdata = ctypes.CFUNCTYPE(
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_ulong
+        )(("objc_msgSend", self.objc))
+        self.msg_supports_sec = ctypes.CFUNCTYPE(
+            ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long
+        )(("objc_msgSend", self.objc))
+        self.msg_set_power = ctypes.CFUNCTYPE(
+            ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool, ctypes.POINTER(ctypes.c_void_p)
+        )(("objc_msgSend", self.objc))
+        self.msg_scan = ctypes.CFUNCTYPE(
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+        )(("objc_msgSend", self.objc))
+        self.msg_assoc_open = ctypes.CFUNCTYPE(
+            ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+        )(("objc_msgSend", self.objc))
+        self.msg_assoc_ent = ctypes.CFUNCTYPE(
+            ctypes.c_bool,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        )(("objc_msgSend", self.objc))
+
+        self.sel_utf8 = self.sel(b"UTF8String")
+        self.sel_all_objs = self.sel(b"allObjects")
+        self.sel_count = self.sel(b"count")
+        self.sel_obj_at = self.sel(b"objectAtIndex:")
+        self.sel_ssid = self.sel(b"ssid")
+        self.sel_bssid = self.sel(b"bssid")
+        self.sel_rssi = self.sel(b"rssiValue")
+        self.sel_scan = self.sel(b"scanForNetworksWithName:error:")
+        self.sel_supports_sec = self.sel(b"supportsSecurity:")
+        self.sel_from_utf8 = self.sel(b"stringWithUTF8String:")
+        self.sel_data_bytes = self.sel(b"dataWithBytes:length:")
+        self.cls_nsstring = self.objc.objc_getClass(b"NSString")
+        self.cls_nsdata = self.objc.objc_getClass(b"NSData")
+        self._pool: Any = None
+
+    def sel(self, name: bytes) -> Any:
+        return self.objc.sel_registerName(name)
+
+    def __enter__(self) -> "_CoreWlanBridge":
+        cls_pool = self.objc.objc_getClass(b"NSAutoreleasePool")
+        self._pool = self.msg_obj(self.msg_obj(cls_pool, self.sel(b"alloc")), self.sel(b"init")) if cls_pool else None
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        if self._pool:
+            self.msg_void(self._pool, self.sel(b"drain"))
+            self._pool = None
+
+    def nsstr(self, ptr: Any) -> str:
+        if not ptr:
+            return ""
+        raw = self.msg_cstr(ptr, self.sel_utf8)
+        return raw.decode("utf-8", errors="ignore").strip() if raw else ""
+
+    def make_nsstr(self, text: str) -> Any:
+        return self.msg_nsstr(self.cls_nsstring, self.sel_from_utf8, text.encode("utf-8"))
+
+    def make_nsdata(self, text: str) -> Any:
+        raw = text.encode("utf-8")
+        return self.msg_nsdata(self.cls_nsdata, self.sel_data_bytes, raw, len(raw))
+
+    def get_interface(self) -> tuple[Any, str]:
+        cls_client = self.objc.objc_getClass(b"CWWiFiClient")
+        if not cls_client:
+            return None, "corewlan_unavailable"
+        client = self.msg_obj(cls_client, self.sel(b"sharedWiFiClient"))
+        iface = self.msg_obj(client, self.sel(b"interface")) if client else None
+        if not iface:
+            return None, "no_interface"
+        return iface, ""
+
+    def scan_networks(self, iface: Any, name_ns: Any = None, default_ssid: str = "") -> Optional[List[Dict[str, Any]]]:
+        scan_err = ctypes.c_void_p(0)
+        nets = self.msg_scan(iface, self.sel_scan, name_ns, ctypes.byref(scan_err))
+        if not nets:
+            return None
+        arr = self.msg_obj(nets, self.sel_all_objs)
+        count = int(self.msg_ulong(arr, self.sel_count)) if arr else 0
+        out: List[Dict[str, Any]] = []
+        for i in range(count):
+            net_ptr = self.msg_idx(arr, self.sel_obj_at, i)
+            if not net_ptr:
+                continue
+            ssid_val = self.nsstr(self.msg_obj(net_ptr, self.sel_ssid)) or default_ssid
+            bssid_val = normalize_bssid_str(self.nsstr(self.msg_obj(net_ptr, self.sel_bssid)))
+            rssi_val = int(self.msg_long(net_ptr, self.sel_rssi))
+            out.append(
+                {
+                    "ssid": ssid_val,
+                    "bssid": bssid_val,
+                    "rssi_dbm": rssi_val if -120 <= rssi_val < 0 else None,
+                    "_network_ptr": net_ptr,
+                }
+            )
+        return out
+
+    def is_open_network(self, net_ptr: Any, ssid: str) -> bool:
+        supports_none = bool(self.msg_supports_sec(net_ptr, self.sel_supports_sec, 0))
+        supports_ent = any(bool(self.msg_supports_sec(net_ptr, self.sel_supports_sec, sec)) for sec in (7, 8, 9, 10, 12))
+        return (supports_none and not supports_ent) or (not supports_ent and is_open_campus_ssid(ssid))
+
+    def associate(
+        self,
+        iface: Any,
+        net_ptr: Any,
+        *,
+        is_open: bool,
+        username: str = "",
+        password: str = "",
+    ) -> tuple[bool, bool, Any, Any, ctypes.c_void_p]:
+        """Associate to an Open or Enterprise CWNetwork, self-healing EAPOL misclassifications."""
+        sel_assoc_open = self.sel(b"associateToNetwork:password:error:")
+        sel_assoc_ent = self.sel(b"associateToEnterpriseNetwork:identity:username:password:error:")
+        assoc_err = ctypes.c_void_p(0)
+        if is_open:
+            ok = bool(self.msg_assoc_open(iface, sel_assoc_open, net_ptr, None, ctypes.byref(assoc_err)))
+            return ok, True, None, None, assoc_err
+        ns_user = self.make_nsstr(username)
+        ns_pass = self.make_nsstr(password)
+        if not ns_user or not ns_pass:
+            return False, False, None, None, assoc_err
+        ok = bool(self.msg_assoc_ent(iface, sel_assoc_ent, net_ptr, None, ns_user, ns_pass, ctypes.byref(assoc_err)))
+        used_open = False
+        if not ok and assoc_err.value:
+            err_try = self.nsstr(self.msg_obj(assoc_err.value, self.sel(b"localizedDescription")))
+            if "eapol" in err_try.lower():
+                assoc_err = ctypes.c_void_p(0)
+                used_open = True
+                ok = bool(self.msg_assoc_open(iface, sel_assoc_open, net_ptr, None, ctypes.byref(assoc_err)))
+        return ok, used_open, ns_user, ns_pass, assoc_err
+
+    def delete_eap_keychain(self, ssids: Sequence[str]) -> None:
+        if not hasattr(self.cw, "CWKeychainDeleteWiFiEAPUsernameAndPassword"):
+            return
+        try:
+            fn = self.cw.CWKeychainDeleteWiFiEAPUsernameAndPassword
+            fn.argtypes = [ctypes.c_long, ctypes.c_void_p]
+            fn.restype = ctypes.c_int32
+            for s in ssids:
+                if is_open_campus_ssid(s):
+                    continue
+                ns_d = self.make_nsdata(s)
+                if ns_d:
+                    try:
+                        fn(_MACOS_KEYCHAIN_DOMAIN_USER, ns_d)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    def set_eap_keychain(self, ssid: str, ns_user: Any, ns_pass: Any) -> None:
+        if not ssid or is_open_campus_ssid(ssid) or not hasattr(self.cw, "CWKeychainSetWiFiEAPUsernameAndPassword"):
+            return
+        try:
+            fn = self.cw.CWKeychainSetWiFiEAPUsernameAndPassword
+            fn.argtypes = [ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+            fn.restype = ctypes.c_int32
+            ns_d = self.make_nsdata(ssid)
+            if ns_d:
+                fn(_MACOS_KEYCHAIN_DOMAIN_USER, ns_d, ns_user, ns_pass)
+        except Exception:
+            pass
+
+
 def _connect_macos_bssid(
     *,
     target_bssids: Sequence[str],
@@ -975,113 +1165,19 @@ def _connect_macos_bssid(
         return {"targeted": False, "reason": "no_targets"}
 
     try:
-        objc = ctypes.cdll.LoadLibrary("/usr/lib/libobjc.A.dylib")
-        ctypes.cdll.LoadLibrary("/System/Library/Frameworks/Foundation.framework/Foundation")
-        ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreWLAN.framework/CoreWLAN")
-        objc.objc_getClass.restype = ctypes.c_void_p
-        objc.objc_getClass.argtypes = [ctypes.c_char_p]
-        objc.sel_registerName.restype = ctypes.c_void_p
-        objc.sel_registerName.argtypes = [ctypes.c_char_p]
-
-        # Use CFUNCTYPE so Python releases the GIL during blocking CoreWLAN scans/associations
-        msg_obj = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-        msg_void = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-        msg_bool = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-        msg_ulong = ctypes.CFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-        msg_long = ctypes.CFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-        msg_cstr = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-        msg_idx = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong)(("objc_msgSend", objc))
-        msg_nsstr = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p)(("objc_msgSend", objc))
-        msg_supports_sec = ctypes.CFUNCTYPE(
-            ctypes.c_bool,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_long,
-        )(("objc_msgSend", objc))
-        msg_scan = ctypes.CFUNCTYPE(
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_void_p),
-        )(("objc_msgSend", objc))
-        msg_assoc_open = ctypes.CFUNCTYPE(
-            ctypes.c_bool,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_void_p),
-        )(("objc_msgSend", objc))
-        msg_assoc = ctypes.CFUNCTYPE(
-            ctypes.c_bool,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_void_p),
-        )(("objc_msgSend", objc))
-
-        sel_utf8 = objc.sel_registerName(b"UTF8String")
-
-        def _nsstr(ptr: Any) -> str:
-            if not ptr:
-                return ""
-            raw = msg_cstr(ptr, sel_utf8)
-            return raw.decode("utf-8", errors="ignore").strip() if raw else ""
-
-        cls_pool = objc.objc_getClass(b"NSAutoreleasePool")
-        pool = msg_obj(msg_obj(cls_pool, objc.sel_registerName(b"alloc")), objc.sel_registerName(b"init")) if cls_pool else None
-        try:
-            cls_client = objc.objc_getClass(b"CWWiFiClient")
-            if not cls_client:
-                return {"targeted": False, "reason": "corewlan_unavailable"}
-            client = msg_obj(cls_client, objc.sel_registerName(b"sharedWiFiClient"))
-            iface = msg_obj(client, objc.sel_registerName(b"interface")) if client else None
+        with _CoreWlanBridge() as bridge:
+            iface, err_reason = bridge.get_interface()
             if not iface:
-                return {"targeted": False, "reason": "no_interface"}
-            if not msg_bool(iface, objc.sel_registerName(b"powerOn")):
+                return {"targeted": False, "reason": err_reason}
+            if not bridge.msg_bool(iface, bridge.sel(b"powerOn")):
                 return {"targeted": False, "reason": "wifi_power_off"}
 
-            scan_err = ctypes.c_void_p(0)
-            nets = msg_scan(iface, objc.sel_registerName(b"scanForNetworksWithName:error:"), None, ctypes.byref(scan_err))
-            if not nets:
+            visible_aps = bridge.scan_networks(iface)
+            if visible_aps is None:
                 return {"targeted": False, "reason": "scan_failed"}
-
-            arr = msg_obj(nets, objc.sel_registerName(b"allObjects"))
-            count = int(msg_ulong(arr, objc.sel_registerName(b"count"))) if arr else 0
-            if count <= 0:
+            if not visible_aps:
                 return {"targeted": False, "reason": "no_networks"}
-
-            sel_obj_at = objc.sel_registerName(b"objectAtIndex:")
-            sel_ssid = objc.sel_registerName(b"ssid")
-            sel_bssid = objc.sel_registerName(b"bssid")
-            sel_rssi = objc.sel_registerName(b"rssiValue")
-            sel_supports_sec = objc.sel_registerName(b"supportsSecurity:")
-
-            visible_aps: List[Dict[str, Any]] = []
-            saw_any_bssid = False
-            for i in range(count):
-                net_ptr = msg_idx(arr, sel_obj_at, i)
-                if not net_ptr:
-                    continue
-                ssid = _nsstr(msg_obj(net_ptr, sel_ssid))
-                bssid = normalize_bssid_str(_nsstr(msg_obj(net_ptr, sel_bssid)))
-                if bssid:
-                    saw_any_bssid = True
-                rssi = int(msg_long(net_ptr, sel_rssi))
-                visible_aps.append(
-                    {
-                        "ssid": ssid,
-                        "bssid": bssid,
-                        "rssi_dbm": rssi if -120 <= rssi < 0 else None,
-                        "_network_ptr": net_ptr,
-                    }
-                )
-
-            if not saw_any_bssid:
+            if not any(ap.get("bssid") for ap in visible_aps):
                 return {"targeted": False, "reason": "bssid_redacted"}
 
             matches = select_best_visible_room_ap(visible_aps, list(target_set), candidates=candidates)
@@ -1090,54 +1186,23 @@ def _connect_macos_bssid(
 
             best = matches[0]
             net_ptr = best["_network_ptr"]
-            supports_none = bool(msg_supports_sec(net_ptr, sel_supports_sec, 0))
-            supports_ent = any(bool(msg_supports_sec(net_ptr, sel_supports_sec, sec)) for sec in (7, 8, 9, 10, 12))
-            is_open_net = (supports_none and not supports_ent) or (not supports_ent and is_open_campus_ssid(best["ssid"]))
-
+            is_open_net = bridge.is_open_network(net_ptr, best["ssid"])
             if (not is_open_net) and (not user_str or not pass_str):
                 return {"targeted": False, "reason": "missing_credentials"}
 
             # Disassociate first so airportd does not short-circuit on the current corridor BSSID
-            msg_void(iface, objc.sel_registerName(b"disassociate"))
+            bridge.msg_void(iface, bridge.sel(b"disassociate"))
             sleep_fn(0.4)
 
-            sel_assoc_open = objc.sel_registerName(b"associateToNetwork:password:error:")
-            sel_assoc_ent = objc.sel_registerName(b"associateToEnterpriseNetwork:identity:username:password:error:")
-            assoc_err = ctypes.c_void_p(0)
-            used_open = False
-            if is_open_net:
-                used_open = True
-                ok_assoc = bool(msg_assoc_open(iface, sel_assoc_open, net_ptr, None, ctypes.byref(assoc_err)))
-            else:
-                cls_nsstring = objc.objc_getClass(b"NSString")
-                sel_from_utf8 = objc.sel_registerName(b"stringWithUTF8String:")
-                ns_user = msg_nsstr(cls_nsstring, sel_from_utf8, user_str.encode("utf-8"))
-                ns_pass = msg_nsstr(cls_nsstring, sel_from_utf8, pass_str.encode("utf-8"))
-                if not ns_user or not ns_pass:
-                    return {"targeted": False, "reason": "nsstring_failed"}
-                ok_assoc = bool(
-                    msg_assoc(
-                        iface,
-                        sel_assoc_ent,
-                        net_ptr,
-                        None,
-                        ns_user,
-                        ns_pass,
-                        ctypes.byref(assoc_err),
-                    )
-                )
-                if not ok_assoc and assoc_err.value:
-                    err_try = _nsstr(msg_obj(assoc_err.value, objc.sel_registerName(b"localizedDescription")))
-                    if "eapol" in err_try.lower():
-                        # Fallback for Open captive-portal network misclassified as Enterprise
-                        assoc_err = ctypes.c_void_p(0)
-                        used_open = True
-                        ok_assoc = bool(msg_assoc_open(iface, sel_assoc_open, net_ptr, None, ctypes.byref(assoc_err)))
-
+            ok_assoc, used_open, ns_user, ns_pass, assoc_err = bridge.associate(
+                iface, net_ptr, is_open=is_open_net, username=user_str, password=pass_str
+            )
+            if not is_open_net and not ok_assoc and not used_open and (not ns_user or not ns_pass):
+                return {"targeted": False, "reason": "nsstring_failed"}
             if not ok_assoc:
                 err_desc = ""
                 if assoc_err.value:
-                    err_desc = _nsstr(msg_obj(assoc_err.value, objc.sel_registerName(b"localizedDescription")))
+                    err_desc = bridge.nsstr(bridge.msg_obj(assoc_err.value, bridge.sel(b"localizedDescription")))
                 return {
                     "targeted": False,
                     "reason": "associate_failed",
@@ -1154,8 +1219,8 @@ def _connect_macos_bssid(
                 iface_ip_fn=iface_ip_fn,
             )
             if on_campus:
-                actual_bssid = normalize_bssid_str(_nsstr(msg_obj(iface, sel_bssid)))
-                actual_ssid = _nsstr(msg_obj(iface, sel_ssid)) or best["ssid"]
+                actual_bssid = normalize_bssid_str(bridge.nsstr(bridge.msg_obj(iface, bridge.sel_bssid)))
+                actual_ssid = bridge.nsstr(bridge.msg_obj(iface, bridge.sel_ssid)) or best["ssid"]
                 srun_auth_ok = False
                 if used_open and not skip_srun and user_str and pass_str:
                     srun_fn = srun_login_fn or ensure_srun_portal_login
@@ -1204,9 +1269,6 @@ def _connect_macos_bssid(
                 "targeted_bssid": best["bssid"],
                 "address": last_ip,
             }
-        finally:
-            if pool:
-                msg_void(pool, objc.sel_registerName(b"drain"))
     except Exception as exc:
         return {"targeted": False, "reason": "exception", "error": str(exc)}
 
@@ -1245,139 +1307,19 @@ def _connect_macos_enterprise(
     target_set = {m for m in (normalize_bssid_str(b) for b in (target_bssids or [])) if m}
 
     try:
-        objc = ctypes.cdll.LoadLibrary("/usr/lib/libobjc.A.dylib")
-        ctypes.cdll.LoadLibrary("/System/Library/Frameworks/Foundation.framework/Foundation")
-        cw = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreWLAN.framework/CoreWLAN")
-        objc.objc_getClass.restype = ctypes.c_void_p
-        objc.objc_getClass.argtypes = [ctypes.c_char_p]
-        objc.sel_registerName.restype = ctypes.c_void_p
-        objc.sel_registerName.argtypes = [ctypes.c_char_p]
-
-        msg_obj = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-        msg_void = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-        msg_bool = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-        msg_ulong = ctypes.CFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-        msg_long = ctypes.CFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-        msg_cstr = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-        msg_idx = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong)(("objc_msgSend", objc))
-        msg_nsstr = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p)(("objc_msgSend", objc))
-        msg_nsdata = ctypes.CFUNCTYPE(
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_ulong
-        )(("objc_msgSend", objc))
-        msg_supports_sec = ctypes.CFUNCTYPE(
-            ctypes.c_bool,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_long,
-        )(("objc_msgSend", objc))
-        msg_set_power = ctypes.CFUNCTYPE(
-            ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool, ctypes.POINTER(ctypes.c_void_p)
-        )(("objc_msgSend", objc))
-        msg_scan = ctypes.CFUNCTYPE(
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_void_p),
-        )(("objc_msgSend", objc))
-        msg_assoc_open = ctypes.CFUNCTYPE(
-            ctypes.c_bool,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_void_p),
-        )(("objc_msgSend", objc))
-        msg_assoc = ctypes.CFUNCTYPE(
-            ctypes.c_bool,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_void_p),
-        )(("objc_msgSend", objc))
-
-        sel_utf8 = objc.sel_registerName(b"UTF8String")
-        cls_nsstring = objc.objc_getClass(b"NSString")
-        cls_nsdata = objc.objc_getClass(b"NSData")
-        sel_from_utf8 = objc.sel_registerName(b"stringWithUTF8String:")
-        sel_data_bytes = objc.sel_registerName(b"dataWithBytes:length:")
-
-        def _nsstr(ptr: Any) -> str:
-            if not ptr:
-                return ""
-            raw = msg_cstr(ptr, sel_utf8)
-            return raw.decode("utf-8", errors="ignore").strip() if raw else ""
-
-        def _make_nsstr(text: str) -> Any:
-            return msg_nsstr(cls_nsstring, sel_from_utf8, text.encode("utf-8"))
-
-        def _make_nsdata(text: str) -> Any:
-            raw = text.encode("utf-8")
-            return msg_nsdata(cls_nsdata, sel_data_bytes, raw, len(raw))
-
-        def _delete_eap_keychain(ssids: Sequence[str]) -> None:
-            if not hasattr(cw, "CWKeychainDeleteWiFiEAPUsernameAndPassword"):
-                return
-            try:
-                fn = cw.CWKeychainDeleteWiFiEAPUsernameAndPassword
-                fn.argtypes = [ctypes.c_long, ctypes.c_void_p]
-                fn.restype = ctypes.c_int32
-                for s in ssids:
-                    if is_open_campus_ssid(s):
-                        continue
-                    ns_d = _make_nsdata(s)
-                    if ns_d:
-                        try:
-                            fn(_MACOS_KEYCHAIN_DOMAIN_USER, ns_d)
-                        except Exception:
-                            pass
-            except Exception:
-                pass
-
-        def _set_eap_keychain(ssid: str, ns_user: Any, ns_pass: Any) -> None:
-            if not ssid or is_open_campus_ssid(ssid) or not hasattr(cw, "CWKeychainSetWiFiEAPUsernameAndPassword"):
-                return
-            try:
-                fn = cw.CWKeychainSetWiFiEAPUsernameAndPassword
-                fn.argtypes = [ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
-                fn.restype = ctypes.c_int32
-                ns_d = _make_nsdata(ssid)
-                if ns_d:
-                    fn(_MACOS_KEYCHAIN_DOMAIN_USER, ns_d, ns_user, ns_pass)
-            except Exception:
-                pass
-
-        cls_pool = objc.objc_getClass(b"NSAutoreleasePool")
-        pool = msg_obj(msg_obj(cls_pool, objc.sel_registerName(b"alloc")), objc.sel_registerName(b"init")) if cls_pool else None
-        try:
-            cls_client = objc.objc_getClass(b"CWWiFiClient")
-            if not cls_client:
-                return {"connected": False, "on_campus": False, "reason": "corewlan_unavailable"}
-            client = msg_obj(cls_client, objc.sel_registerName(b"sharedWiFiClient"))
-            iface = msg_obj(client, objc.sel_registerName(b"interface")) if client else None
+        with _CoreWlanBridge() as bridge:
+            iface, err_reason = bridge.get_interface()
             if not iface:
-                return {"connected": False, "on_campus": False, "reason": "no_interface"}
-            if not msg_bool(iface, objc.sel_registerName(b"powerOn")):
+                return {"connected": False, "on_campus": False, "reason": err_reason}
+            if not bridge.msg_bool(iface, bridge.sel(b"powerOn")):
                 pwr_err = ctypes.c_void_p(0)
-                if not msg_set_power(iface, objc.sel_registerName(b"setPower:error:"), True, ctypes.byref(pwr_err)):
+                if not bridge.msg_set_power(iface, bridge.sel(b"setPower:error:"), True, ctypes.byref(pwr_err)):
                     return {"connected": False, "on_campus": False, "reason": "wifi_power_off"}
                 sleep_fn(1.0)
 
-            sel_all_objs = objc.sel_registerName(b"allObjects")
-            sel_count = objc.sel_registerName(b"count")
-            sel_obj_at = objc.sel_registerName(b"objectAtIndex:")
-            sel_ssid = objc.sel_registerName(b"ssid")
-            sel_bssid = objc.sel_registerName(b"bssid")
-            sel_rssi = objc.sel_registerName(b"rssiValue")
-            sel_scan = objc.sel_registerName(b"scanForNetworksWithName:error:")
-            sel_supports_sec = objc.sel_registerName(b"supportsSecurity:")
-
             if forget_first:
-                msg_void(iface, objc.sel_registerName(b"disassociate"))
-                _delete_eap_keychain(cand_list)
+                bridge.msg_void(iface, bridge.sel(b"disassociate"))
+                bridge.delete_eap_keychain(cand_list)
                 sleep_fn(0.4)
 
             best: Optional[Dict[str, Any]] = None
@@ -1385,60 +1327,20 @@ def _connect_macos_enterprise(
 
             # 1. If target classroom BSSIDs are known, check wildcard scan first (when Location Services is allowed)
             if target_set:
-                scan_err = ctypes.c_void_p(0)
-                nets = msg_scan(iface, sel_scan, None, ctypes.byref(scan_err))
-                if nets:
-                    arr = msg_obj(nets, sel_all_objs)
-                    count = int(msg_ulong(arr, sel_count)) if arr else 0
-                    visible_wild: List[Dict[str, Any]] = []
-                    for i in range(count):
-                        net_ptr = msg_idx(arr, sel_obj_at, i)
-                        if not net_ptr:
-                            continue
-                        ssid_val = _nsstr(msg_obj(net_ptr, sel_ssid))
-                        bssid_val = normalize_bssid_str(_nsstr(msg_obj(net_ptr, sel_bssid)))
-                        rssi_val = int(msg_long(net_ptr, sel_rssi))
-                        visible_wild.append(
-                            {
-                                "ssid": ssid_val,
-                                "bssid": bssid_val,
-                                "rssi_dbm": rssi_val if -120 <= rssi_val < 0 else None,
-                                "_network_ptr": net_ptr,
-                            }
-                        )
-                    target_matches = select_best_visible_room_ap(visible_wild, list(target_set), candidates=cand_list)
-                    if target_matches:
-                        best = target_matches[0]
-                        matched_target = True
+                visible_wild = bridge.scan_networks(iface) or []
+                target_matches = select_best_visible_room_ap(visible_wild, list(target_set), candidates=cand_list)
+                if target_matches:
+                    best = target_matches[0]
+                    matched_target = True
 
             # 2. Directed SSID scan (works even when Location Services is off and BSSID/SSID are redacted)
             if best is None:
                 visible_directed: List[Dict[str, Any]] = []
                 for cand in cand_list:
-                    ns_cand = _make_nsstr(cand)
+                    ns_cand = bridge.make_nsstr(cand)
                     if not ns_cand:
                         continue
-                    scan_err = ctypes.c_void_p(0)
-                    nets = msg_scan(iface, sel_scan, ns_cand, ctypes.byref(scan_err))
-                    if not nets:
-                        continue
-                    arr = msg_obj(nets, sel_all_objs)
-                    count = int(msg_ulong(arr, sel_count)) if arr else 0
-                    for i in range(count):
-                        net_ptr = msg_idx(arr, sel_obj_at, i)
-                        if not net_ptr:
-                            continue
-                        ssid_val = _nsstr(msg_obj(net_ptr, sel_ssid)) or cand
-                        bssid_val = normalize_bssid_str(_nsstr(msg_obj(net_ptr, sel_bssid)))
-                        rssi_val = int(msg_long(net_ptr, sel_rssi))
-                        visible_directed.append(
-                            {
-                                "ssid": ssid_val,
-                                "bssid": bssid_val,
-                                "rssi_dbm": rssi_val if -120 <= rssi_val < 0 else None,
-                                "_network_ptr": net_ptr,
-                            }
-                        )
+                    visible_directed.extend(bridge.scan_networks(iface, ns_cand, default_ssid=cand) or [])
                 if target_set and visible_directed:
                     t_hits = select_best_visible_room_ap(visible_directed, list(target_set), candidates=cand_list)
                     if t_hits:
@@ -1453,55 +1355,25 @@ def _connect_macos_enterprise(
                 return {"connected": False, "on_campus": False, "reason": "no_campus_network_visible"}
 
             net_ptr = best["_network_ptr"]
-            supports_none = bool(msg_supports_sec(net_ptr, sel_supports_sec, 0))
-            supports_ent = any(bool(msg_supports_sec(net_ptr, sel_supports_sec, sec)) for sec in (7, 8, 9, 10, 12))
-            is_open_net = (supports_none and not supports_ent) or (not supports_ent and is_open_campus_ssid(best["ssid"]))
+            is_open_net = bridge.is_open_network(net_ptr, best["ssid"])
 
             if not forget_first:
-                msg_void(iface, objc.sel_registerName(b"disassociate"))
+                bridge.msg_void(iface, bridge.sel(b"disassociate"))
                 sleep_fn(0.4)
 
-            sel_assoc_open = objc.sel_registerName(b"associateToNetwork:password:error:")
-            sel_assoc_ent = objc.sel_registerName(b"associateToEnterpriseNetwork:identity:username:password:error:")
-            assoc_err = ctypes.c_void_p(0)
-            used_open = False
-            ns_user = None
-            ns_pass = None
-
-            if is_open_net:
-                used_open = True
-                ok_assoc = bool(msg_assoc_open(iface, sel_assoc_open, net_ptr, None, ctypes.byref(assoc_err)))
-            else:
-                ns_user = _make_nsstr(user_str)
-                ns_pass = _make_nsstr(pass_str)
-                if not ns_user or not ns_pass:
-                    return {"connected": False, "on_campus": False, "reason": "nsstring_failed"}
-                ok_assoc = bool(
-                    msg_assoc(
-                        iface,
-                        sel_assoc_ent,
-                        net_ptr,
-                        None,
-                        ns_user,
-                        ns_pass,
-                        ctypes.byref(assoc_err),
-                    )
-                )
-                if not ok_assoc and assoc_err.value:
-                    err_try = _nsstr(msg_obj(assoc_err.value, objc.sel_registerName(b"localizedDescription")))
-                    if "eapol" in err_try.lower():
-                        # Self-heal if network is actually Open captive-portal (no 802.1X EAPOL)
-                        assoc_err = ctypes.c_void_p(0)
-                        used_open = True
-                        ok_assoc = bool(msg_assoc_open(iface, sel_assoc_open, net_ptr, None, ctypes.byref(assoc_err)))
+            ok_assoc, used_open, ns_user, ns_pass, assoc_err = bridge.associate(
+                iface, net_ptr, is_open=is_open_net, username=user_str, password=pass_str
+            )
+            if not is_open_net and not ok_assoc and not used_open and (not ns_user or not ns_pass):
+                return {"connected": False, "on_campus": False, "reason": "nsstring_failed"}
 
             if not ok_assoc:
                 err_desc = ""
                 err_code = 0
                 if assoc_err.value:
-                    err_desc = _nsstr(msg_obj(assoc_err.value, objc.sel_registerName(b"localizedDescription")))
+                    err_desc = bridge.nsstr(bridge.msg_obj(assoc_err.value, bridge.sel(b"localizedDescription")))
                     try:
-                        err_code = int(msg_long(assoc_err.value, objc.sel_registerName(b"code")))
+                        err_code = int(bridge.msg_long(assoc_err.value, bridge.sel(b"code")))
                     except Exception:
                         err_code = 0
                 desc_l = err_desc.lower()
@@ -1525,7 +1397,7 @@ def _connect_macos_enterprise(
 
             # Best-effort save student's 802.1X credentials into user keychain for Enterprise SSIDs only
             if (not used_open) and ns_user and ns_pass:
-                _set_eap_keychain(best["ssid"], ns_user, ns_pass)
+                bridge.set_eap_keychain(best["ssid"], ns_user, ns_pass)
 
             max_wait = _WEAK_TARGET_TIMEOUT_SEC if _is_weak_ap_signal(best) else 16.0
             on_campus, last_ip, _ = _wait_for_campus_network(
@@ -1535,8 +1407,8 @@ def _connect_macos_enterprise(
                 iface_ip_fn=iface_ip_fn,
             )
             if on_campus:
-                actual_bssid = normalize_bssid_str(_nsstr(msg_obj(iface, sel_bssid)))
-                actual_ssid = _nsstr(msg_obj(iface, sel_ssid)) or best["ssid"]
+                actual_bssid = normalize_bssid_str(bridge.nsstr(bridge.msg_obj(iface, bridge.sel_bssid)))
+                actual_ssid = bridge.nsstr(bridge.msg_obj(iface, bridge.sel_ssid)) or best["ssid"]
                 srun_ok = False
                 if used_open and not skip_srun:
                     srun_fn = srun_login_fn or ensure_srun_portal_login
@@ -1576,9 +1448,6 @@ def _connect_macos_enterprise(
                 "address": last_ip,
                 "error": f"Timed out waiting for campus IP on {best['ssid']}",
             }
-        finally:
-            if pool:
-                msg_void(pool, objc.sel_registerName(b"drain"))
     except Exception as exc:
         return {"connected": False, "on_campus": False, "reason": "exception", "error": str(exc)}
 
@@ -1998,7 +1867,11 @@ def ensure_campus_wifi(
                             out_fb.setdefault("ssid", target_ssid)
                             out_fb["refreshed"] = True
                             if forget_and_reauth:
-                                out_fb["reauthenticated"] = True
+                                if "reauthenticated" not in out_fb:
+                                    out_fb["reauthenticated"] = (
+                                        (not is_open_campus_ssid(str(out_fb["ssid"])))
+                                        or bool(out_fb.get("srun_authenticated"))
+                                    )
                                 out_fb["forgotten"] = forgotten_profiles
                             return out_fb
                     return {
@@ -2336,10 +2209,10 @@ def ensure_campus_wifi(
                             if force_refresh:
                                 res_fb["refreshed"] = True
                             if forgotten_profiles:
-                                res_fb["reauthenticated"] = True
+                                res_fb["reauthenticated"] = not is_open_campus_ssid(target_ssid)
                                 res_fb["forgotten"] = forgotten_profiles
                             if is_open_campus_ssid(target_ssid):
-                                s_res = _maybe_ensure_srun(target_ssid, force_srun=False)
+                                s_res = _maybe_ensure_srun(target_ssid, force_srun=bool(forget_and_reauth))
                                 if isinstance(s_res, dict) and s_res.get("auth_failed"):
                                     return {
                                         "switched": False,
@@ -2349,8 +2222,11 @@ def ensure_campus_wifi(
                                         "ssid": target_ssid,
                                         "error": s_res.get("error") or f"Portal rejected login on {target_ssid}",
                                     }
-                                if isinstance(s_res, dict) and s_res.get("ok"):
+                                srun_ok = bool(isinstance(s_res, dict) and s_res.get("ok"))
+                                if srun_ok:
                                     res_fb["srun_authenticated"] = True
+                                if forgotten_profiles or forget_and_reauth:
+                                    res_fb["reauthenticated"] = srun_ok
                             return res_fb
 
         if connect_err:
@@ -2420,5 +2296,6 @@ def should_skip_wifi_refresh(
                     return True, f"Already on classroom AP ({room})"
             except Exception:
                 pass
+            break
 
     return False, ""

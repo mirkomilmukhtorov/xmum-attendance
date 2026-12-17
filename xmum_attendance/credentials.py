@@ -10,6 +10,7 @@ import re
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -199,16 +200,19 @@ def _keychain_load(
     run_fn: Optional[Callable[..., tuple[int, str, str]]] = None,
 ) -> Tuple[str, str]:
     runner = run_fn or _default_security_run
-    clean_acct = str(account or "").strip().upper()
-    if not clean_acct:
+    raw_acct = str(account or "").strip()
+    lookup_acct = raw_acct.upper() if raw_acct else ""
+    if not lookup_acct:
         rc_meta, meta_out, _ = runner(["find-generic-password", "-s", service], None)
         if rc_meta != 0:
             return "", ""
         m = _ACCT_RE.search(meta_out or "")
         if not m:
             return "", ""
-        clean_acct = m.group(1).strip().upper()
-    rc_pw, pw_out, _ = runner(["find-generic-password", "-s", service, "-a", clean_acct, "-w"], None)
+        raw_acct = m.group(1).strip()
+        lookup_acct = raw_acct
+    clean_acct = raw_acct.upper()
+    rc_pw, pw_out, _ = runner(["find-generic-password", "-s", service, "-a", lookup_acct, "-w"], None)
     if rc_pw != 0:
         return "", ""
     try:
@@ -381,7 +385,8 @@ def save_credentials(
                             if lu == clean_u:
                                 continue
                             try:
-                                if _keychain_save(lu, lp, run_fn=security_run_fn):
+                                existing_u, existing_p = _keychain_load(account=lu, run_fn=security_run_fn)
+                                if (existing_u and existing_p) or _keychain_save(lu, lp, run_fn=security_run_fn):
                                     if lu not in accts:
                                         accts.append(lu)
                                 else:
@@ -490,8 +495,12 @@ def load_credentials(
                     if _keychain_save(acct, pw, run_fn=security_run_fn):
                         remaining_posix = {u: p for u, p in posix_accounts.items() if u != acct}
                         for u_other in list(remaining_posix.keys()):
-                            if _keychain_save(u_other, remaining_posix[u_other], run_fn=security_run_fn):
-                                del remaining_posix[u_other]
+                            try:
+                                ex_u, ex_p = _keychain_load(account=u_other, run_fn=security_run_fn)
+                                if (ex_u and ex_p) or _keychain_save(u_other, remaining_posix[u_other], run_fn=security_run_fn):
+                                    del remaining_posix[u_other]
+                            except Exception:
+                                pass
                         merged = idx["accounts"] + [u_item for u_item in posix_accounts if u_item not in idx["accounts"]]
                         _save_account_index(idx_path, idx["active"] or acct, merged, platform=plat)
                         if not remaining_posix:
@@ -508,14 +517,16 @@ def load_credentials(
                 except Exception:
                     pass
                 return acct, pw
-        if not candidates:
-            try:
-                ku, kp = _keychain_load(run_fn=security_run_fn)
-                if ku and kp:
-                    _save_account_index(idx_path, ku, [ku], platform=plat)
-                    return ku, kp
-            except Exception:
-                pass
+        try:
+            ku, kp = _keychain_load(run_fn=security_run_fn)
+            if ku and kp:
+                accts = list(idx["accounts"])
+                if ku not in accts:
+                    accts.append(ku)
+                _save_account_index(idx_path, ku, accts, platform=plat)
+                return ku, kp
+        except Exception:
+            pass
 
     if posix_active and posix_active in posix_accounts:
         return posix_active, posix_accounts[posix_active]
@@ -606,6 +617,30 @@ def switch_saved_account(
     p_target = posix_path or default_posix_cred_path()
     _, posix_accounts = _read_posix_store(p_target)
     should_use_kc = (posix_path is None) if use_keychain is None else bool(use_keychain)
+    if plat == "darwin" and should_use_kc:
+        try:
+            ku, kp = _keychain_load(account=clean_u, run_fn=security_run_fn)
+            if ku and kp:
+                idx_path = _resolve_accounts_path(accounts_path=accounts_path, posix_path=posix_path, platform=plat)
+                idx = _load_account_index(idx_path)
+                accts = idx["accounts"]
+                if ku not in accts:
+                    accts.append(ku)
+                _save_account_index(idx_path, ku, accts, platform=plat)
+                if clean_u in posix_accounts:
+                    remaining_posix = {u: p for u, p in posix_accounts.items() if u != clean_u}
+                    try:
+                        if not remaining_posix:
+                            if p_target.is_file():
+                                p_target.unlink()
+                        else:
+                            _write_posix_store(p_target, next(iter(remaining_posix)), remaining_posix)
+                    except Exception:
+                        pass
+                return ku, kp
+        except Exception:
+            pass
+
     if clean_u in posix_accounts:
         _write_posix_store(p_target, clean_u, posix_accounts)
         if plat == "darwin" and should_use_kc:
@@ -619,20 +654,6 @@ def switch_saved_account(
             except Exception:
                 pass
         return clean_u, posix_accounts[clean_u]
-
-    if plat == "darwin" and should_use_kc:
-        try:
-            ku, kp = _keychain_load(account=clean_u, run_fn=security_run_fn)
-            if ku and kp:
-                idx_path = _resolve_accounts_path(accounts_path=accounts_path, posix_path=posix_path, platform=plat)
-                idx = _load_account_index(idx_path)
-                accts = idx["accounts"]
-                if ku not in accts:
-                    accts.append(ku)
-                _save_account_index(idx_path, ku, accts, platform=plat)
-                return ku, kp
-        except Exception:
-            pass
 
     return "", ""
 
@@ -805,7 +826,7 @@ def load_schedule_cache(
         if not isinstance(acct, dict):
             return None
         ts = float(acct.get("updatedAt") or 0)
-        ref_now = float(now_ts) if now_ts is not None else __import__("time").time()
+        ref_now = float(now_ts) if now_ts is not None else time.time()
         if ts <= 0 or (ref_now - ts) > _OFFLINE_CACHE_TTL_SEC:
             return None
         return acct
@@ -846,7 +867,7 @@ def save_schedule_cache(
                 clean_days[d] = [_sanitize_cached_class(r) for r in rows if isinstance(r, dict)]
 
         entry: Dict[str, Any] = {
-            "updatedAt": int(now_ts if now_ts is not None else __import__("time").time()),
+            "updatedAt": int(now_ts if now_ts is not None else time.time()),
             "semesterId": str(snapshot.get("semesterId") or ""),
             "days": clean_days,
         }

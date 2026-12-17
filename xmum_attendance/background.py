@@ -148,15 +148,34 @@ def _is_pid_alive(pid: int) -> bool:
 def acquire_watch_lock(pid_path: Optional[Path] = None, *, platform: Optional[str] = None) -> bool:
     target = pid_path or default_pid_path(platform=platform)
     target.parent.mkdir(parents=True, exist_ok=True)
-    if target.is_file():
+    my_pid = str(os.getpid())
+    for _ in range(3):
         try:
-            old_pid = int(target.read_text(encoding="utf-8").strip())
-            if old_pid != os.getpid() and _is_pid_alive(old_pid):
+            fd = os.open(str(target), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                os.write(fd, my_pid.encode("utf-8"))
+            finally:
+                os.close(fd)
+            return True
+        except FileExistsError:
+            try:
+                old_raw = target.read_text(encoding="utf-8").strip()
+                old_pid = int(old_raw) if old_raw else -1
+                if old_pid == os.getpid():
+                    return True
+                if old_pid > 0 and _is_pid_alive(old_pid):
+                    return False
+            except FileNotFoundError:
+                continue
+            except Exception:
+                pass
+            try:
+                target.unlink()
+            except FileNotFoundError:
+                continue
+            except OSError:
                 return False
-        except Exception:
-            pass
-    target.write_text(str(os.getpid()), encoding="utf-8")
-    return True
+    return False
 
 
 def release_watch_lock(pid_path: Optional[Path] = None, *, platform: Optional[str] = None) -> None:
@@ -324,19 +343,28 @@ def schedule_next_wake(
             return False
         log_path = default_watch_log_path(platform="darwin")
         imminent = bool(wake_at is not None and (wake_at - _dt.datetime.now()).total_seconds() <= 90.0)
-        new_xml = build_macos_plist(watch_cmd, log_path, wake_at, run_at_load=imminent)
+        login_xml = build_macos_plist(watch_cmd, log_path, wake_at, run_at_load=True)
+        boot_xml = login_xml if imminent else build_macos_plist(watch_cmd, log_path, wake_at, run_at_load=False)
         try:
-            if target.read_text(encoding="utf-8") == new_xml:
+            current_xml = target.read_text(encoding="utf-8")
+            if current_xml in (boot_xml, login_xml):
                 return False  # unchanged -> no reload, prevents RunAtLoad restart loops
-            target.write_text(new_xml, encoding="utf-8")
+            target.write_text(boot_xml, encoding="utf-8")
         except Exception:
             return False
-        domain = f"gui/{getattr(os, 'getuid', lambda: 0)()}"
+        domain = f"gui/{getattr(os, 'getuid', lambda: 501)()}" if hasattr(os, "getuid") else "gui/501"
         q_target = shlex.quote(str(target))
+        restore_login = ""
+        if not imminent:
+            q_tmp = shlex.quote(f"{target}.tmp")
+            restore_login = (
+                f"; printf '%s' {shlex.quote(login_xml)} > {q_tmp} && mv -f {q_tmp} {q_target} >/dev/null 2>&1 || true"
+            )
         script = (
             f"sleep 1; launchctl bootout {domain}/{MAC_LAUNCH_AGENT_LABEL} >/dev/null 2>&1 || true; "
             f"sleep 0.5; launchctl bootstrap {domain} {q_target} >/dev/null 2>&1 "
             f"|| launchctl load -w {q_target} >/dev/null 2>&1 || true"
+            f"{restore_login}"
         )
         subprocess.Popen(["/bin/sh", "-c", script], start_new_session=True,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

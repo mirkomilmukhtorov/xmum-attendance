@@ -9,7 +9,6 @@ import math
 import sys
 import threading
 import time
-from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from . import __version__
@@ -132,21 +131,14 @@ def _resolve_date_arg(date_arg: Optional[str]) -> Optional[str]:
     return _dt.date.fromisoformat(val).isoformat()
 
 
-def _format_classes_lines(classes: List[Dict[str, Any]]) -> str:
+def _format_classes_lines(classes: List[Dict[str, Any]], *, day_offset: int = 0) -> str:
     if not classes:
         return "No classes scheduled."
     lines = []
     for c in classes:
-        if is_signed_in(c):
-            badge = "Signed In"
-        elif is_open_for_student(c):
+        badge, _tone, _can = classify_class_badge(c, day_offset)
+        if badge == "Open":
             badge = "OPEN"
-        elif get_status_code(c) == "2":
-            badge = "N/A"
-        elif is_class_ended(c):
-            badge = "Absent" if c.get("settingId") else "Ended"
-        else:
-            badge = "Not Open"
         title = " ".join(p for p in (c.get("courseCode"), c.get("courseName")) if p)
         room = c.get("roomName") or "Campus"
         lines.append(f"• {c.get('startClassTime')}–{c.get('endClassTime')} | {title} ({room}) — {badge}")
@@ -1030,9 +1022,16 @@ def run_cli(args: argparse.Namespace) -> int:
         return 1
 
     st = outcome["status"]
+    day_offset = 0
+    try:
+        out_date = str(outcome.get("date_iso") or "")[:10]
+        if len(out_date) == 10:
+            day_offset = (_dt.date.fromisoformat(out_date) - _dt.date.fromisoformat(get_kl_now()[0])).days
+    except Exception:
+        day_offset = 0
     if st == "status_only":
         _safe_print(f"\nSchedule ({outcome['date_iso']}):")
-        _safe_print(_format_classes_lines(outcome["classes"]))
+        _safe_print(_format_classes_lines(outcome["classes"], day_offset=day_offset))
         return 0
     if st == "already_signed_in":
         c = outcome["course"]
@@ -1046,7 +1045,7 @@ def run_cli(args: argparse.Namespace) -> int:
         return 0
     if st == "none_open":
         _safe_print(f"No open attendance slot right now ({outcome['date_iso']}).")
-        _safe_print(_format_classes_lines(outcome["classes"]))
+        _safe_print(_format_classes_lines(outcome["classes"], day_offset=day_offset))
         return 0
     if st == "signed_in":
         sync_on = not args.no_ap_sync
@@ -1778,27 +1777,32 @@ def run_gui(args: argparse.Namespace) -> int:
                 btn.set_text("Updating…")
 
             def run_upd() -> None:
+                def _apply_upd(msg: str, *, btn_text: Optional[str] = None, btn_disabled: Optional[bool] = None) -> None:
+                    try:
+                        if wrap.winfo_exists():
+                            msg_var.set(msg)
+                        if btn is not None and btn.winfo_exists():
+                            if btn_disabled is not None:
+                                btn.set_disabled(btn_disabled)
+                            if btn_text is not None:
+                                btn.set_text(btn_text)
+                    except Exception:
+                        pass
+
                 try:
                     res = apply_update(
                         update_info,
-                        on_progress=lambda m: root.after(0, lambda m=m: msg_var.set(m)),
+                        on_progress=lambda m: _safe_after(lambda m=m: _apply_upd(m)),
                     )
                     status = res.get("status", "")
                     if status == "restarting":
-                        root.after(0, lambda: msg_var.set(res.get("message", "Restarting…")))
-                        root.after(250, on_quit)
+                        _safe_after(lambda m=res.get("message", "Restarting…"): _apply_upd(m))
+                        _safe_after(on_quit, 250)
                     else:
-                        root.after(0, lambda: (
-                            msg_var.set(res.get("message", "Update complete")),
-                            btn.set_text("Done") if btn is not None else None,
-                        ))
+                        _safe_after(lambda m=res.get("message", "Update complete"): _apply_upd(m, btn_text="Done"))
                 except Exception as exc:
                     friendly = format_update_error(exc)
-                    root.after(0, lambda msg=friendly: (
-                        msg_var.set(msg),
-                        btn.set_disabled(False) if btn is not None else None,
-                        btn.set_text("Retry") if btn is not None else None,
-                    ))
+                    _safe_after(lambda msg=friendly: _apply_upd(msg, btn_text="Retry", btn_disabled=False))
 
             threading.Thread(target=run_upd, daemon=True).start()
 
@@ -2099,11 +2103,11 @@ def run_gui(args: argparse.Namespace) -> int:
 
     current_screen = [""]
 
-    def _safe_after(fn: Callable[[], Any]) -> None:
+    def _safe_after(fn: Callable[[], Any], delay_ms: int = 0) -> None:
         if hud_closed[0]:
             return
         try:
-            root.after(0, lambda cb=fn: cb() if (not hud_closed[0] and root.winfo_exists()) else None)
+            root.after(delay_ms, lambda cb=fn: cb() if (not hud_closed[0] and root.winfo_exists()) else None)
         except Exception:
             pass
 
@@ -2471,14 +2475,16 @@ def run_gui(args: argparse.Namespace) -> int:
         active_progress.append(prog)
         build_controls_and_footer()
 
+        cur_session, cur_sem = session_ref[0], sem_ref[0]
+
         def worker() -> None:
             try:
                 res = fetch_classes_for_date(
                     username,
                     password,
                     date_iso=target_iso,
-                    session=session_ref[0],
-                    semester_id=sem_ref[0],
+                    session=cur_session,
+                    semester_id=cur_sem,
                 )
                 def _apply_day(r_id: int = req_id, payload: Dict[str, Any] = res) -> None:
                     if r_id != active_req_id[0]:
@@ -2494,8 +2500,12 @@ def run_gui(args: argparse.Namespace) -> int:
                         )
                         if same_day:
                             last_today_result["classes"] = payload["classes"]
-                            if last_today_result.get("kind") == "none_open" and open_now:
-                                last_today_result["headline"] = f"{len(open_now)} Attendance Open"
+                            if last_today_result.get("kind") == "none_open":
+                                last_today_result["headline"] = (
+                                    f"{len(open_now)} Attendance Open"
+                                    if open_now
+                                    else "No Open Attendance Right Now"
+                                )
                         else:
                             last_today_result.clear()
                             last_today_result.update({
@@ -2759,6 +2769,8 @@ def run_gui(args: argparse.Namespace) -> int:
         prog.start()
         active_progress.append(prog)
 
+        cur_session, cur_sem = session_ref[0], sem_ref[0]
+
         def worker() -> None:
             wifi: Dict[str, Any] = {}
             sync_on = not args.no_ap_sync
@@ -2771,8 +2783,8 @@ def run_gui(args: argparse.Namespace) -> int:
                     no_wifi_switch=bool(args.no_wifi_switch),
                     do_refresh=do_refresh,
                     sync_on=sync_on,
-                    session=session_ref[0],
-                    semester_id=sem_ref[0],
+                    session=cur_session,
+                    semester_id=cur_sem,
                     target_setting_id=target_setting_id or None,
                     is_cancelled=lambda r_id=req_id: (r_id != active_req_id[0]) or bool(hud_closed[0]),
                     on_detail=lambda msg: _safe_after(lambda r_id=req_id, m=msg: (
@@ -2874,16 +2886,17 @@ def run_gui(args: argparse.Namespace) -> int:
 
                 _safe_after(_apply_status_auth)
             except Exception as exc:
-                if req_id == active_req_id[0]:
-                    session_ref[0] = None
                 err_msg = str(exc)
                 if wifi and not wifi.get("skipped") and not wifi.get("on_campus"):
                     reason = wifi.get("error") or "Wi-Fi not connected to Student / Student-5G"
                     err_msg = f"{reason}.\n\n{err_msg}"
-                _safe_after(lambda r_id=req_id, e=err_msg: (
+                def _apply_conn_err(r_id: int = req_id, e: str = err_msg) -> None:
+                    if r_id != active_req_id[0]:
+                        return
+                    session_ref[0] = None
                     show_error_card("Connection Error", e)
-                    if r_id == active_req_id[0] else None
-                ))
+
+                _safe_after(_apply_conn_err)
 
         threading.Thread(target=worker, daemon=True).start()
 

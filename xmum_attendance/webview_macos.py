@@ -103,6 +103,8 @@ def run_macos_webview(args: Any) -> int:
     main_queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
     cleaned_up = [False]
     window_ref: List[Any] = [None]
+    ucc_ref: List[Any] = [None]
+    quit_item_ref: List[Any] = [None]
     status_bar_ref: List[Any] = [None]
     status_item_ref: List[Any] = [None]
     menu_status_ref: List[Any] = [None]
@@ -127,6 +129,29 @@ def run_macos_webview(args: Any) -> int:
             return
         cleaned_up[0] = True
         try:
+            ucc = ucc_ref[0]
+            if ucc:
+                msg_obj(ucc, sel(b"removeScriptMessageHandlerForName:"), nsstr("xmum"))
+            ucc_ref[0] = None
+        except Exception:
+            pass
+        try:
+            w = window_ref[0]
+            if w:
+                msg_obj(w, sel(b"setDelegate:"), None)
+                msg_obj(w, sel(b"orderOut:"), None)
+                msg_none(w, sel(b"close"))
+            window_ref[0] = None
+        except Exception:
+            pass
+        try:
+            qi = quit_item_ref[0]
+            if qi:
+                msg_obj(qi, sel(b"setTarget:"), None)
+            quit_item_ref[0] = None
+        except Exception:
+            pass
+        try:
             sb = status_bar_ref[0]
             si = status_item_ref[0]
             if si:
@@ -134,6 +159,10 @@ def run_macos_webview(args: Any) -> int:
             if sb and si:
                 msg_obj(sb, sel(b"removeStatusItem:"), si)
             status_item_ref[0] = None
+        except Exception:
+            pass
+        try:
+            msg_obj(nsapp, sel(b"setDelegate:"), None)
         except Exception:
             pass
         br = bridge_ref[0]
@@ -373,7 +402,9 @@ def run_macos_webview(args: Any) -> int:
     app_menu_item = make_menu_item("", None, "")
     app_submenu = msg_obj(msg_void(cls(b"NSMenu"), sel(b"alloc")), sel(b"initWithTitle:"), nsstr("XMUM Attendance"))
     refs.append(app_submenu)
-    msg_obj(app_submenu, sel(b"addItem:"), make_menu_item("Quit XMUM Attendance", b"onTrayQuit:", "q", target=delegate))
+    quit_item = make_menu_item("Quit XMUM Attendance", b"onTrayQuit:", "q", target=delegate)
+    quit_item_ref[0] = quit_item
+    msg_obj(app_submenu, sel(b"addItem:"), quit_item)
     msg_obj(app_menu_item, sel(b"setSubmenu:"), app_submenu)
     msg_obj(main_menu, sel(b"addItem:"), app_menu_item)
 
@@ -465,6 +496,7 @@ def run_macos_webview(args: Any) -> int:
         wk_cfg = msg_void(msg_void(cls(b"WKWebViewConfiguration"), sel(b"alloc")), sel(b"init"))
         refs.append(wk_cfg)
         ucc = msg_void(wk_cfg, sel(b"userContentController"))
+        ucc_ref[0] = ucc
         msg_obj2(ucc, sel(b"addScriptMessageHandler:name:"), delegate, nsstr("xmum"))
 
         webview = msg_rect_obj(

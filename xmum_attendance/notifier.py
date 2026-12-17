@@ -12,6 +12,8 @@ from ._platform import parse_hhmm_minutes as _hhmm_to_minutes, run_cmd
 from .client import (
     AuthError,
     PortalError,
+    _is_truthy_flag,
+    close_session,
     fetch_classes_for_date,
     get_kl_now,
     get_status_code,
@@ -138,7 +140,7 @@ def compute_next_poll_delay(
         c for c in (classes or [])
         if not is_signed_in(c)
         and get_status_code(c) != "2"
-        and not bool(c.get("teacherMarkedAbsentLocked"))
+        and not _is_truthy_flag(c.get("teacherMarkedAbsentLocked"))
         and not is_class_ended(c, today_iso=today_iso, now_hhmm=now_hhmm)
     ]
 
@@ -219,8 +221,9 @@ class AttendanceWatcher:
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive() and not self._stop_event.is_set()
 
-    def poll_once(self) -> Tuple[Dict[str, Any], List[Dict[str, Any]], bool]:
+    def poll_once(self, *, stop_event: Optional[threading.Event] = None) -> Tuple[Dict[str, Any], List[Dict[str, Any]], bool]:
         """Run one read-only schedule check. Never auto-submits attendance."""
+        evt = stop_event or self._stop_event
         date_now, now_hhmm, _, _ = self.now_fn()
         prev_same_day_classes = list(self._last_classes) if self._last_date == date_now else []
         if self._last_date and date_now != self._last_date:
@@ -238,11 +241,18 @@ class AttendanceWatcher:
                 session=self._session,
                 semester_id=self._semester_id,
             )
-            self._session = outcome.get("session")
+            new_sess = outcome.get("session")
+            if new_sess is not self._session:
+                close_session(self._session)
+            self._session = new_sess
             self._semester_id = outcome.get("semester_id")
+
+        if evt.is_set():
+            return outcome, [], False
 
         classes: List[Dict[str, Any]] = list(outcome.get("classes") or [])
         if not classes and prev_same_day_classes:
+            close_session(self._session)
             self._session = None
             self._last_classes = prev_same_day_classes
             raise PortalError("Transient empty schedule response while classes are scheduled today")
@@ -257,7 +267,7 @@ class AttendanceWatcher:
                 self.notified_keys.add(key)
                 newly_opened.append(c)
 
-        if newly_opened:
+        if newly_opened and not evt.is_set():
             first = newly_opened[0]
             title_parts = " ".join(p for p in (first.get("courseCode"), first.get("courseName")) if p) or "Class"
             room = first.get("roomName") or "Campus"
@@ -265,10 +275,10 @@ class AttendanceWatcher:
                 "XMUM Attendance Open",
                 f"{title_parts} ({room}) is open — check in once seated.",
             )
-            if self.on_open_classes is not None:
+            if self.on_open_classes is not None and not evt.is_set():
                 self.on_open_classes(newly_opened, classes)
 
-        if self.on_status_update is not None:
+        if self.on_status_update is not None and not evt.is_set():
             self.on_status_update(outcome)
 
         delay, _ = compute_next_poll_delay(
@@ -289,10 +299,11 @@ class AttendanceWatcher:
         delay = self.error_backoff[idx]
         if self._last_classes:
             try:
-                _, now_hhmm, _, _ = self.now_fn()
+                date_now, now_hhmm, _, _ = self.now_fn()
                 d, _ = compute_next_poll_delay(
                     self._last_classes,
                     now_hhmm,
+                    today_iso=date_now,
                     lead_minutes=self.lead_minutes,
                     active_interval=self.active_interval,
                     resync_interval=self.resync_interval,
@@ -304,13 +315,14 @@ class AttendanceWatcher:
                 pass
         return float(delay)
 
-    def _sleep_until(self, deadline: float) -> None:
+    def _sleep_until(self, deadline: float, stop_event: Optional[threading.Event] = None) -> None:
         """Wait in short slices against wall-clock time so Mac sleep (paused monotonic timers) can't delay wakeups."""
-        while not self._stop_event.is_set():
+        evt = stop_event or self._stop_event
+        while not evt.is_set():
             remaining = deadline - self.time_fn()
             if remaining <= 0:
                 return
-            if self._stop_event.wait(min(remaining, self.wake_check_interval)):
+            if evt.wait(min(remaining, self.wake_check_interval)):
                 return
 
     def join(self, timeout: Optional[float] = None) -> None:
@@ -318,32 +330,40 @@ class AttendanceWatcher:
         if t is not None:
             t.join(timeout)
 
-    def _loop(self) -> None:
-        while not self._stop_event.is_set():
+    def _loop(self, stop_event: Optional[threading.Event] = None) -> None:
+        evt = stop_event or self._stop_event
+        while not evt.is_set():
             try:
-                self.poll_once()
+                self.poll_once(stop_event=evt)
                 self._consecutive_errors = 0
                 wait_sec = self._last_delay
             except AuthError as exc:
+                close_session(self._session)
                 self._session = None
-                if self.on_error is not None:
+                if self.on_error is not None and not evt.is_set():
                     self.on_error(exc)
-                self._stop_event.set()
+                evt.set()
                 break
             except Exception as exc:
+                close_session(self._session)
                 self._session = None
                 self._consecutive_errors += 1
-                if self.on_error is not None:
+                if self.on_error is not None and not evt.is_set():
                     self.on_error(exc)
                 wait_sec = self._next_error_delay()
-            self._sleep_until(self.time_fn() + wait_sec)
+            if evt.is_set():
+                break
+            self._sleep_until(self.time_fn() + wait_sec, stop_event=evt)
 
     def start(self) -> None:
         if self.is_running():
             return
-        self._stop_event.clear()
-        self._thread = threading.Thread(target=self._loop, daemon=True)
+        evt = threading.Event()
+        self._stop_event = evt
+        self._thread = threading.Thread(target=self._loop, args=(evt,), daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
         self._stop_event.set()
+        close_session(self._session)
+        self._session = None

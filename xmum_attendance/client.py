@@ -16,6 +16,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from ._platform import parse_hhmm_minutes as _parse_hhmm_minutes
 from .cas_rsa import encrypt_cas_password
 
 CAS_BASE_URL = "https://cas.xmu.edu.my/lyuapServer"
@@ -226,9 +227,6 @@ def select_open_classes(
     return prioritize_open_classes(open_list, now_hhmm=ref_hhmm)
 
 
-from ._platform import parse_hhmm_minutes as _parse_hhmm_minutes
-
-
 def _to_minutes(hhmm: str) -> int:
     val = _parse_hhmm_minutes(hhmm)
     return val if val is not None else -1
@@ -283,9 +281,11 @@ def select_hud_target_room(
         if cls.get("roomName"):
             return str(cls["roomName"]).strip()
     ref_hhmm = now_hhmm if now_hhmm is not None else get_kl_now()[1]
+    ref_m = _to_minutes(ref_hhmm)
     for cls in classes or []:
-        end_t = str(cls.get("endClassTime") or "")
-        if end_t and end_t >= ref_hhmm and cls.get("roomName"):
+        end_t = str(cls.get("endClassTime") or cls.get("endTime") or "")
+        end_m = _to_minutes(end_t)
+        if end_m >= 0 and ref_m >= 0 and end_m >= ref_m and cls.get("roomName"):
             return str(cls["roomName"]).strip()
     for cls in classes or []:
         if cls.get("roomName"):
@@ -421,7 +421,7 @@ class HttpTransport:
                     conn.close()
                 except Exception:
                     pass
-                if reused and attempt == 0:
+                if reused and attempt == 0 and not isinstance(err, (TimeoutError, ssl.SSLCertVerificationError)):
                     self._drain_bucket(scheme, host, port)
                     continue
                 raise PortalError(f"Network error: {err}") from err
@@ -433,6 +433,18 @@ class HttpTransport:
                 if cookie.name == name and cookie.value and cookie.value != "deleteMe":
                     return cookie.value
         return ""
+
+
+def close_session(session: Optional[Dict[str, Any]]) -> None:
+    """Best-effort close of a session's pooled HTTP transport."""
+    if not isinstance(session, dict):
+        return
+    transport = session.get("transport")
+    if transport is not None and hasattr(transport, "close"):
+        try:
+            transport.close()
+        except Exception:
+            pass
 
 
 def _set_latin1_header(headers: Dict[str, str], key: str, value: Any) -> None:
@@ -1267,6 +1279,7 @@ def fetch_attendance_summary(
     except PortalError:
         if session is None:
             raise
+        close_session(sess)
         sess = auth_fn(username, password)
         sem = semester_id or fetch_current_semester(sess, now=now)
         course_recs, sem_classes = _pull(sess, sem)
@@ -1344,6 +1357,7 @@ def fetch_classes_for_date(
     except PortalError:
         if session is None:
             raise
+        close_session(sess)
         sess = auth_fn(username, password)
         sem = semester_id or fetch_current_semester(sess, now=now)
         classes = fetch_daily_classes(sess, date_iso=target_date, semester_id=sem, now=now)

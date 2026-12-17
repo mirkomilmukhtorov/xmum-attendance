@@ -55,20 +55,27 @@ internal class UpdateBannerController(
             val titleRef = pendingInstallTitle
             val noteRef = pendingInstallNote
             clearPendingRefs()
-            autoPromptedVersion = readyStagedVersion
             val verLabel = readyStagedVersion.ifBlank { "Update" }
             titleRef?.text = if (readyStagedVersion.isNotBlank()) "v$verLabel ready to install" else "Update ready to install"
-            noteRef?.text = "Confirm update in Android installer"
             btnRef?.apply {
                 text = "Install"
                 setOnClickListener {
                     if (apk.isFile) {
-                        autoPromptedVersion = readyStagedVersion
-                        launchApkInstaller(apk)
+                        if (launchApkInstaller(apk)) {
+                            autoPromptedVersion = readyStagedVersion
+                            noteRef?.text = "Confirm update in Android installer"
+                        } else {
+                            noteRef?.text = "Could not open installer — tap Install to retry"
+                        }
                     }
                 }
             }
-            launchApkInstaller(apk)
+            if (launchApkInstaller(apk)) {
+                autoPromptedVersion = readyStagedVersion
+                noteRef?.text = "Confirm update in Android installer"
+            } else {
+                noteRef?.text = "Could not open installer — tap Install to retry"
+            }
         }
     }
 
@@ -79,8 +86,17 @@ internal class UpdateBannerController(
         if (!isSafeToPromptInstall()) return
         if (autoPromptedVersion == ver) return
         if (activity.packageManager.canRequestPackageInstalls()) {
-            autoPromptedVersion = ver
-            launchApkInstaller(apk)
+            if (launchApkInstaller(apk)) {
+                autoPromptedVersion = ver
+            }
+        }
+    }
+
+    private fun openReleaseBrowser(url: String) {
+        if (!UpdateChecker.isAllowedDownloadUrl(url)) return
+        try {
+            activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (_: Exception) {
         }
     }
 
@@ -216,10 +232,7 @@ internal class UpdateBannerController(
             if (updateInProgress) return
             if (!upd.isDirectApk) {
                 if (!autoMode) {
-                    try {
-                        activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(upd.downloadUrl)))
-                    } catch (_: Exception) {
-                    }
+                    openReleaseBrowser(upd.downloadUrl)
                 }
                 return
             }
@@ -302,15 +315,23 @@ internal class UpdateBannerController(
                             btn.visibility = View.VISIBLE
                             btn.setOnClickListener {
                                 if (downloaded.isFile) {
-                                    autoPromptedVersion = upd.version
-                                    launchApkInstaller(downloaded)
+                                    if (launchApkInstaller(downloaded)) {
+                                        autoPromptedVersion = upd.version
+                                        noteTv.text = "Confirm update in Android installer"
+                                    } else {
+                                        noteTv.text = "Could not open installer — opening browser"
+                                        openReleaseBrowser(upd.downloadUrl)
+                                    }
                                 } else {
                                     startInAppUpdate(autoMode = false)
                                 }
                             }
                             if (!autoMode) {
-                                autoPromptedVersion = upd.version
-                                launchApkInstaller(downloaded)
+                                if (launchApkInstaller(downloaded)) {
+                                    autoPromptedVersion = upd.version
+                                } else {
+                                    noteTv.text = "Could not open installer — tap Install or use browser"
+                                }
                             } else {
                                 maybePromptStagedApk()
                             }

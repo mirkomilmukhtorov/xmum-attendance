@@ -325,24 +325,33 @@ class CredentialStore(context: Context) {
         return true
     }
 
-    fun load(): Pair<String, String>? = synchronized(vaultLock) {
-        val vault = readVault()
-        if (vault.active.isEmpty()) return null
-        val rec = vault.accounts[vault.active] ?: return null
-        val plain = decrypt(rec) ?: return null
-        return Pair(vault.active, plain)
+    fun load(): Pair<String, String>? {
+        val snap = synchronized(vaultLock) {
+            val vault = readVault()
+            if (vault.active.isEmpty()) return null
+            val rec = vault.accounts[vault.active] ?: return null
+            Pair(vault.active, rec)
+        }
+        val plain = decrypt(snap.second) ?: return null
+        return Pair(snap.first, plain)
     }
 
     fun listAccounts(): List<String> = synchronized(vaultLock) { readVault().orderedUsernames() }
 
     fun activeUsername(): String = synchronized(vaultLock) { readVault().active }
 
-    fun switchTo(username: String): Pair<String, String>? = synchronized(vaultLock) {
-        val next = switchVaultAccount(readVault(), username) ?: return null
-        val rec = next.accounts[next.active] ?: return null
-        val plain = decrypt(rec) ?: return null
-        writeVault(next)
-        return Pair(next.active, plain)
+    fun switchTo(username: String): Pair<String, String>? {
+        val target = synchronized(vaultLock) {
+            val next = switchVaultAccount(readVault(), username) ?: return null
+            val rec = next.accounts[next.active] ?: return null
+            Pair(next.active, rec)
+        }
+        val plain = decrypt(target.second) ?: return null
+        synchronized(vaultLock) {
+            val next = switchVaultAccount(readVault(), target.first) ?: return null
+            writeVault(next)
+        }
+        return Pair(target.first, plain)
     }
 
     fun removeAccount(username: String): String = synchronized(vaultLock) {
