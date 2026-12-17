@@ -411,4 +411,59 @@ class AttendanceEngineTest {
             tmp.delete()
         }
     }
+
+    @Test
+    fun wave2VaultKeyAliasStatsRoundingAndUpdateTransientErrors() {
+        // CredentialStore vault preserves non-default keyAlias without breaking default records
+        val recDefault = EncryptedAccountRecord("ct1", "iv1")
+        val recRotated = EncryptedAccountRecord("ct2", "iv2", "xmum_att_aes_v1_999")
+        var state = AccountVaultState(active = "", accounts = LinkedHashMap())
+        state = CredentialStore.upsertVaultAccount(state, "CST1", recDefault)
+        state = CredentialStore.upsertVaultAccount(state, "CST2", recRotated)
+        val raw = CredentialStore.serializeVault(state)
+        val parsed = CredentialStore.parseVault(raw, null, null, null)
+        assertEquals("CST2", parsed.active)
+        assertEquals(CredentialStore.DEFAULT_KEY_ALIAS, parsed.accounts["CST1"]?.keyAlias)
+        assertEquals("xmum_att_aes_v1_999", parsed.accounts["CST2"]?.keyAlias)
+        assertTrue(CredentialStore.isPermanentKeyFailure(java.security.InvalidKeyException("bad key")))
+        assertFalse(CredentialStore.isPermanentKeyFailure(RuntimeException("transient")))
+
+        // AttendanceClient bestFinal 1-decimal rounding parity with Python/iOS (proj=30, absent=6.01 -> 80.0 -> 0 skips left)
+        val rec = JSONObject()
+            .put("courseId", "c1")
+            .put("courseCode", "AIT103")
+            .put("courseName", "AI")
+            .put("attendedCount", 10)
+            .put("absentCount", 3)
+            .put("attendedLearningTime", 21.99)
+            .put("absenceHours", 6.01)
+            .put("actualLearningTime", 28.0)
+        val futureCls = ClassSession(
+            arrangeDate = "2026-12-20",
+            courseCode = "AIT103",
+            courseName = "AI",
+            roomName = "A1#201",
+            roomNumber = "201",
+            startClassTime = "10:00",
+            endClassTime = "12:00",
+            settingId = null,
+            attendanceStatus = "",
+            signInStatus = "",
+            courseId = "c1"
+        )
+        val summary = AttendanceClient.computeAttendanceSummary(
+            courseRecords = listOf(rec),
+            semesterClasses = listOf(futureCls),
+            semesterId = "2026/09",
+            nowDateIso = "2026-12-17",
+            nowHHmm = "09:00"
+        )
+        assertEquals("0 skips left", summary.courses[0].skipLabel)
+
+        // UpdateChecker classifies truncated IOException & HTTP 429 as transient, but InterruptedIOException (cancel) as non-transient
+        assertTrue(UpdateChecker.isTransientNetworkError(java.io.IOException("Connection dropped early")))
+        assertTrue(UpdateChecker.isTransientNetworkError(IllegalStateException("Download failed (HTTP 429)")))
+        assertFalse(UpdateChecker.isTransientNetworkError(java.io.InterruptedIOException("Update download cancelled")))
+        assertTrue(UpdateChecker.isTransientNetworkError(java.net.SocketTimeoutException("read timed out")))
+    }
 }

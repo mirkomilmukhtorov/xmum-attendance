@@ -22,7 +22,11 @@ chmod +x "$HOME/.shortcuts/XMUM Attendance"
 
 echo ""
 echo "Running first-time setup (credentials saved locally with chmod 600)..."
-python "$HOME/xmum-attendance/android_checkin.py"
+if [ -r /dev/tty ]; then
+  python "$HOME/xmum-attendance/android_checkin.py" </dev/tty || true
+else
+  python "$HOME/xmum-attendance/android_checkin.py" || true
+fi
 
 echo ""
 echo "Done! Add the Termux:Widget to your Android Home Screen and tap 'XMUM Attendance'."

@@ -334,11 +334,26 @@ def _write_posix_store(p_target: Path, active: str, accounts: Dict[str, str]) ->
     ]
     if len(clean_accounts) > 1:
         lines.append(f"XMUM_ACCOUNTS_JSON={json.dumps(json.dumps(clean_accounts))}")
-    p_target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    payload = "\n".join(lines) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{p_target.name}.", dir=str(p_target.parent))
     try:
-        os.chmod(p_target, 0o600)
+        try:
+            os.chmod(tmp_name, 0o600)
+        except Exception:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        os.replace(tmp_name, p_target)
+        try:
+            os.chmod(p_target, 0o600)
+        except Exception:
+            pass
     except Exception:
-        pass
+        try:
+            os.unlink(tmp_name)
+        except Exception:
+            pass
+        raise
     return p_target
 
 
@@ -375,10 +390,11 @@ def save_credentials(
                 if clean_u not in accts:
                     accts.append(clean_u)
                 legacy = posix_path or default_posix_cred_path()
-                can_unlink_legacy = True
+                unmigrated: Dict[str, str] = {}
+                legacy_active = ""
                 if legacy.is_file():
                     try:
-                        _, legacy_accts = _read_posix_store(legacy)
+                        legacy_active, legacy_accts = _read_posix_store(legacy)
                         for lu, lp in legacy_accts.items():
                             if lu == clean_u:
                                 continue
@@ -386,14 +402,21 @@ def save_credentials(
                                 if lu not in accts:
                                     accts.append(lu)
                             else:
-                                can_unlink_legacy = False
+                                unmigrated[lu] = lp
+                                if lu not in accts:
+                                    accts.append(lu)
                     except Exception:
-                        can_unlink_legacy = False
+                        unmigrated = {"__keep__": "1"}
                 _save_account_index(idx_path, clean_u, accts, platform=plat)
-                if can_unlink_legacy:
+                if not unmigrated:
                     try:
                         if legacy.is_file():
                             legacy.unlink()
+                    except Exception:
+                        pass
+                elif "__keep__" not in unmigrated:
+                    try:
+                        _write_posix_store(legacy, legacy_active or next(iter(unmigrated)), unmigrated)
                     except Exception:
                         pass
                 return Path(f"keychain://{KEYCHAIN_SERVICE}")
@@ -403,7 +426,18 @@ def save_credentials(
     target = posix_path or default_posix_cred_path()
     _, accounts = _read_posix_store(target)
     accounts[clean_u] = clean_p
-    return _write_posix_store(target, clean_u, accounts)
+    saved_path = _write_posix_store(target, clean_u, accounts)
+    if plat == "darwin" and should_use_kc:
+        try:
+            idx_path = _resolve_accounts_path(accounts_path=accounts_path, posix_path=posix_path, platform=plat)
+            idx = _load_account_index(idx_path)
+            accts = idx["accounts"]
+            if clean_u not in accts:
+                accts.append(clean_u)
+            _save_account_index(idx_path, clean_u, accts, platform=plat)
+        except Exception:
+            pass
+    return saved_path
 
 
 def load_credentials(
@@ -430,11 +464,46 @@ def load_credentials(
             return active_u, accounts[active_u]
 
     should_use_kc = (posix_path is None) if use_keychain is None else bool(use_keychain)
+    p_target = posix_path or default_posix_cred_path()
+    posix_active, posix_accounts = _read_posix_store(p_target)
+
     if plat == "darwin" and should_use_kc:
         idx_path = _resolve_accounts_path(accounts_path=accounts_path, posix_path=posix_path, platform=plat)
         idx = _load_account_index(idx_path)
-        candidates = ([idx["active"]] if idx["active"] else []) + [a for a in idx["accounts"] if a != idx["active"]]
+        candidates: list[str] = []
+        for cand in (
+            ([idx["active"]] if idx["active"] else [])
+            + list(idx["accounts"])
+            + ([posix_active] if posix_active else [])
+            + list(posix_accounts.keys())
+        ):
+            if cand and cand not in candidates:
+                candidates.append(cand)
         for acct in candidates:
+            if acct in posix_accounts:
+                pw = posix_accounts[acct]
+                try:
+                    if _keychain_save(acct, pw, run_fn=security_run_fn):
+                        remaining_posix = {u: p for u, p in posix_accounts.items() if u != acct}
+                        for u_other in list(remaining_posix.keys()):
+                            if _keychain_save(u_other, remaining_posix[u_other], run_fn=security_run_fn):
+                                del remaining_posix[u_other]
+                        merged = idx["accounts"] + [u_item for u_item in posix_accounts if u_item not in idx["accounts"]]
+                        _save_account_index(idx_path, idx["active"] or acct, merged, platform=plat)
+                        if not remaining_posix:
+                            try:
+                                if p_target.is_file():
+                                    p_target.unlink()
+                            except Exception:
+                                pass
+                        else:
+                            try:
+                                _write_posix_store(p_target, next(iter(remaining_posix)), remaining_posix)
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+                return acct, pw
             try:
                 ku, kp = _keychain_load(account=acct, run_fn=security_run_fn)
                 if ku and kp:
@@ -450,28 +519,8 @@ def load_credentials(
             except Exception:
                 pass
 
-    p_target = posix_path or default_posix_cred_path()
-    active_u, accounts = _read_posix_store(p_target)
-    if active_u and active_u in accounts:
-        if plat == "darwin" and should_use_kc:
-            try:
-                migrated_ok = True
-                for u_item, p_item in accounts.items():
-                    if not _keychain_save(u_item, p_item, run_fn=security_run_fn):
-                        migrated_ok = False
-                if migrated_ok:
-                    idx_path = _resolve_accounts_path(accounts_path=accounts_path, posix_path=posix_path, platform=plat)
-                    idx = _load_account_index(idx_path)
-                    merged = idx["accounts"] + [u_item for u_item in accounts if u_item not in idx["accounts"]]
-                    _save_account_index(idx_path, active_u, merged, platform=plat)
-                    try:
-                        if p_target.is_file():
-                            p_target.unlink()
-                    except Exception:
-                        pass
-            except Exception:
-                pass
-        return active_u, accounts[active_u]
+    if posix_active and posix_active in posix_accounts:
+        return posix_active, posix_accounts[posix_active]
 
     return "", ""
 
@@ -492,13 +541,27 @@ def list_saved_accounts(
         ordered = ([active_u] if active_u in accounts else []) + [u for u in accounts if u != active_u]
         return ordered
 
+    p_target = posix_path or default_posix_cred_path()
+    posix_active, posix_accounts = _read_posix_store(p_target)
     should_use_kc = (posix_path is None) if use_keychain is None else bool(use_keychain)
     if plat == "darwin" and should_use_kc:
         idx_path = _resolve_accounts_path(accounts_path=accounts_path, posix_path=posix_path, platform=plat)
         idx = _load_account_index(idx_path)
         valid: list[str] = []
-        candidates = ([idx["active"]] if idx["active"] else []) + [a for a in idx["accounts"] if a != idx["active"]]
+        candidates: list[str] = []
+        for cand in (
+            ([idx["active"]] if idx["active"] else [])
+            + list(idx["accounts"])
+            + ([posix_active] if posix_active else [])
+            + list(posix_accounts.keys())
+        ):
+            if cand and cand not in candidates:
+                candidates.append(cand)
         for acct in candidates:
+            if acct in posix_accounts:
+                if acct not in valid:
+                    valid.append(acct)
+                continue
             try:
                 ku, kp = _keychain_load(account=acct, run_fn=security_run_fn)
                 if ku and kp and ku not in valid:
@@ -513,12 +576,9 @@ def list_saved_accounts(
                     _save_account_index(idx_path, ku, valid, platform=plat)
             except Exception:
                 pass
-        if valid:
-            return valid
+        return valid
 
-    p_target = posix_path or default_posix_cred_path()
-    active_u, accounts = _read_posix_store(p_target)
-    return ([active_u] if active_u in accounts else []) + [u for u in accounts if u != active_u]
+    return ([posix_active] if posix_active in posix_accounts else []) + [u for u in posix_accounts if u != posix_active]
 
 
 def switch_saved_account(
@@ -545,7 +605,23 @@ def switch_saved_account(
             return clean_u, accounts[clean_u]
         return "", ""
 
+    p_target = posix_path or default_posix_cred_path()
+    _, posix_accounts = _read_posix_store(p_target)
     should_use_kc = (posix_path is None) if use_keychain is None else bool(use_keychain)
+    if clean_u in posix_accounts:
+        _write_posix_store(p_target, clean_u, posix_accounts)
+        if plat == "darwin" and should_use_kc:
+            try:
+                idx_path = _resolve_accounts_path(accounts_path=accounts_path, posix_path=posix_path, platform=plat)
+                idx = _load_account_index(idx_path)
+                accts = idx["accounts"]
+                if clean_u not in accts:
+                    accts.append(clean_u)
+                _save_account_index(idx_path, clean_u, accts, platform=plat)
+            except Exception:
+                pass
+        return clean_u, posix_accounts[clean_u]
+
     if plat == "darwin" and should_use_kc:
         try:
             ku, kp = _keychain_load(account=clean_u, run_fn=security_run_fn)
@@ -560,11 +636,6 @@ def switch_saved_account(
         except Exception:
             pass
 
-    p_target = posix_path or default_posix_cred_path()
-    _, accounts = _read_posix_store(p_target)
-    if clean_u in accounts:
-        _write_posix_store(p_target, clean_u, accounts)
-        return clean_u, accounts[clean_u]
     return "", ""
 
 
@@ -734,10 +805,14 @@ def load_schedule_cache(
     if not user:
         return None
     target = cache_path or default_schedule_cache_path(platform=platform)
-    if not target.is_file():
-        return None
+    with _SCHEDULE_CACHE_LOCK:
+        if not target.is_file():
+            return None
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8"))
+        except Exception:
+            return None
     try:
-        raw = json.loads(target.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             return None
         acct = (raw.get("accounts") or {}).get(user)

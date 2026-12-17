@@ -843,10 +843,10 @@ class DesktopController:
                 self._wifi_refresh_seq += 1
             self._wifi_cond.notify_all()
 
-    def _wait_wifi_cycle(self, delay: Optional[float]) -> bool:
+    def _wait_wifi_cycle(self, delay: Optional[float], *, since_seq: Optional[int] = None) -> bool:
         """Wait for `delay`s (or indefinitely when delay is None / window hidden) with zero busy polling."""
         with self._wifi_cond:
-            seq = self._wifi_refresh_seq
+            seq = self._wifi_refresh_seq if since_seq is None else since_seq
             if delay is None:
                 while not self._stop_event.is_set() and (not self._window_visible or self._wifi_refresh_seq == seq):
                     self._wifi_cond.wait()
@@ -1309,7 +1309,10 @@ class DesktopController:
 
     def _poll_updates_bg(self) -> bool:
         try:
-            info = self._update_check_fn(current_version=__version__)
+            if self._update_check_fn is check_for_update:
+                info = self._update_check_fn(current_version=__version__, raise_on_error=True)
+            else:
+                info = self._update_check_fn(current_version=__version__)
         except Exception:
             return False
         if not info or self._stop_event.is_set():
@@ -1386,6 +1389,7 @@ class DesktopController:
                 with self._wifi_cond:
                     while not self._stop_event.is_set() and not self._window_visible:
                         self._wifi_cond.wait()
+                    cycle_seq = self._wifi_refresh_seq
                 if self._stop_event.is_set():
                     break
                 try:
@@ -1394,14 +1398,14 @@ class DesktopController:
                     info = {}
                 self._apply_wifi_chip(info)
                 if event_driven:
-                    if self._wait_wifi_cycle(None):
+                    if self._wait_wifi_cycle(None, since_seq=cycle_seq):
                         break
                     # Coalesce rapid multi-key SCDynamicStore bursts during AP roaming
                     if self._stop_event.wait(0.25):
                         break
                 else:
                     delay = _compute_wifi_poll_interval(info)
-                    if self._wait_wifi_cycle(delay):
+                    if self._wait_wifi_cycle(delay, since_seq=cycle_seq):
                         break
         finally:
             if obs is not None:
@@ -2005,6 +2009,7 @@ class DesktopController:
                 return
 
             self._active_req_id += 1
+            self._checkin_in_flight = False
             req_id = self._active_req_id
             cur_session = self._session
             cur_sem = self._semester_id
@@ -2103,19 +2108,46 @@ class DesktopController:
                     if isinstance(fallback_day, dict):
                         classes = list(fallback_day.get("classes") or [])
                         cmeta = self._date_cal_meta(target_iso, classes)
-                        self._view = {
-                            "screen": "schedule",
-                            "activeDay": key,
-                            "dayKey": key,
-                            "dayOffset": delta,
-                            "dateIso": target_iso,
-                            "dateLabel": date_label,
-                            "weekLabel": cmeta["weekLabel"],
-                            "holiday": cmeta["holiday"],
-                            "loading": False,
-                            "offline": True,
-                            "classes": [_serialize_class(c, key, day_offset=delta) for c in classes],
-                        }
+                        if delta == 0:
+                            ser_rows = []
+                            for c in classes:
+                                row = _serialize_class(c, "today", day_offset=0)
+                                row["canCheckin"] = False
+                                if row.get("badge") == "Open":
+                                    row["badge"] = "Offline"
+                                    row["badgeTone"] = "warn"
+                                ser_rows.append(row)
+                            offline_view = {
+                                "screen": "today",
+                                "activeDay": "today",
+                                "dayOffset": 0,
+                                "kind": "offline_cached",
+                                "offline": True,
+                                "headline": "Offline · cached",
+                                "course": None,
+                                "classes": ser_rows,
+                                "dateIso": target_iso,
+                                "dateLabel": date_label,
+                                "weekLabel": cmeta["weekLabel"],
+                                "holiday": cmeta["holiday"],
+                                "username": username,
+                            }
+                            self._last_today = {"raw_classes": classes, "view": offline_view, "classes": classes}
+                            self._view = dict(offline_view)
+                        else:
+                            self._view = {
+                                "screen": "schedule",
+                                "activeDay": key,
+                                "dayKey": key,
+                                "dayOffset": delta,
+                                "dateIso": target_iso,
+                                "dateLabel": date_label,
+                                "weekLabel": cmeta["weekLabel"],
+                                "holiday": cmeta["holiday"],
+                                "loading": False,
+                                "offline": True,
+                                "classes": [_serialize_class(c, key, day_offset=delta) for c in classes],
+                            }
                         self._emit_locked()
                         return
                 self._show_error("Schedule error", str(exc))
@@ -2146,6 +2178,7 @@ class DesktopController:
                 return
 
             self._active_req_id += 1
+            self._checkin_in_flight = False
             req_id = self._active_req_id
             cur_session = self._session
             cur_sem = self._semester_id
@@ -2360,7 +2393,9 @@ class DesktopController:
                     self._emit_locked()
                     restored = True
             if restored:
-                self._start_watcher()
+                is_err = prev is not None and prev.get("screen") == "error"
+                if not (is_err and (prev.get("isAuthError") or prev.get("askPin"))):
+                    self._start_watcher(seed_open=is_err)
                 return {"ok": True}
             u, p = self._refresh_account_cache()
             if u and p:
@@ -2481,6 +2516,15 @@ class DesktopController:
                     res = self._install_move_fn()
                     st = str(res.get("status") or "")
                     with self._cond:
+                        if st == "restarting":
+                            self._auto_restart_seq += 1
+                            if self._staged_update is not None and not self._staged_committed:
+                                try:
+                                    cleanup_staged_update(self._staged_update)
+                                except Exception:
+                                    pass
+                            self._staged_update = None
+                            self._staged_committed = True
                         if self._install_prompt is not None:
                             if st == "restarting":
                                 self._install_prompt["state"] = "restarting"
@@ -2574,6 +2618,7 @@ class DesktopBridgeServer:
 
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = 30.0
 
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return
@@ -2632,10 +2677,11 @@ class DesktopBridgeServer:
                     return
 
                 if parsed.path == "/api/events":
+                    self.close_connection = True
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                     self.send_header("Cache-Control", "no-store")
-                    self.send_header("Connection", "keep-alive")
+                    self.send_header("Connection", "close")
                     self.end_headers()
                     try:
                         state = bridge.controller.get_state()
@@ -2664,14 +2710,17 @@ class DesktopBridgeServer:
             def do_POST(self) -> None:  # noqa: N802
                 parsed = urllib.parse.urlsplit(self.path)
                 if parsed.path != "/api/action":
+                    self.close_connection = True
                     self._send_json(404, {"error": "not_found"})
                     return
                 origin = str(self.headers.get("Origin") or "").strip()
                 expected_origin = f"http://127.0.0.1:{bridge.port}"
                 if origin and origin != expected_origin:
+                    self.close_connection = True
                     self._send_json(403, {"error": "invalid_origin"})
                     return
                 if not self._check_token():
+                    self.close_connection = True
                     self._send_json(403, {"error": "forbidden"})
                     return
                 try:
@@ -2679,6 +2728,7 @@ class DesktopBridgeServer:
                 except ValueError:
                     length = 0
                 if length <= 0 or length > 16384:
+                    self.close_connection = True
                     self._send_json(400, {"error": "invalid_payload_size"})
                     return
                 try:

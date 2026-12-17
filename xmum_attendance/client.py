@@ -277,15 +277,33 @@ class HttpTransport:
             _NoRedirectHandler(),
         )
 
-    def _checkout(self, scheme: str, host: str, port: int) -> Tuple[http.client.HTTPConnection, bool]:
-        key = (scheme, host, port)
-        with self._pool_lock:
-            bucket = self._pool.get(key)
-            if bucket:
-                return bucket.pop(), True
+    def _checkout(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        *,
+        force_new: bool = False,
+    ) -> Tuple[http.client.HTTPConnection, bool]:
+        if not force_new:
+            key = (scheme, host, port)
+            with self._pool_lock:
+                bucket = self._pool.get(key)
+                if bucket:
+                    return bucket.pop(), True
         if scheme == "https":
             return http.client.HTTPSConnection(host, port, timeout=self.timeout, context=self.ctx), False
         return http.client.HTTPConnection(host, port, timeout=self.timeout), False
+
+    def _drain_bucket(self, scheme: str, host: str, port: int) -> None:
+        key = (scheme, host, port)
+        with self._pool_lock:
+            stale = self._pool.pop(key, [])
+        for conn in stale:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def _checkin(self, scheme: str, host: str, port: int, conn: http.client.HTTPConnection) -> None:
         key = (scheme, host, port)
@@ -342,7 +360,7 @@ class HttpTransport:
             send_headers["Content-Length"] = str(len(data))
 
         for attempt in range(2):
-            conn, reused = self._checkout(scheme, host, port)
+            conn, reused = self._checkout(scheme, host, port, force_new=(attempt > 0))
             try:
                 conn.request(method, target, body=data, headers=send_headers)
                 resp = conn.getresponse()
@@ -367,6 +385,7 @@ class HttpTransport:
                 except Exception:
                     pass
                 if reused and attempt == 0:
+                    self._drain_bucket(scheme, host, port)
                     continue
                 raise PortalError(f"Network error: {err}") from err
         raise PortalError("Network error: request failed")
@@ -1219,7 +1238,7 @@ def is_submit_success(res: Optional[Dict[str, Any]]) -> bool:
     meta = res.get("meta") if isinstance(res.get("meta"), dict) else {}
     if meta.get("success") is False or res.get("data") is False:
         return False
-    return meta.get("success") is True or res.get("data") is True or int(meta.get("statusCode") or 0) == 200
+    return meta.get("success") is True or res.get("data") is True or str(meta.get("statusCode") or "").strip() == "200"
 
 
 def submit_attendance(

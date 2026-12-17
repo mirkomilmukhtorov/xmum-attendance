@@ -2,17 +2,24 @@ package com.xmum.attendance
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.InvalidKeyException
 import java.security.KeyStore
+import java.security.UnrecoverableKeyException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-data class EncryptedAccountRecord(val ct: String, val iv: String)
+data class EncryptedAccountRecord(
+    val ct: String,
+    val iv: String,
+    val keyAlias: String = CredentialStore.DEFAULT_KEY_ALIAS
+)
 
 data class AccountVaultState(
     val active: String,
@@ -39,12 +46,30 @@ class CredentialStore(context: Context) {
 
     companion object {
         private const val PREFS_NAME = "xmum_att_secure_creds"
-        private const val KEY_ALIAS = "xmum_att_aes_v1"
+        internal const val DEFAULT_KEY_ALIAS = "xmum_att_aes_v1"
+        private const val KEY_ALIAS = DEFAULT_KEY_ALIAS
         private const val KEY_USER = "user"
         private const val KEY_PASS_CT = "pass_ct"
         private const val KEY_PASS_IV = "pass_iv"
         private const val KEY_VAULT_JSON = "accounts_vault_v1"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
+        private val vaultLock = Any()
+
+        internal fun isPermanentKeyFailure(t: Throwable): Boolean {
+            var cur: Throwable? = t
+            var depth = 0
+            while (cur != null && depth < 8) {
+                if (cur is KeyPermanentlyInvalidatedException ||
+                    cur is UnrecoverableKeyException ||
+                    cur is InvalidKeyException
+                ) {
+                    return true
+                }
+                cur = cur.cause
+                depth++
+            }
+            return false
+        }
 
         fun parseVault(
             vaultJson: String?,
@@ -69,8 +94,9 @@ class CredentialStore(context: Context) {
                                 val rec = map.optJSONObject(u) ?: continue
                                 val ct = rec.optStr("ct")
                                 val iv = rec.optStr("iv")
+                                val ka = rec.optStr("ka").ifBlank { DEFAULT_KEY_ALIAS }
                                 if (ct.isNotEmpty() && iv.isNotEmpty()) {
-                                    accounts[u] = EncryptedAccountRecord(ct, iv)
+                                    accounts[u] = EncryptedAccountRecord(ct, iv, ka)
                                 }
                             }
                         }
@@ -82,8 +108,9 @@ class CredentialStore(context: Context) {
                             val rec = map.optJSONObject(rawKey) ?: continue
                             val ct = rec.optStr("ct")
                             val iv = rec.optStr("iv")
+                            val ka = rec.optStr("ka").ifBlank { DEFAULT_KEY_ALIAS }
                             if (ct.isNotEmpty() && iv.isNotEmpty()) {
-                                accounts[u] = EncryptedAccountRecord(ct, iv)
+                                accounts[u] = EncryptedAccountRecord(ct, iv, ka)
                             }
                         }
                     }
@@ -110,12 +137,13 @@ class CredentialStore(context: Context) {
             val map = JSONObject()
             for ((u, rec) in state.accounts) {
                 order.put(u)
-                map.put(
-                    u,
-                    JSONObject()
-                        .put("ct", rec.ct)
-                        .put("iv", rec.iv)
-                )
+                val entry = JSONObject()
+                    .put("ct", rec.ct)
+                    .put("iv", rec.iv)
+                if (rec.keyAlias.isNotBlank() && rec.keyAlias != DEFAULT_KEY_ALIAS) {
+                    entry.put("ka", rec.keyAlias)
+                }
+                map.put(u, entry)
             }
             root.put("order", order)
             root.put("accounts", map)
@@ -163,13 +191,13 @@ class CredentialStore(context: Context) {
         }
     }
 
-    private fun getOrCreateKey(): SecretKey {
+    private fun getOrCreateKey(alias: String = KEY_ALIAS): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
+        val existing = ks.getKey(alias, null) as? SecretKey
         if (existing != null) return existing
         val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
         val spec = KeyGenParameterSpec.Builder(
-            KEY_ALIAS,
+            alias,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
         )
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -199,10 +227,14 @@ class CredentialStore(context: Context) {
         } else {
             val activeRec = state.accounts[state.active]
             editor.putString(KEY_VAULT_JSON, serializeVault(state))
-            if (activeRec != null) {
+            if (activeRec != null && activeRec.keyAlias == DEFAULT_KEY_ALIAS) {
                 editor.putString(KEY_USER, state.active)
                     .putString(KEY_PASS_CT, activeRec.ct)
                     .putString(KEY_PASS_IV, activeRec.iv)
+            } else {
+                editor.remove(KEY_USER)
+                    .remove(KEY_PASS_CT)
+                    .remove(KEY_PASS_IV)
             }
         }
         editor.apply()
@@ -210,9 +242,10 @@ class CredentialStore(context: Context) {
 
     private fun decrypt(rec: EncryptedAccountRecord): String? {
         return try {
+            val alias = rec.keyAlias.ifBlank { DEFAULT_KEY_ALIAS }
             val cipher = Cipher.getInstance(TRANSFORMATION)
             val spec = GCMParameterSpec(128, Base64.decode(rec.iv, Base64.NO_WRAP))
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), spec)
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(alias), spec)
             val plain = cipher.doFinal(Base64.decode(rec.ct, Base64.NO_WRAP)).toString(Charsets.UTF_8)
             plain.ifEmpty { null }
         } catch (_: Exception) {
@@ -220,40 +253,77 @@ class CredentialStore(context: Context) {
         }
     }
 
-    private fun recreateKey(): SecretKey {
+    private fun recreateKey(alias: String = KEY_ALIAS): SecretKey {
         try {
             val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-            if (ks.containsAlias(KEY_ALIAS)) ks.deleteEntry(KEY_ALIAS)
+            if (ks.containsAlias(alias)) ks.deleteEntry(alias)
         } catch (_: Exception) {
         }
-        return getOrCreateKey()
+        return getOrCreateKey(alias)
     }
 
-    fun save(username: String, password: String): Boolean {
+    fun save(username: String, password: String): Boolean = synchronized(vaultLock) {
         val cleanUser = username.trim().uppercase()
         if (cleanUser.isEmpty() || password.isEmpty()) return false
-        fun encryptWith(key: SecretKey): EncryptedAccountRecord {
+        fun encryptWith(key: SecretKey, alias: String): EncryptedAccountRecord {
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.ENCRYPT_MODE, key)
             val ct = Base64.encodeToString(cipher.doFinal(password.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
             val iv = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
-            return EncryptedAccountRecord(ct = ct, iv = iv)
+            return EncryptedAccountRecord(ct = ct, iv = iv, keyAlias = alias)
         }
+
+        val currentVault = readVault()
+        var rotatedDefaultKey = false
         val rec = try {
-            encryptWith(getOrCreateKey())
-        } catch (_: Exception) {
-            try {
-                encryptWith(recreateKey())
-            } catch (_: Exception) {
-                return false
+            encryptWith(getOrCreateKey(KEY_ALIAS), KEY_ALIAS)
+        } catch (firstErr: Exception) {
+            if (!isPermanentKeyFailure(firstErr)) {
+                try {
+                    encryptWith(getOrCreateKey(KEY_ALIAS), KEY_ALIAS)
+                } catch (_: Exception) {
+                    null
+                }
+            } else {
+                null
+            } ?: run {
+                val otherUsesDefaultAndWorks = currentVault.accounts.any { (u, r) ->
+                    u != cleanUser && r.keyAlias == DEFAULT_KEY_ALIAS && decrypt(r) != null
+                }
+                if (otherUsesDefaultAndWorks) {
+                    val freshAlias = "${KEY_ALIAS}_${System.currentTimeMillis()}"
+                    try {
+                        encryptWith(getOrCreateKey(freshAlias), freshAlias)
+                    } catch (_: Exception) {
+                        return false
+                    }
+                } else {
+                    try {
+                        rotatedDefaultKey = true
+                        encryptWith(recreateKey(KEY_ALIAS), KEY_ALIAS)
+                    } catch (_: Exception) {
+                        return false
+                    }
+                }
             }
         }
-        val next = upsertVaultAccount(readVault(), cleanUser, rec)
+        val baseVault = if (rotatedDefaultKey) {
+            val surviving = LinkedHashMap<String, EncryptedAccountRecord>()
+            for ((u, r) in currentVault.accounts) {
+                if (u != cleanUser && r.keyAlias != DEFAULT_KEY_ALIAS && decrypt(r) != null) {
+                    surviving[u] = r
+                }
+            }
+            AccountVaultState(active = currentVault.active, accounts = surviving)
+        } else {
+            currentVault
+        }
+        val next = upsertVaultAccount(baseVault, cleanUser, rec)
         writeVault(next)
         return true
     }
 
-    fun load(): Pair<String, String>? {
+    fun load(): Pair<String, String>? = synchronized(vaultLock) {
         val vault = readVault()
         if (vault.active.isEmpty()) return null
         val rec = vault.accounts[vault.active] ?: return null
@@ -261,11 +331,11 @@ class CredentialStore(context: Context) {
         return Pair(vault.active, plain)
     }
 
-    fun listAccounts(): List<String> = readVault().orderedUsernames()
+    fun listAccounts(): List<String> = synchronized(vaultLock) { readVault().orderedUsernames() }
 
-    fun activeUsername(): String = readVault().active
+    fun activeUsername(): String = synchronized(vaultLock) { readVault().active }
 
-    fun switchTo(username: String): Pair<String, String>? {
+    fun switchTo(username: String): Pair<String, String>? = synchronized(vaultLock) {
         val next = switchVaultAccount(readVault(), username) ?: return null
         val rec = next.accounts[next.active] ?: return null
         val plain = decrypt(rec) ?: return null
@@ -273,13 +343,13 @@ class CredentialStore(context: Context) {
         return Pair(next.active, plain)
     }
 
-    fun removeAccount(username: String): String {
+    fun removeAccount(username: String): String = synchronized(vaultLock) {
         val next = removeVaultAccount(readVault(), username)
         writeVault(next)
         return next.active
     }
 
-    fun clear() {
+    fun clear() = synchronized(vaultLock) {
         prefs.edit().clear().apply()
     }
 }

@@ -15,11 +15,13 @@ The generated Shortcut is completely self-installing (no second setup Shortcut n
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import plistlib
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -155,9 +157,9 @@ def build_shortcut_dict(
         _dict_text_item("shortcutNotifies", _text_token_string("1")),
     ]
 
-    encoded_script = script_name.replace(" ", "%20")
+    encoded_script = urllib.parse.quote(script_name, safe="")
     bootstrap_js = (
-        f'const url = "{RAW_SCRIPT_URL}";\n'
+        f"const url = {json.dumps(RAW_SCRIPT_URL)};\n"
         "let fm;\n"
         "try {\n"
         "  fm = FileManager.iCloud();\n"
@@ -165,7 +167,7 @@ def build_shortcut_dict(
         "} catch {\n"
         "  fm = FileManager.local();\n"
         "}\n"
-        f'const target = fm.joinPath(fm.documentsDirectory(), "{script_name}.js");\n'
+        f"const target = fm.joinPath(fm.documentsDirectory(), {json.dumps(f'{script_name}.js')});\n"
         "let installedNow = false;\n"
         "if (!fm.fileExists(target)) {\n"
         "  try {\n"
@@ -521,7 +523,7 @@ def build_setup_shortcut_dict(
 ) -> Dict[str, Any]:
     """Return a 1-tap Apple Shortcut that installs XMUM Attendance.js, saves Keychain login, and opens the check-in Shortcut."""
     inline_js = (
-        f'const url = "{script_url}";\n'
+        f"const url = {json.dumps(script_url)};\n"
         "const req = new Request(url);\n"
         "req.timeoutInterval = 15;\n"
         "const code = await req.loadString();\n"
@@ -535,7 +537,7 @@ def build_setup_shortcut_dict(
         "} catch {\n"
         "  fm = FileManager.local();\n"
         "}\n"
-        f'const target = fm.joinPath(fm.documentsDirectory(), "{script_name}.js");\n'
+        f"const target = fm.joinPath(fm.documentsDirectory(), {json.dumps(f'{script_name}.js')});\n"
         "fm.writeString(target, code);\n"
         'if (!Keychain.contains("xmum_att_user") || !Keychain.contains("xmum_att_pass")) {\n'
         "  const a = new Alert();\n"
@@ -554,7 +556,7 @@ def build_setup_shortcut_dict(
         "    }\n"
         "  }\n"
         "}\n"
-        f'Safari.open("{checkin_shortcut_url}");\n'
+        f"Safari.open({json.dumps(checkin_shortcut_url)});\n"
         "Script.complete();\n"
     )
     return {

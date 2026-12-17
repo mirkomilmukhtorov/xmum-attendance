@@ -1687,7 +1687,7 @@ def _connect_macos_enterprise(
                 return {
                     "connected": False,
                     "on_campus": False,
-                    "auth_failed": True,
+                    "auth_failed": not used_open,
                     "reason": "associate_failed",
                     "ssid": best["ssid"],
                     "error": err_desc or f"Could not authenticate to {best['ssid']}",
@@ -1708,7 +1708,7 @@ def _connect_macos_enterprise(
                 actual_bssid = normalize_bssid_str(_nsstr(msg_obj(iface, sel_bssid)))
                 actual_ssid = _nsstr(msg_obj(iface, sel_ssid)) or best["ssid"]
                 srun_ok = False
-                if used_open:
+                if used_open and not skip_srun:
                     srun_fn = srun_login_fn or ensure_srun_portal_login
                     cur_ip = (iface_ip_fn() or "") if iface_ip_fn is not None else ""
                     srun_res = srun_fn(user_str, pass_str, ip=cur_ip, force_reauth=bool(forget_first))
@@ -2086,6 +2086,8 @@ def ensure_campus_wifi(
                         run_fn=run_fn,
                         srun_login_fn=active_srun_fn,
                     )
+                if isinstance(t_res, dict) and t_res.get("auth_failed"):
+                    return dict(t_res)
                 if isinstance(t_res, dict) and t_res.get("on_campus"):
                     res_t = dict(t_res)
                     res_t.setdefault("switched", True)
@@ -2135,6 +2137,15 @@ def ensure_campus_wifi(
                         res["forgotten"] = forgotten_profiles
                     if is_open_campus_ssid(target_ssid):
                         s_res = _maybe_ensure_srun(target_ssid, force_srun=bool(forget_and_reauth), ip_hint=iface_fn() or "")
+                        if isinstance(s_res, dict) and s_res.get("auth_failed"):
+                            return {
+                                "switched": False,
+                                "on_campus": False,
+                                "auth_failed": True,
+                                "reason": "srun_auth_failed",
+                                "ssid": target_ssid,
+                                "error": s_res.get("error") or f"Portal rejected login on {target_ssid}",
+                            }
                         if isinstance(s_res, dict) and s_res.get("ok"):
                             res["srun_authenticated"] = True
                     return res
@@ -2351,7 +2362,17 @@ def ensure_campus_wifi(
                         res_t["reauthenticated"] = True
                         res_t["forgotten"] = forgotten_profiles
                     if is_open_campus_ssid(str(res_t.get("ssid") or target_ssid)):
-                        s_res = _maybe_ensure_srun(str(res_t.get("ssid") or target_ssid), force_srun=bool(forget_and_reauth))
+                        cur_ssid_t = str(res_t.get("ssid") or target_ssid)
+                        s_res = _maybe_ensure_srun(cur_ssid_t, force_srun=bool(forget_and_reauth))
+                        if isinstance(s_res, dict) and s_res.get("auth_failed"):
+                            return {
+                                "switched": False,
+                                "on_campus": False,
+                                "auth_failed": True,
+                                "reason": "srun_auth_failed",
+                                "ssid": cur_ssid_t,
+                                "error": s_res.get("error") or f"Portal rejected login on {cur_ssid_t}",
+                            }
                         if isinstance(s_res, dict) and s_res.get("ok"):
                             res_t["srun_authenticated"] = True
                     return res_t
@@ -2469,6 +2490,15 @@ def ensure_campus_wifi(
                                 res_fb["forgotten"] = forgotten_profiles
                             if is_open_campus_ssid(target_ssid):
                                 s_res = _maybe_ensure_srun(target_ssid, force_srun=False)
+                                if isinstance(s_res, dict) and s_res.get("auth_failed"):
+                                    return {
+                                        "switched": False,
+                                        "on_campus": False,
+                                        "auth_failed": True,
+                                        "reason": "srun_auth_failed",
+                                        "ssid": target_ssid,
+                                        "error": s_res.get("error") or f"Portal rejected login on {target_ssid}",
+                                    }
                                 if isinstance(s_res, dict) and s_res.get("ok"):
                                     res_fb["srun_authenticated"] = True
                             return res_fb

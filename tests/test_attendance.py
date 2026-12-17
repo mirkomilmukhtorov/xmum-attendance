@@ -3045,7 +3045,14 @@ const expectedRsa = process.argv[2];
                 srv.server_close()
 
             # Self-updater: rejects untrusted host, rejects corrupt body, throttles 24h, updates atomically
-            good_payload = "#!/usr/bin/env python3\nAPP_VERSION = '1.7.0'\ndef encrypt_cas_password(p): return p\ndef main(): return 0\n" + ("#x\n" * 1500)
+            good_payload = (
+                "#!/usr/bin/env python3\n"
+                "APP_VERSION = '1.7.0'\n"
+                "def encrypt_cas_password(p): return p\n"
+                "def main(): return 0\n"
+                + ("#x\n" * 1500)
+                + 'if __name__ == "__main__":\n    main()\n'
+            )
 
             bad_host = amod.check_and_apply_self_update(
                 current_version="1.6.6",
@@ -6294,6 +6301,469 @@ const mod = require({json.dumps(str(ios_script))});
 """
             proc = subprocess.run(["node", "-e", node_code], capture_output=True, text=True, check=False)
             self.assertEqual(proc.returncode, 0, f"iOS false-positive test failed:\n{proc.stderr}\n{proc.stdout}")
+
+    def test_wave2_bug_hunt_regressions(self):
+        import argparse
+        import hashlib
+        import http.client
+        import importlib.util
+        import socket
+        from server.ap_registry_server import _SlidingWindowLimiter
+        from xmum_attendance.cas_rsa import encrypt_cas_password as py_rsa
+        from xmum_attendance.client import HttpTransport, is_submit_success
+        from xmum_attendance.credentials import (
+            list_saved_accounts,
+            load_credentials,
+            save_credentials,
+            switch_saved_account,
+        )
+        from xmum_attendance.desktop_bridge import DesktopBridgeServer, DesktopController
+        from xmum_attendance.notifier import _escape_ps_single, send_notification
+        from xmum_attendance.srun import ensure_srun_portal_login, srun_login
+        from xmum_attendance.updater import check_for_update, commit_staged_update
+        from xmum_attendance.wifi import ensure_campus_wifi
+
+        repo_root = Path(__file__).resolve().parent.parent
+
+        # 1. Non-ASCII CAS RSA password no longer raises ValueError & matches Android Termux script
+        enc_non_ascii = py_rsa("密码test123")
+        self.assertTrue(len(enc_non_ascii) >= 256)
+        self.assertEqual(py_rsa("   "), "")
+
+        android_path = repo_root / "mobile" / "android" / "android_checkin.py"
+        aspec = importlib.util.spec_from_file_location("xmum_android_w2", android_path)
+        amod = importlib.util.module_from_spec(aspec)
+        aspec.loader.exec_module(amod)
+        self.assertEqual(amod.encrypt_cas_password("密码test123"), enc_non_ascii)
+        self.assertEqual(amod.encrypt_cas_password("   "), "")
+
+        # 2. Windows notifier neutralizes Unicode curly quotes via Base64 UTF-8 (no command injection)
+        self.assertNotIn("\u2019", _escape_ps_single("Women\u2019s; calc.exe"))
+        win_cmds = []
+        self.assertTrue(
+            send_notification(
+                "XMUM",
+                "Women\u2019s Studies; Start-Process calc #",
+                platform="win32",
+                run_fn=lambda c: (win_cmds.append(c) or 0),
+            )
+        )
+        ps_body = win_cmds[0][-1]
+        self.assertIn("FromBase64String", ps_body)
+        self.assertNotIn("Start-Process calc", ps_body)
+
+        # 3. HttpTransport retries on a fresh socket even when 2 stale sockets sit in the pool
+        transport = HttpTransport(timeout=2.0)
+
+        class _DeadConn:
+            def __init__(self):
+                self.closed = False
+
+            def request(self, *a, **kw):
+                raise http.client.RemoteDisconnected("stale")
+
+            def close(self):
+                self.closed = True
+
+        class _FreshResp:
+            status = 200
+            will_close = False
+            msg = http.client.HTTPMessage()
+
+            def read(self):
+                return b'{"ok":true}'
+
+            def getheaders(self):
+                return [("Content-Type", "application/json")]
+
+        class _FreshConn:
+            def __init__(self, *a, **kw):
+                self.used = False
+
+            def request(self, *a, **kw):
+                self.used = True
+
+            def getresponse(self):
+                return _FreshResp()
+
+            def close(self):
+                pass
+
+        d1, d2 = _DeadConn(), _DeadConn()
+        transport._pool[("https", "acad.xmu.edu.my", 443)] = [d1, d2]
+        with mock.patch("xmum_attendance.client.http.client.HTTPSConnection", _FreshConn):
+            st, _, raw = transport.request("https://acad.xmu.edu.my/ping")
+        self.assertEqual(st, 200)
+        self.assertEqual(raw, b'{"ok":true}')
+        self.assertTrue(d1.closed and d2.closed)
+
+        # 4. is_submit_success handles non-numeric statusCode without ValueError
+        self.assertFalse(is_submit_success({"meta": {"statusCode": "FAIL"}, "data": None}))
+        self.assertTrue(is_submit_success({"meta": {"statusCode": "200"}}))
+
+        # 5. srun_login detects ip_already_online_error even when error=='ok', and ensure_srun_portal_login recovers
+        calls_srun = []
+
+        def fake_srun_get(url, _timeout):
+            calls_srun.append(url)
+            if "rad_user_info" in url:
+                return 'cb({"error":"not_online_error","online_ip":"10.72.1.5"})'
+            if "get_challenge" in url:
+                return 'cb({"challenge":"tok123","client_ip":"10.72.1.5"})'
+            if "action=logout" in url:
+                return 'cb({"error":"ok","res":"ok"})'
+            if "action=login" in url:
+                login_n = sum(1 for u in calls_srun if "action=login" in u)
+                if login_n == 1:
+                    return 'cb({"error":"ok","res":"ok","suc_msg":"ip_already_online_error","ecode":0})'
+                return 'cb({"error":"ok","res":"ok","suc_msg":"login_ok","client_ip":"10.72.1.5"})'
+            return 'cb({})'
+
+        bad_direct = srun_login(
+            "CST2309001",
+            "pw",
+            ip="10.72.1.5",
+            get_fn=lambda u, t: 'cb({"challenge":"c","client_ip":"10.72.1.5"})'
+            if "get_challenge" in u
+            else 'cb({"error":"ok","res":"ok","suc_msg":"ip_already_online_error"})',
+        )
+        self.assertFalse(bad_direct["ok"])
+        self.assertTrue(bad_direct["already_online_conflict"])
+
+        srun_rec = ensure_srun_portal_login(
+            "CST2309001",
+            "pw",
+            ip="10.72.1.5",
+            get_fn=fake_srun_get,
+            sleep_fn=lambda _: None,
+        )
+        self.assertTrue(srun_rec["ok"])
+        self.assertTrue(srun_rec["reauthenticated"])
+
+        # 6. macOS Keychain fallback split-brain: saving CST2 when Keychain fails updates active account
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            env_f = td_p / "creds.env"
+            idx_f = td_p / "accounts.json"
+            kc_store = {}
+            kc_fail_writes = [False]
+
+            def fake_sec(cmd, **_kw):
+                if "add-generic-password" in cmd:
+                    if kc_fail_writes[0]:
+                        return 1, "", "locked"
+                    acct = cmd[cmd.index("-a") + 1]
+                    pw = cmd[cmd.index("-w") + 1]
+                    kc_store[acct] = pw
+                    return 0, "", ""
+                if "find-generic-password" in cmd:
+                    if "-a" in cmd:
+                        acct = cmd[cmd.index("-a") + 1]
+                        if acct in kc_store:
+                            return 0, kc_store[acct], ""
+                        return 44, "", "not found"
+                    return 44, "", "not found"
+                return 0, "", ""
+
+            save_credentials("CST1", "pw1", platform="darwin", posix_path=env_f, accounts_path=idx_f, use_keychain=True, security_run_fn=fake_sec)
+            kc_fail_writes[0] = True
+            save_credentials("CST2", "pw2", platform="darwin", posix_path=env_f, accounts_path=idx_f, use_keychain=True, security_run_fn=fake_sec)
+            self.assertEqual(
+                load_credentials(env={}, platform="darwin", posix_path=env_f, accounts_path=idx_f, use_keychain=True, security_run_fn=fake_sec),
+                ("CST2", "pw2"),
+            )
+            self.assertEqual(
+                list_saved_accounts(platform="darwin", posix_path=env_f, accounts_path=idx_f, use_keychain=True, security_run_fn=fake_sec),
+                ["CST2", "CST1"],
+            )
+            self.assertEqual(
+                switch_saved_account("CST1", platform="darwin", posix_path=env_f, accounts_path=idx_f, use_keychain=True, security_run_fn=fake_sec),
+                ("CST1", "pw1"),
+            )
+            self.assertEqual(
+                load_credentials(env={}, platform="darwin", posix_path=env_f, accounts_path=idx_f, use_keychain=True, security_run_fn=fake_sec),
+                ("CST1", "pw1"),
+            )
+            if os.name == "posix":
+                self.assertEqual(os.stat(env_f).st_mode & 0o777, 0o600)
+
+        # 7. check_for_update(raise_on_error=True) propagates errors so startup 30s retry actually runs
+        with self.assertRaises(RuntimeError):
+            check_for_update("1.9.14", fetch_fn=lambda *a: (503, b"unavailable"), raise_on_error=True)
+
+        # 8. DesktopController: _checkin_in_flight clears on day nav, offline Today stays sanitized,
+        #    cancel_account_switch respects isAuthError, install_to_apps clears staged update, SSE closes cleanly
+        watcher_starts = []
+
+        class _TrackWatcher:
+            def __init__(self, *a, **kw):
+                self.notified_keys = set()
+
+            def start(self):
+                watcher_starts.append(len(self.notified_keys))
+
+            def stop(self):
+                pass
+
+        args = argparse.Namespace(reset=False, no_ap_sync=True, no_wifi_refresh=True, no_wifi_switch=True, status=False, code="", ap_hud=False)
+        ctrl = DesktopController(
+            args,
+            load_creds_fn=lambda: ("CST2309001", "pw1"),
+            list_accounts_fn=lambda: ["CST2309001"],
+            fetch_date_fn=lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("offline")),
+            load_prefs_fn=lambda: {"refresh_wifi": True, "auto_checkin_ap": False},
+            save_prefs_fn=lambda _p: None,
+            load_schedule_cache_fn=lambda _u: None,
+            save_schedule_cache_fn=lambda _u, _s: None,
+            clear_schedule_cache_fn=lambda _u=None: None,
+            install_prompt_fn=lambda: {"kind": "macos_move_apps", "state": "ready"},
+            install_move_fn=lambda: {"status": "restarting", "message": "Moved"},
+            watcher_cls=_TrackWatcher,
+            enable_background_threads=False,
+        )
+        # Check-in interrupted by uncached schedule load must clear _checkin_in_flight
+        ctrl._checkin_in_flight = True
+        ctrl.load_schedule_day("tomorrow", force_refresh=True)
+        self.assertFalse(ctrl._checkin_in_flight)
+
+        # Offline fallback on Today refresh renders screen='today' with canCheckin=False
+        today_iso = __import__("xmum_attendance.client", fromlist=["get_kl_now"]).get_kl_now()[0]
+        ctrl._schedule_cache[today_iso] = {
+            "date_iso": today_iso,
+            "classes": [{"courseCode": "CST101", "courseName": "Alg", "startClassTime": "00:01", "endClassTime": "23:59", "settingId": "s1", "attendanceStatus": "0"}],
+        }
+        ctrl.load_schedule_day("today", force_refresh=True)
+        deadline = time.time() + 2.0
+        while time.time() < deadline and ctrl.get_state()["view"].get("kind") != "offline_cached":
+            time.sleep(0.02)
+        v_off = ctrl.get_state()["view"]
+        self.assertEqual(v_off["screen"], "today")
+        self.assertEqual(v_off["kind"], "offline_cached")
+        self.assertFalse(v_off["classes"][0]["canCheckin"])
+        self.assertEqual(v_off["classes"][0]["badge"], "Offline")
+
+        # cancel_account_switch from isAuthError does NOT start watcher
+        ctrl._show_error("Password rejected", "Wrong pw", is_auth_error=True, auth_user="CST2309001")
+        watcher_starts.clear()
+        ctrl.handle_action({"action": "switch_account_open", "prefillUser": "CST2309001", "focusPassword": True})
+        ctrl.handle_action({"action": "cancel_account_switch"})
+        self.assertEqual(watcher_starts, [])
+
+        # install_to_apps clears _staged_update so shutdown() does not double-commit
+        ctrl._staged_update = {"status": "staged", "mode": "macos_app", "tmp_dir": "/nonexistent-w2-test"}
+        ctrl._staged_committed = False
+        ctrl.handle_action({"action": "install_to_apps"})
+        deadline = time.time() + 2.0
+        while time.time() < deadline and ctrl._staged_update is not None:
+            time.sleep(0.02)
+        self.assertIsNone(ctrl._staged_update)
+        self.assertTrue(ctrl._staged_committed)
+
+        # SSE /api/events sends Connection: close and cleanly reaches EOF on stop()
+        srv = DesktopBridgeServer(ctrl)
+        srv.start()
+        try:
+            sock = socket.create_connection(("127.0.0.1", srv.port), timeout=3.0)
+            try:
+                req_raw = (
+                    f"GET /api/events?token={srv.token} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{srv.port}\r\n\r\n"
+                ).encode("ascii")
+                sock.sendall(req_raw)
+                chunk1 = sock.recv(4096)
+                self.assertIn(b"text/event-stream", chunk1)
+                self.assertIn(b"Connection: close", chunk1)
+                ctrl.shutdown()
+                # Must receive EOF promptly instead of hanging forever
+                eof_seen = False
+                end_t = time.time() + 2.5
+                while time.time() < end_t:
+                    data = sock.recv(4096)
+                    if not data:
+                        eof_seen = True
+                        break
+                self.assertTrue(eof_seen, "SSE socket did not close after shutdown()")
+            finally:
+                sock.close()
+        finally:
+            srv.stop()
+
+        # 9. Windows updater .bat preserves '!' and '%' characters in paths safely
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            weird_dir = td_p / "Bob!100%"
+            weird_dir.mkdir()
+            exe_p = weird_dir / "XMUM-Attendance-Windows.exe"
+            staged_p = weird_dir / "XMUM-Attendance-Windows.exe.new"
+            exe_p.write_bytes(b"MZ" + b"\x00" * 64)
+            staged_p.write_bytes(b"MZ" + b"\x00" * 64)
+            with mock.patch("xmum_attendance.updater.subprocess.Popen"):
+                commit_staged_update(
+                    {"status": "staged", "mode": "windows_exe", "exe_path": str(exe_p), "staged_exe": str(staged_p)},
+                    relaunch=True,
+                )
+            bat = (weird_dir / "_xmum_update.bat").read_text(encoding="utf-8")
+            self.assertIn("setlocal disabledelayedexpansion", bat)
+            self.assertIn("Bob!100%%", bat)
+            self.assertIn('move /Y "!SRC!" "!DST!"', bat)
+            self.assertIn('start "" "!DST!"', bat)
+
+        # 10. wifi.py propagates auth_failed from targeted connect without falling through to power-cycle
+        mac_cmds_auth = []
+
+        def fake_mac_run_auth(cmd):
+            mac_cmds_auth.append(cmd)
+            if cmd == ["networksetup", "-listallhardwareports"]:
+                return 0, "Hardware Port: Wi-Fi\nDevice: en0\n", ""
+            if cmd == ["networksetup", "-listpreferredwirelessnetworks", "en0"]:
+                return 0, "Preferred networks on en0:\n\tStudent\n", ""
+            return 0, "", ""
+
+        res_auth = ensure_campus_wifi(
+            lookup_fn=lambda _: "10.68.102.2",
+            run_fn=fake_mac_run_auth,
+            sleep_fn=lambda _: None,
+            platform="darwin",
+            force_refresh=True,
+            target_bssids=["aa:bb:cc:dd:ee:11"],
+            wifi_username="CST2309001",
+            wifi_password="wrong",
+            targeted_connect_fn=lambda **kw: {"on_campus": False, "auth_failed": True, "reason": "srun_auth_failed", "error": "Wrong password"},
+        )
+        self.assertTrue(res_auth.get("auth_failed"))
+        self.assertNotIn(["networksetup", "-setairportpower", "en0", "off"], mac_cmds_auth)
+
+        # 11. _SlidingWindowLimiter caps memory strictly at MAX_KEYS under active IP burst
+        lim = _SlidingWindowLimiter()
+        for i in range(4300):
+            self.assertTrue(lim.allow(f"10.0.{i // 256}.{i % 256}", "GET", 10))
+        self.assertLessEqual(len(lim._hits), lim.MAX_KEYS)
+
+        # 12. android_checkin.py rejects truncated scripts, checks SHA-256 digest, and doesn't throttle on network error
+        trunc_src = android_path.read_text(encoding="utf-8")[:24000]
+        self.assertFalse(amod.is_valid_android_script_payload(trunc_src))
+        self.assertTrue(amod.is_valid_android_script_payload(android_path.read_text(encoding="utf-8")))
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "state.json"
+            scr = Path(td) / "android_checkin.py"
+            scr.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            # Network error must NOT persist lastUpdateCheckAt
+            err_res = amod.check_and_apply_self_update(
+                current_version="1.0.0",
+                force=False,
+                state_path=sp,
+                script_path=scr,
+                fetch_release_fn=lambda _u, _t: (503, b"err"),
+                now_fn=lambda: 5000.0,
+            )
+            self.assertEqual(err_res["reason"], "http_503")
+            # Next call immediately afterwards must NOT be throttled
+            good_src = android_path.read_text(encoding="utf-8")
+            bad_sha = amod.check_and_apply_self_update(
+                current_version="1.0.0",
+                force=False,
+                state_path=sp,
+                script_path=scr,
+                fetch_release_fn=lambda _u, _t: (
+                    200,
+                    json.dumps(
+                        {
+                            "tag_name": "v9.9.9",
+                            "assets": [
+                                {
+                                    "name": "android_checkin.py",
+                                    "browser_download_url": "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/download/v9.9.9/android_checkin.py",
+                                    "digest": "sha256:" + ("0" * 64),
+                                }
+                            ],
+                        }
+                    ).encode(),
+                ),
+                download_fn=lambda _u, _t: good_src,
+                now_fn=lambda: 5010.0,
+            )
+            self.assertEqual(bad_sha["reason"], "checksum_mismatch")
+            good_sha = hashlib.sha256(good_src.encode("utf-8")).hexdigest()
+            ok_sha = amod.check_and_apply_self_update(
+                current_version="1.0.0",
+                force=True,
+                state_path=sp,
+                script_path=scr,
+                fetch_release_fn=lambda _u, _t: (
+                    200,
+                    json.dumps(
+                        {
+                            "tag_name": "v9.9.9",
+                            "assets": [
+                                {
+                                    "name": "android_checkin.py",
+                                    "browser_download_url": "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/download/v9.9.9/android_checkin.py",
+                                    "digest": f"sha256:{good_sha}",
+                                }
+                            ],
+                        }
+                    ).encode(),
+                ),
+                download_fn=lambda _u, _t: good_src,
+                now_fn=lambda: 5020.0,
+            )
+            self.assertTrue(ok_sha["updated"])
+
+        # 13. build_shortcut.py safely URL-encodes & JSON-escapes custom script names
+        bspec = importlib.util.spec_from_file_location("xmum_build_shortcut_w2", repo_root / "mobile" / "ios" / "build_shortcut.py")
+        bmod = importlib.util.module_from_spec(bspec)
+        bspec.loader.exec_module(bmod)
+        wf_special = bmod.build_shortcut_dict(script_name='XMUM & "Test"#1')
+        boot_script = wf_special["WFWorkflowActions"][0]["WFWorkflowActionParameters"]["script"]
+        url_action = wf_special["WFWorkflowActions"][3]["WFWorkflowActionParameters"]["WFURLActionURL"]
+        self.assertIn("XMUM%20%26%20%22Test%22%231", url_action)
+        self.assertIn(r'\"Test\"', boot_script)
+
+        # 14. iOS Scriptable Wave 2 fixes (folded Set-Cookie, non-interactive reset, null release, bestFinal parity)
+        if shutil.which("node"):
+            ios_script = repo_root / "mobile" / "ios" / "XMUM-Attendance-Scriptable.js"
+            node_w2 = f"""
+const assert = require("assert");
+const mod = require({json.dumps(str(ios_script))});
+(async () => {{
+  // Folded Set-Cookie with ', ' must preserve Authorization and ignore Expires comma
+  const cmap = new Map();
+  mod.absorbResponseCookies(cmap, {{
+    response: {{
+      headers: {{
+        "Set-Cookie": "customsid=abc123; Expires=Thu, 01 Jan 2026 00:00:00 GMT; Path=/; HttpOnly, Authorization=jwt456; Path=/"
+      }}
+    }}
+  }});
+  assert.strictEqual(cmap.get("customsid"), "abc123");
+  assert.strictEqual(cmap.get("Authorization"), "jwt456");
+
+  // Non-interactive forceReset returns null without calling Alert
+  const fakeStore = {{ listAccounts: () => ["CST1"], activeUser: () => "CST1", loadActive: () => ({{ username: "CST1", password: "pw" }}) }};
+  const credsRes = await mod.ensureCredentials(true, {{ interactive: false, store: fakeStore }});
+  assert.strictEqual(credsRes, null);
+
+  // null release (HTTP 403/500) returns network_error, NOT up_to_date
+  const updNull = await mod.checkAndApplySelfUpdate({{
+    currentVersion: "1.9.15",
+    force: true,
+    loadMeta: () => ({{}}),
+    saveMeta: () => {{}},
+    fetchRelease: async () => null,
+  }});
+  assert.strictEqual(updNull.reason, "network_error");
+
+  // bestFinal rounding parity with Python (projTotalH=30, absentH=6.01 -> 79.9667 -> 80.0 -> '0 skips left')
+  const sum = mod.computeAttendanceSummary(
+    [{{ courseId: "c1", courseCode: "AIT103", courseName: "AI", attendedCount: 10, absentCount: 3, attendedLearningTime: 21.99, absenceHours: 6.01, actualLearningTime: 28.0 }}],
+    [{{ courseId: "c1", courseCode: "AIT103", courseName: "AI", arrangeDate: "2026-12-20", startClassTime: "10:00", endClassTime: "12:00", attendanceStatus: "" }}],
+    {{ semesterId: "2026/09", nowDateISO: "2026-12-17", nowHHmm: "09:00" }}
+  );
+  assert.strictEqual(sum.courses[0].skipLabel, "0 skips left");
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+            proc2 = subprocess.run(["node", "-e", node_w2], capture_output=True, text=True, check=False)
+            self.assertEqual(proc2.returncode, 0, f"iOS Wave 2 node tests failed:\n{proc2.stderr}\n{proc2.stdout}")
 
 
 if __name__ == "__main__":

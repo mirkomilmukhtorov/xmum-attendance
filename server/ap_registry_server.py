@@ -9,7 +9,7 @@ import sqlite3
 import threading
 import time
 import urllib.parse
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Tuple
@@ -77,9 +77,11 @@ def normalize_bssid(raw: Any) -> str:
 
 
 class _SlidingWindowLimiter:
+    MAX_KEYS = 4096
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._hits: Dict[Tuple[str, str], Deque[float]] = defaultdict(deque)
+        self._hits: "OrderedDict[Tuple[str, str], Deque[float]]" = OrderedDict()
         self._last_gc = time.monotonic()
 
     def allow(self, ip: str, bucket: str, limit: int) -> bool:
@@ -87,12 +89,19 @@ class _SlidingWindowLimiter:
         cutoff = now - RATE_WINDOW_SEC
         key = (ip or "unknown", bucket)
         with self._lock:
-            if (now - self._last_gc) >= RATE_WINDOW_SEC or len(self._hits) > 4096:
+            if (now - self._last_gc) >= RATE_WINDOW_SEC:
                 stale = [k for k, dq in self._hits.items() if not dq or dq[-1] < cutoff]
                 for k in stale:
                     del self._hits[k]
                 self._last_gc = now
-            q = self._hits[key]
+            q = self._hits.get(key)
+            if q is None:
+                while len(self._hits) >= self.MAX_KEYS:
+                    self._hits.popitem(last=False)
+                q = deque()
+                self._hits[key] = q
+            else:
+                self._hits.move_to_end(key)
             while q and q[0] < cutoff:
                 q.popleft()
             if len(q) >= limit:

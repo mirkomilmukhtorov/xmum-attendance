@@ -302,12 +302,21 @@ object AttendanceClient {
         for ((k, values) in headers) {
             if (k != null && k.equals("Set-Cookie", ignoreCase = true) && values != null) {
                 for (raw in values) {
-                    val kv = raw.substringBefore(";")
+                    val parts = raw.split(";")
+                    val kv = parts[0]
                     val eq = kv.indexOf('=')
                     if (eq <= 0) continue
                     val name = kv.substring(0, eq).trim()
                     val value = kv.substring(eq + 1).trim()
-                    if (value.isEmpty() || value == "deleteMe") {
+                    var expired = false
+                    for (i in 1 until parts.size) {
+                        val attr = parts[i].trim()
+                        if (attr.lowercase().startsWith("max-age=")) {
+                            val age = attr.substringAfter('=').trim().toLongOrNull()
+                            if (age != null && age <= 0L) expired = true
+                        }
+                    }
+                    if (expired || value.isEmpty() || value == "deleteMe") {
                         cookies.remove(name)
                     } else {
                         cookies[name] = value
@@ -331,28 +340,32 @@ object AttendanceClient {
         cookies: MutableMap<String, String>,
         timeoutMs: Int = 15000
     ): HttpResp {
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            requestMethod = method
-            instanceFollowRedirects = false
-            connectTimeout = timeoutMs
-            readTimeout = timeoutMs
-            doInput = true
-            for ((k, v) in headers) {
-                setRequestProperty(k, v)
-            }
-            val ck = buildCookieHeader(cookies)
-            if (ck.isNotEmpty()) {
-                setRequestProperty("Cookie", ck)
-            }
-            if (body != null) {
-                doOutput = true
-                outputStream.use { it.write(body) }
-            }
-        }
+        var conn: HttpURLConnection? = null
         try {
-            val status = conn.responseCode
-            absorbCookies(cookies, conn)
-            val stream = if (status in 200..399) conn.inputStream else conn.errorStream
+            val c = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = method
+                instanceFollowRedirects = false
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                doInput = true
+                for ((k, v) in headers) {
+                    setRequestProperty(k, v)
+                }
+                val ck = buildCookieHeader(cookies)
+                if (ck.isNotEmpty()) {
+                    setRequestProperty("Cookie", ck)
+                }
+                if (body != null) {
+                    doOutput = true
+                }
+            }
+            conn = c
+            if (body != null) {
+                c.outputStream.use { it.write(body) }
+            }
+            val status = c.responseCode
+            absorbCookies(cookies, c)
+            val stream = if (status in 200..399) c.inputStream else c.errorStream
             val bytes = if (stream != null) {
                 BufferedInputStream(stream).use { input ->
                     val baos = ByteArrayOutputStream()
@@ -367,12 +380,12 @@ object AttendanceClient {
             } else {
                 ByteArray(0)
             }
-            val loc = conn.getHeaderField("Location").orEmpty()
+            val loc = c.getHeaderField("Location").orEmpty()
             return HttpResp(status, loc, bytes.toString(Charsets.UTF_8))
         } catch (exc: IOException) {
             throw PortalError("Network error: ${exc.message ?: exc.javaClass.simpleName}")
         } finally {
-            conn.disconnect()
+            conn?.disconnect()
         }
     }
 
@@ -393,7 +406,8 @@ object AttendanceClient {
             throw AuthError("Missing Student ID or CAS password.", "MISSING")
         }
 
-        val cookies = ConcurrentHashMap<String, String>()
+        val casCookies = ConcurrentHashMap<String, String>()
+        val acadCookies = ConcurrentHashMap<String, String>()
         val form = formEncode(
             listOf(
                 "username" to cleanUser,
@@ -416,7 +430,7 @@ object AttendanceClient {
                 "User-Agent" to DESKTOP_UA
             ),
             body = form,
-            cookies = cookies
+            cookies = casCookies
         )
 
         val ticketJson = try {
@@ -445,7 +459,7 @@ object AttendanceClient {
             "$SHIRO_CAS_URL?ticket=${URLEncoder.encode(ticket, "UTF-8")}",
             method = "GET",
             headers = mapOf("User-Agent" to DESKTOP_UA),
-            cookies = cookies
+            cookies = acadCookies
         )
         if (shiroResp.location.lowercase().contains("cas.xmu.edu.my")) {
             throw PortalError("CAS ticket validation redirected back to login")
@@ -465,7 +479,7 @@ object AttendanceClient {
                 "gatewayserviceid" to "ly-cea-mlxyjwxt"
             ),
             body = ByteArray(0),
-            cookies = cookies
+            cookies = acadCookies
         )
         if (infoResp.status >= 400) {
             throw PortalError("Academic Portal user info failed (HTTP ${infoResp.status})")
@@ -477,7 +491,7 @@ object AttendanceClient {
             JSONObject()
         }
         val d = infoJson.optJSONObject("data") ?: JSONObject()
-        val authToken = cookies["Authorization"]?.takeIf { it.isNotBlank() }
+        val authToken = acadCookies["Authorization"]?.takeIf { it.isNotBlank() }
             ?: d.optStr("authorization").takeIf { it.isNotBlank() }
             ?: d.optStr("tokenId").takeIf { it.isNotBlank() }
             ?: d.optStr("accessToken").takeIf { it.isNotBlank() }
@@ -494,7 +508,7 @@ object AttendanceClient {
             if (isLatin1Clean(v)) extraHeaders[k] = v
         }
 
-        return PortalSession(authToken = authToken, cookies = cookies, extraHeaders = extraHeaders)
+        return PortalSession(authToken = authToken, cookies = acadCookies, extraHeaders = extraHeaders)
     }
 
     private fun acadRequest(
@@ -977,7 +991,11 @@ object AttendanceClient {
             }
             val safeMin = countSkippable(remDurs, safeSkipH, reverse = true)
             val safeMax = countSkippable(remDurs, safeSkipH, reverse = false)
-            val bestFinal = if (projTotalH > 0.0) 100.0 * kotlin.math.max(0.0, projTotalH - absentH) / projTotalH else 100.0
+            val bestFinal = if (projTotalH > 0.0) {
+                kotlin.math.round((100.0 * kotlin.math.max(0.0, projTotalH - absentH) / projTotalH) * 10.0) / 10.0
+            } else {
+                100.0
+            }
 
             val (skipLabel, skipTone, rateTone) = when {
                 noPhys || (conductedH <= 0.0 && remCount == 0) -> Triple("N/A", "neutral", "neutral")
@@ -1088,7 +1106,13 @@ object AttendanceClient {
             try {
                 return Pair(futRecs.get(), futClasses.get())
             } catch (exec: ExecutionException) {
+                futRecs.cancel(true)
+                futClasses.cancel(true)
                 throw (exec.cause ?: exec)
+            } catch (t: Throwable) {
+                futRecs.cancel(true)
+                futClasses.cancel(true)
+                throw t
             }
         }
 

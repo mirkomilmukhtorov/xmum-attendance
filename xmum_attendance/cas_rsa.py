@@ -16,7 +16,9 @@ def encrypt_cas_password(password: str) -> str:
     if not password:
         return ""
     clean = "".join(str(password).split())
-    data = [ord(ch) for ch in clean]
+    if not clean:
+        return ""
+    data = [ord(ch) & 0xFF for ch in clean]
     while len(data) % CHUNK_SIZE != 0:
         data.append(0)
 

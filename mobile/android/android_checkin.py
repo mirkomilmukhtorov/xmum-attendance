@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import getpass
+import hashlib
 import http.cookiejar
 import json
 import os
@@ -22,7 +23,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-APP_VERSION = "1.9.14"
+APP_VERSION = "1.9.15"
 REPO_SLUG = "mirkomilmukhtorov/xmum-attendance"
 RELEASES_API_URL = f"https://api.github.com/repos/{REPO_SLUG}/releases/latest"
 AP_REGISTRY_URL = "https://xmum-ap.149-118-48-80.sslip.io"
@@ -70,7 +71,9 @@ def encrypt_cas_password(password: str) -> str:
     if not password:
         return ""
     clean = "".join(str(password).split())
-    data = [ord(ch) for ch in clean]
+    if not clean:
+        return ""
+    data = [ord(ch) & 0xFF for ch in clean]
     while len(data) % CHUNK_SIZE != 0:
         data.append(0)
     out = []
@@ -94,7 +97,7 @@ def termux_notify(title: str, body: str) -> None:
 
 def load_creds() -> tuple[str, str]:
     u = os.environ.get("XMUM_USERNAME", "").strip().upper()
-    p = (os.environ.get("XMUM_CAS_PASSWORD") or os.environ.get("XMUM_PASSWORD") or "").strip()
+    p = os.environ.get("XMUM_CAS_PASSWORD") or os.environ.get("XMUM_PASSWORD") or ""
     if u and p:
         return u, p
     if CRED_PATH.is_file():
@@ -112,7 +115,7 @@ def load_creds() -> tuple[str, str]:
                     v = v[1:-1]
             vals[k.strip()] = v
         u = str(vals.get("XMUM_USERNAME") or "").strip().upper()
-        p = str(vals.get("XMUM_CAS_PASSWORD") or vals.get("XMUM_PASSWORD") or "").strip()
+        p = str(vals.get("XMUM_CAS_PASSWORD") or vals.get("XMUM_PASSWORD") or "")
         if u and p:
             return u, p
     return "", ""
@@ -588,12 +591,19 @@ def is_valid_android_script_payload(code: str) -> bool:
     text = str(code or "")
     if len(text) < 4000 or len(text) > 500000:
         return False
-    return (
+    if not (
         text.startswith("#!/usr/bin/env python3")
         and "APP_VERSION" in text
         and "def encrypt_cas_password(" in text
         and "def main(" in text
-    )
+        and 'if __name__ == "__main__":' in text
+    ):
+        return False
+    try:
+        compile(text, "<android_checkin_update>", "exec")
+    except (SyntaxError, ValueError):
+        return False
+    return True
 
 
 class _AllowedUpdateRedirect(urllib.request.HTTPRedirectHandler):
@@ -613,7 +623,16 @@ def _download_update_text(url: str, timeout: float = 12.0) -> str:
         _AllowedUpdateRedirect(),
     )
     with opener.open(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8")
+        raw = resp.read()
+        cl_hdr = resp.headers.get("Content-Length") if getattr(resp, "headers", None) else None
+        if cl_hdr:
+            try:
+                expected_len = int(str(cl_hdr).strip())
+                if expected_len > 0 and len(raw) != expected_len:
+                    raise IOError(f"Truncated update download ({len(raw)}/{expected_len} bytes)")
+            except ValueError:
+                pass
+        return raw.decode("utf-8")
 
 
 def check_and_apply_self_update(
@@ -633,31 +652,39 @@ def check_and_apply_self_update(
     if not force and last_check > 0 and (now_ts - last_check) < UPDATE_CHECK_INTERVAL_SEC:
         return {"updated": False, "reason": "throttled", "current_version": current_version}
 
-    state["lastUpdateCheckAt"] = now_ts
-    try:
-        _save_json_file(state_path, {"lastUpdateCheckAt": now_ts}, merge_disk=True)
-    except Exception:
-        pass
-
     fetcher = fetch_release_fn or _http_get_json
     try:
         status, raw = fetcher(RELEASES_API_URL, 4.0)
         if int(status) != 200:
             return {"updated": False, "reason": f"http_{status}", "current_version": current_version}
         rel = json.loads(raw.decode("utf-8"))
+        if not isinstance(rel, dict):
+            return {"updated": False, "reason": "network_error", "current_version": current_version}
     except Exception:
         return {"updated": False, "reason": "network_error", "current_version": current_version}
+
+    state["lastUpdateCheckAt"] = now_ts
+    try:
+        _save_json_file(state_path, {"lastUpdateCheckAt": now_ts}, merge_disk=True)
+    except Exception:
+        pass
 
     tag = str(rel.get("tag_name") or "").strip()
     if not tag or not is_newer_version(tag, current_version):
         return {"updated": False, "reason": "up_to_date", "current_version": current_version, "latest_tag": tag}
 
     asset_url = ""
+    expected_sha256 = ""
     for asset in rel.get("assets") or []:
         if isinstance(asset, dict) and asset.get("name") == "android_checkin.py":
             cand = str(asset.get("browser_download_url") or "").strip()
             if is_allowed_update_url(cand):
                 asset_url = cand
+                digest = str(asset.get("digest") or "").strip()
+                if digest.lower().startswith("sha256:"):
+                    hex_part = digest.split(":", 1)[1].strip().lower()
+                    if len(hex_part) == 64 and all(ch in "0123456789abcdef" for ch in hex_part):
+                        expected_sha256 = hex_part
             break
     if not asset_url:
         return {"updated": False, "reason": "missing_or_untrusted_asset", "current_version": current_version, "latest_tag": tag}
@@ -667,6 +694,11 @@ def check_and_apply_self_update(
         code = downloader(asset_url, 12.0)
     except Exception:
         return {"updated": False, "reason": "download_error", "current_version": current_version, "latest_tag": tag}
+
+    if expected_sha256:
+        actual_sha256 = hashlib.sha256(str(code).encode("utf-8")).hexdigest().lower()
+        if actual_sha256 != expected_sha256:
+            return {"updated": False, "reason": "checksum_mismatch", "current_version": current_version, "latest_tag": tag}
 
     if not is_valid_android_script_payload(code):
         return {"updated": False, "reason": "invalid_payload", "current_version": current_version, "latest_tag": tag}
@@ -834,18 +866,22 @@ def main() -> int:
             data=form,
         )
         t_json = json.loads(raw.decode("utf-8"))
-        err_code = (t_json.get("data") or {}).get("code") if isinstance(t_json.get("data"), dict) else None
+        if not isinstance(t_json, dict):
+            raise RuntimeError(f"Invalid CAS response (HTTP {st})")
+        t_data = t_json.get("data") if isinstance(t_json.get("data"), dict) else {}
+        t_meta = t_json.get("meta") if isinstance(t_json.get("meta"), dict) else {}
+        err_code = str(t_data.get("code") or t_json.get("code") or t_meta.get("code") or "").strip().upper()
         if err_code in ("PASSERROR", "NOUSER", "USERLOCK", "USERDISABLED"):
             msg = "CAS rejected login. Run with --reset to update password."
             print(msg, file=sys.stderr)
             termux_notify("XMUM Attendance Error", msg)
             return 1
 
-        ticket = t_json.get("ticket") or (t_json.get("data") or {}).get("ticket")
+        ticket = t_json.get("ticket") or t_data.get("ticket")
         if not ticket:
             raise RuntimeError(f"CAS ticket missing (HTTP {st})")
 
-        _open_req(opener, f"{SHIRO_CAS_URL}?ticket={urllib.parse.quote(ticket)}", headers={"User-Agent": DESKTOP_UA})
+        _open_req(opener, f"{SHIRO_CAS_URL}?ticket={urllib.parse.quote(str(ticket))}", headers={"User-Agent": DESKTOP_UA})
         _, info_raw = _open_req(
             opener,
             f"{TRY_LOGIN_URL}?_t={int(time.time())}",
@@ -859,7 +895,8 @@ def main() -> int:
             },
             data=b"",
         )
-        info = json.loads(info_raw.decode("utf-8")).get("data") or {}
+        info_root = json.loads(info_raw.decode("utf-8"))
+        info = info_root.get("data") if isinstance(info_root, dict) and isinstance(info_root.get("data"), dict) else {}
         token = ""
         for c in jar:
             if c.name == "Authorization" and c.value and c.value != "deleteMe":
@@ -986,11 +1023,17 @@ def main() -> int:
                     data=json.dumps(body).encode("utf-8"),
                     retries=1,
                 )
-                return json.loads(sub_raw.decode("utf-8"))
+                parsed = json.loads(sub_raw.decode("utf-8"))
+                return parsed if isinstance(parsed, dict) else {}
 
-            sub_json = submit_once()
-            meta = sub_json.get("meta") or {}
-            err_msg = str(meta.get("message") or "")
+            sub_json: Dict[str, Any] = {}
+            submit_err = ""
+            try:
+                sub_json = submit_once()
+            except Exception as sub_exc:
+                submit_err = str(sub_exc)
+            meta = sub_json.get("meta") if isinstance(sub_json.get("meta"), dict) else {}
+            err_msg = str(meta.get("message") or submit_err or "")
             is_pin_err = any(k in err_msg.lower() for k in _PIN_KEYWORDS)
             if (
                 (meta.get("success") is False or sub_json.get("data") is False)
@@ -1002,15 +1045,24 @@ def main() -> int:
                 pin = input(f"Enter attendance PIN/code for {label}: ").strip()
                 if pin:
                     body["quickResponse"] = pin
-                    sub_json = submit_once()
-                    meta = sub_json.get("meta") or {}
-                    err_msg = str(meta.get("message") or "")
+                    try:
+                        sub_json = submit_once()
+                        submit_err = ""
+                    except Exception as sub_exc:
+                        sub_json = {}
+                        submit_err = str(sub_exc)
+                    meta = sub_json.get("meta") if isinstance(sub_json.get("meta"), dict) else {}
+                    err_msg = str(meta.get("message") or submit_err or "")
                     is_pin_err = any(k in err_msg.lower() for k in _PIN_KEYWORDS)
 
-            refreshed = query_classes()
+            try:
+                refreshed = query_classes()
+            except Exception:
+                refreshed = []
             verified = any(str(r.get("settingId") or "") == str(cls["settingId"]) and _status_code(r) == "1" for r in refreshed)
             submitted_ok = (
-                meta.get("success") is not False
+                bool(sub_json)
+                and meta.get("success") is not False
                 and sub_json.get("data") is not False
                 and (meta.get("success") is True or sub_json.get("data") is True)
             )

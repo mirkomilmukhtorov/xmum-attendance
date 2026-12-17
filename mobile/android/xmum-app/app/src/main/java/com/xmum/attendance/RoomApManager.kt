@@ -3,6 +3,7 @@ package com.xmum.attendance
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.wifi.SupplicantState
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -39,6 +40,7 @@ object RoomApManager {
     private val FORBIDDEN_MACS = setOf("00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff", "02:00:00:00:00:00")
     private val CAMPUS_SSIDS = setOf("student", "student-5g", "student 5g")
     private val UUID_RE = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+    private val fileLock = Any()
 
     fun normalizeRoomName(raw: String?): String {
         val cleaned = raw.orEmpty().trim().uppercase().replace(Regex("\\s+"), " ")
@@ -95,21 +97,29 @@ object RoomApManager {
     fun readCurrentWifiInfo(context: Context): WifiSnapshot {
         try {
             var capInfo: WifiInfo? = null
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
-                if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
+            if (cm != null) {
+                if (caps == null) return WifiSnapshot()
+                val hasWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                val hasVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                if (!hasWifi && !hasVpn) return WifiSnapshot()
+                if (!hasWifi && hasVpn && caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                    return WifiSnapshot()
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && hasWifi) {
                     capInfo = caps.transportInfo as? WifiInfo
                 }
             }
             // On Android 12+, synchronous ConnectivityManager.getNetworkCapabilities() always strips
             // SSID/BSSID unless using NetworkCallback(FLAG_INCLUDE_LOCATION_INFO). Fall back to
-            // WifiManager.connectionInfo whenever capInfo is null or redacted.
+            // WifiManager.connectionInfo whenever capInfo is null or redacted (only while Wi-Fi is active).
             val capSsid = cleanWifiSsid(capInfo?.ssid)
             val capBssid = normalizeBssid(capInfo?.bssid)
             val wmInfo: WifiInfo? = if (capInfo == null || capSsid.isEmpty() || capBssid.isEmpty()) {
                 val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-                wm?.connectionInfo
+                val info = wm?.connectionInfo
+                if (info != null && info.supplicantState == SupplicantState.COMPLETED) info else null
             } else {
                 null
             }
@@ -133,56 +143,65 @@ object RoomApManager {
         }
     }
 
-    private fun loadJson(file: File): JSONObject {
-        return try {
+    private fun loadJson(file: File): JSONObject = synchronized(fileLock) {
+        try {
             if (file.isFile) JSONObject(file.readText(Charsets.UTF_8)) else JSONObject()
         } catch (_: Exception) {
             JSONObject()
         }
     }
 
-    private fun saveJson(file: File, obj: JSONObject) {
+    private fun saveJson(file: File, obj: JSONObject) = synchronized(fileLock) {
+        var tmp: File? = null
         try {
-            file.parentFile?.mkdirs()
-            file.writeText(obj.toString(2), Charsets.UTF_8)
+            val parent = file.parentFile?.apply { mkdirs() }
+            tmp = File.createTempFile(".${file.name}.", ".tmp", parent)
+            tmp.writeText(obj.toString(2), Charsets.UTF_8)
+            if (!tmp.renameTo(file)) {
+                tmp.copyTo(file, overwrite = true)
+                tmp.delete()
+            }
         } catch (_: Exception) {
+            try { tmp?.delete() } catch (_: Exception) {}
         }
     }
 
     private fun httpGet(urlStr: String, timeoutMs: Int = 3500): String? {
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = timeoutMs
-            readTimeout = timeoutMs
-            setRequestProperty("Accept", "application/json")
-            setRequestProperty("User-Agent", "xmum-attendance-android-app")
-        }
+        var conn: HttpURLConnection? = null
         return try {
+            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("User-Agent", "xmum-attendance-android-app")
+            }
             if (conn.responseCode == 200) conn.inputStream.bufferedReader().use { it.readText() } else null
         } catch (_: Exception) {
             null
         } finally {
-            conn.disconnect()
+            conn?.disconnect()
         }
     }
 
     private fun httpPost(urlStr: String, body: JSONObject, timeoutMs: Int = 3500): Boolean {
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = timeoutMs
-            readTimeout = timeoutMs
-            doOutput = true
-            setRequestProperty("Content-Type", "application/json")
-            setRequestProperty("Accept", "application/json")
-            setRequestProperty("User-Agent", "xmum-attendance-android-app")
-        }
+        var conn: HttpURLConnection? = null
         return try {
+            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("User-Agent", "xmum-attendance-android-app")
+            }
             conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             conn.responseCode == 200
         } catch (_: Exception) {
             false
         } finally {
-            conn.disconnect()
+            conn?.disconnect()
         }
     }
 
@@ -243,27 +262,37 @@ object RoomApManager {
         if (!raw.isNullOrBlank()) {
             try {
                 val aps = JSONObject(raw).optJSONArray("aps") ?: JSONArray()
-                var dirty = false
-                for (i in 0 until aps.length()) {
-                    val item = aps.optJSONObject(i) ?: continue
-                    val mac = normalizeBssid(item.optStr("bssid"))
-                    if (mac.isNotEmpty()) {
-                        val blk = bssidPhysicalApBase(mac)
-                        if (blk.isNotEmpty()) knownBlocks.add(blk)
+                synchronized(fileLock) {
+                    val freshCache = loadJson(cacheFile)
+                    val freshEntries = freshCache.optJSONArray(normRoom) ?: JSONArray().also { freshCache.put(normRoom, it) }
+                    val existingOnDisk = HashSet<String>()
+                    for (i in 0 until freshEntries.length()) {
+                        val m = normalizeBssid(freshEntries.optJSONObject(i)?.optStr("bssid"))
+                        if (m.isNotEmpty()) existingOnDisk.add(m)
                     }
-                    if (mac.isNotEmpty() && known.add(mac)) {
-                        entries.put(
-                            JSONObject().apply {
-                                put("roomName", normRoom)
-                                put("bssid", mac)
-                                put("ssid", item.optStr("ssid"))
-                                put("band", item.optStr("band"))
+                    var dirty = false
+                    for (i in 0 until aps.length()) {
+                        val item = aps.optJSONObject(i) ?: continue
+                        val mac = normalizeBssid(item.optStr("bssid"))
+                        if (mac.isNotEmpty()) {
+                            known.add(mac)
+                            val blk = bssidPhysicalApBase(mac)
+                            if (blk.isNotEmpty()) knownBlocks.add(blk)
+                            if (existingOnDisk.add(mac)) {
+                                freshEntries.put(
+                                    JSONObject().apply {
+                                        put("roomName", normRoom)
+                                        put("bssid", mac)
+                                        put("ssid", item.optStr("ssid"))
+                                        put("band", item.optStr("band"))
+                                    }
+                                )
+                                dirty = true
                             }
-                        )
-                        dirty = true
+                        }
                     }
+                    if (dirty) saveJson(cacheFile, freshCache)
                 }
-                if (dirty) saveJson(cacheFile, cache)
             } catch (_: Exception) {
             }
         }
@@ -288,26 +317,28 @@ object RoomApManager {
         if (wifi.ssid.isNotEmpty() && !isCampusSsid(wifi.ssid)) return false
         if (wifi.signalPct != null && wifi.signalPct < MIN_REPORT_SIGNAL_PCT) return false
 
-        val cache = loadJson(cacheFile)
-        val entries = cache.optJSONArray(normRoom) ?: JSONArray().also { cache.put(normRoom, it) }
-        var found = false
-        for (i in 0 until entries.length()) {
-            val e = entries.optJSONObject(i) ?: continue
-            if (normalizeBssid(e.optStr("bssid")) == wifi.bssid) {
-                found = true
-                break
-            }
-        }
-        if (!found) {
-            entries.put(
-                JSONObject().apply {
-                    put("roomName", normRoom)
-                    put("bssid", wifi.bssid)
-                    put("ssid", wifi.ssid)
-                    put("band", wifi.band)
+        synchronized(fileLock) {
+            val cache = loadJson(cacheFile)
+            val entries = cache.optJSONArray(normRoom) ?: JSONArray().also { cache.put(normRoom, it) }
+            var found = false
+            for (i in 0 until entries.length()) {
+                val e = entries.optJSONObject(i) ?: continue
+                if (normalizeBssid(e.optStr("bssid")) == wifi.bssid) {
+                    found = true
+                    break
                 }
-            )
-            saveJson(cacheFile, cache)
+            }
+            if (!found) {
+                entries.put(
+                    JSONObject().apply {
+                        put("roomName", normRoom)
+                        put("bssid", wifi.bssid)
+                        put("ssid", wifi.ssid)
+                        put("band", wifi.band)
+                    }
+                )
+                saveJson(cacheFile, cache)
+            }
         }
 
         val payload = JSONObject().apply {
@@ -328,16 +359,20 @@ object RoomApManager {
         nowMs: Long = System.currentTimeMillis(),
         postFn: ((String, JSONObject) -> Boolean)? = null
     ): Boolean {
-        val state = loadJson(stateFile)
-        var installId = state.optStr("installId").lowercase()
-        if (!UUID_RE.matches(installId)) {
-            installId = UUID.randomUUID().toString().lowercase()
-            state.put("installId", installId)
-        }
-        val lastMs = state.optLong("lastHeartbeatMs", 0L)
-        val lastVer = state.optStr("lastHeartbeatVersion")
-        if (lastMs > 0L && (nowMs - lastMs) < HEARTBEAT_INTERVAL_MS && lastVer == appVersion) {
-            return false
+        val installId: String = synchronized(fileLock) {
+            val state = loadJson(stateFile)
+            var id = state.optStr("installId").lowercase()
+            if (!UUID_RE.matches(id)) {
+                id = UUID.randomUUID().toString().lowercase()
+                state.put("installId", id)
+                saveJson(stateFile, state)
+            }
+            val lastMs = state.optLong("lastHeartbeatMs", 0L)
+            val lastVer = state.optStr("lastHeartbeatVersion")
+            if (lastMs > 0L && (nowMs - lastMs) < HEARTBEAT_INTERVAL_MS && lastVer == appVersion) {
+                return false
+            }
+            id
         }
         val payload = JSONObject().apply {
             put("installId", installId)
@@ -347,10 +382,14 @@ object RoomApManager {
         val url = "${registryUrl.trimEnd('/')}/api/v1/heartbeat"
         val ok = (postFn ?: { u, b -> httpPost(u, b, 3000) })(url, payload)
         if (ok) {
-            state.put("lastHeartbeatMs", nowMs)
-            state.put("lastHeartbeatVersion", appVersion)
+            synchronized(fileLock) {
+                val state = loadJson(stateFile)
+                state.put("installId", installId)
+                state.put("lastHeartbeatMs", nowMs)
+                state.put("lastHeartbeatVersion", appVersion)
+                saveJson(stateFile, state)
+            }
         }
-        saveJson(stateFile, state)
         return ok
     }
 }

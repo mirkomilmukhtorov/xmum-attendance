@@ -6,7 +6,7 @@
 // Runs directly on your iPhone over Campus Wi-Fi (Student / Student-5G) with iOS Keychain credentials.
 // Supports Smart Wi-Fi AP Refresh + post-refresh Room-AP Recheck via Apple Shortcuts.
 
-const SCRIPT_VERSION = "1.9.14";
+const SCRIPT_VERSION = "1.9.15";
 const REPO_SLUG = "mirkomilmukhtorov/xmum-attendance";
 const RELEASES_API_URL = `https://api.github.com/repos/${REPO_SLUG}/releases/latest`;
 const CAS_BASE = "https://cas.xmu.edu.my/lyuapServer";
@@ -853,9 +853,6 @@ async function checkAndApplySelfUpdate(deps = {}) {
   if (!force && lastCheck > 0 && nowMs - lastCheck < UPDATE_CHECK_INTERVAL_MS) {
     return { updated: false, reason: "throttled", currentVersion };
   }
-  meta.lastUpdateCheckMs = nowMs;
-  saveMeta(meta);
-
   let rel = null;
   try {
     rel = await fetchRelease(RELEASES_API_URL);
@@ -863,7 +860,12 @@ async function checkAndApplySelfUpdate(deps = {}) {
     return { updated: false, reason: "network_error", currentVersion };
   }
   const tag = String((rel && rel.tag_name) || "").trim();
-  if (!tag || !isNewerVersion(tag, currentVersion)) {
+  if (!rel || !tag) {
+    return { updated: false, reason: "network_error", currentVersion };
+  }
+  meta.lastUpdateCheckMs = nowMs;
+  saveMeta(meta);
+  if (!isNewerVersion(tag, currentVersion)) {
     return { updated: false, reason: "up_to_date", currentVersion, latestTag: tag || `v${currentVersion}` };
   }
 
@@ -1326,7 +1328,7 @@ function absorbResponseCookies(cookieMap, req) {
       if (Array.isArray(v)) {
         for (const item of v) setCookieEntries.push(String(item));
       } else if (v) {
-        for (const item of String(v).split(/,(?=[^;,\s]+=)/)) setCookieEntries.push(item);
+        for (const item of String(v).split(/,\s*(?=[^;,\s]+=)/)) setCookieEntries.push(item);
       }
     }
   }
@@ -1566,6 +1568,7 @@ async function presentAccountManager({ allowCancel = true, store = createKeychai
 async function ensureCredentials(forceReset = false, { interactive = true, store = createKeychainAccountStore() } = {}) {
   const accounts = store.listAccounts();
   if (forceReset) {
+    if (!interactive) return null;
     return promptCredentials(store.activeUser(), store);
   }
   if (interactive && accounts.length > 1) {
@@ -1599,7 +1602,15 @@ async function loginCasScriptable(username, password) {
   });
 
   const ticketData = await ticketReq.loadJSON();
-  const errCode = ticketData && ticketData.data && ticketData.data.code;
+  const errCode = String(
+    (ticketData &&
+      ((ticketData.data && ticketData.data.code) ||
+        ticketData.code ||
+        (ticketData.meta && ticketData.meta.code))) ||
+      ""
+  )
+    .trim()
+    .toUpperCase();
   if (["PASSERROR", "NOUSER", "USERLOCK", "USERDISABLED"].indexOf(errCode) >= 0) {
     const err = new Error("CAS login failed. Check your Student ID and password.");
     err.code = "ACAD_INVALID_LOGIN";
@@ -2051,7 +2062,8 @@ function computeAttendanceSummary(
     const safeSkipH = projTotalH > 0 ? Math.round(Math.min(remH, Math.max(0, maxAbsentH - absentH)) * 100) / 100 : 0;
     const safeMin = countSkippableSessions(remDurs, safeSkipH, true);
     const safeMax = countSkippableSessions(remDurs, safeSkipH, false);
-    const bestFinal = projTotalH > 0 ? (100 * Math.max(0, projTotalH - absentH)) / projTotalH : 100;
+    const bestFinal =
+      projTotalH > 0 ? Math.round(((100 * Math.max(0, projTotalH - absentH)) / projTotalH) * 10) / 10 : 100;
 
     let skipLabel = "N/A";
     let skipTone = "neutral";
@@ -2180,8 +2192,9 @@ async function presentIosSheet(
   table.showSeparators = true;
 
   const cleanTitle = String(title || "XMUM Attendance").replace(/\s*[✅❌⚠️]\s*/g, "").trim();
-  const isErr = /❌/.test(String(title || "")) || /fail|error|not on/i.test(String(body || ""));
-  const isOk = !isErr && (/✅/.test(String(title || "")) || /signed in/i.test(String(body || "")));
+  const hasOk = /✅/.test(String(title || ""));
+  const isErr = /❌/.test(String(title || "")) || (!hasOk && /fail|error|not on/i.test(String(body || "")));
+  const isOk = !isErr && (hasOk || /signed in/i.test(String(body || "")));
   const dyn = (lightHex, darkHex) =>
     typeof Color !== "undefined" && Color.dynamic
       ? Color.dynamic(new Color(lightHex), new Color(darkHex))
@@ -2262,7 +2275,7 @@ async function presentIosSheet(
           if (activeDay === key) return;
           activeDay = key;
           if (key === "stats") {
-            if (!statsCache && typeof loadStats === "function") {
+            if (!statsCache && !statsLoading && typeof loadStats === "function") {
               statsLoading = true;
               statsError = "";
               rebuild();
@@ -2276,11 +2289,13 @@ async function presentIosSheet(
                     dayCache.yesterday = statsCache.semesterClasses
                       .filter((c) => String((c && c.arrangeDate) || "").slice(0, 10) === yISO)
                       .sort((a, b) => String(a.startClassTime || "").localeCompare(String(b.startClassTime || "")));
+                    dayErrors.yesterday = "";
                   }
                   if (!dayCache.tomorrow) {
                     dayCache.tomorrow = statsCache.semesterClasses
                       .filter((c) => String((c && c.arrangeDate) || "").slice(0, 10) === tISO)
                       .sort((a, b) => String(a.startClassTime || "").localeCompare(String(b.startClassTime || "")));
+                    dayErrors.tomorrow = "";
                   }
                 }
               } catch (e) {
@@ -2314,12 +2329,44 @@ async function presentIosSheet(
         table.addRow(loadRow);
       } else if (statsError) {
         const errRow = new UITableRow();
-        errRow.height = 60;
-        const ec = errRow.addText("Could not load stats", statsError);
+        errRow.height = 64;
+        const ec = errRow.addText("Could not load stats", `${statsError} · Tap to retry`);
         ec.titleFont = Font.semiboldSystemFont(14);
         ec.subtitleFont = Font.systemFont(12);
         ec.titleColor = danger;
         ec.subtitleColor = muted;
+        errRow.dismissOnSelect = false;
+        errRow.onSelect = async () => {
+          if (statsLoading || typeof loadStats !== "function") return;
+          statsLoading = true;
+          statsError = "";
+          rebuild();
+          table.reload();
+          try {
+            statsCache = await loadStats();
+            if (statsCache && Array.isArray(statsCache.semesterClasses) && statsCache.semesterClasses.length > 0) {
+              const yISO = offsetDateISO(todayISO, -1);
+              const tISO = offsetDateISO(todayISO, 1);
+              if (!dayCache.yesterday) {
+                dayCache.yesterday = statsCache.semesterClasses
+                  .filter((c) => String((c && c.arrangeDate) || "").slice(0, 10) === yISO)
+                  .sort((a, b) => String(a.startClassTime || "").localeCompare(String(b.startClassTime || "")));
+                dayErrors.yesterday = "";
+              }
+              if (!dayCache.tomorrow) {
+                dayCache.tomorrow = statsCache.semesterClasses
+                  .filter((c) => String((c && c.arrangeDate) || "").slice(0, 10) === tISO)
+                  .sort((a, b) => String(a.startClassTime || "").localeCompare(String(b.startClassTime || "")));
+                dayErrors.tomorrow = "";
+              }
+            }
+          } catch (e) {
+            statsError = String((e && e.message) || "Could not load rates.");
+          }
+          statsLoading = false;
+          rebuild();
+          table.reload();
+        };
         table.addRow(errRow);
       } else if (!statsCache || !Array.isArray(statsCache.courses) || statsCache.courses.length === 0) {
         const emptyRow = new UITableRow();
@@ -2387,11 +2434,12 @@ async function presentIosSheet(
         errRow.dismissOnSelect = false;
         errRow.onSelect = async () => {
           if (typeof loadDay !== "function") return;
-          dayErrors[activeDay] = "";
+          const targetDay = activeDay;
+          dayErrors[targetDay] = "";
           try {
-            dayCache[activeDay] = await loadDay(activeDay);
+            dayCache[targetDay] = await loadDay(targetDay);
           } catch (e) {
-            dayErrors[activeDay] = String((e && e.message) || "Could not load schedule.");
+            dayErrors[targetDay] = String((e && e.message) || "Could not load schedule.");
           }
           rebuild();
           table.reload();
@@ -3052,6 +3100,8 @@ if (typeof module !== "undefined" && module.exports) {
     getDateCalendarInfo,
     computeAttendanceSummary,
     createKeychainAccountStore,
+    absorbResponseCookies,
+    ensureCredentials,
     executeAttendanceFlow,
   };
 }

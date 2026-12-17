@@ -43,6 +43,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 class MainActivity : AppCompatActivity() {
 
@@ -70,8 +71,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var footerContainer: LinearLayout
     private lateinit var widgetPromptSlot: LinearLayout
 
-    private var activeReqId = 0
-    private var sessionEpoch = 0
+    @Volatile private var activeReqId = 0
+    @Volatile private var sessionEpoch = 0
     private var currentSession: PortalSession? = null
     private var currentSemester: String? = null
     private var activeDayKey = "today"
@@ -82,6 +83,7 @@ class MainActivity : AppCompatActivity() {
     private var prewarmRunning = false
     private var lastTodayOutcome: CheckinOutcome? = null
     private var lastTodayApMatch: ApMatchResult? = null
+    private var activeDialog: AlertDialog? = null
     private var reducedMotion = false
     private var pendingInstallApk: File? = null
     private var pendingInstallBtn: Button? = null
@@ -181,16 +183,19 @@ class MainActivity : AppCompatActivity() {
 
     private fun currentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.9.14"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.9.15"
         } catch (_: Exception) {
-            "1.9.14"
+            "1.9.15"
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         reducedMotion = readReducedMotion()
-        WindowInsetsControllerCompat(window, window.decorView).isAppearanceLightStatusBars = true
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = true
+            isAppearanceLightNavigationBars = true
+        }
 
         credStore = CredentialStore(this)
         apCacheFile = File(filesDir, "room_aps.json")
@@ -356,10 +361,10 @@ class MainActivity : AppCompatActivity() {
         refreshWifiChipAsync()
 
         val ver = currentVersionName()
-        executor.execute {
+        runBg {
             RoomApManager.sendActiveHeartbeat(installStateFile, ver)
         }
-        executor.execute {
+        runBg {
             val upd = UpdateChecker.checkForUpdate(ver)
             if (upd != null) {
                 val pref = getSharedPreferences("xmum_att_ui", MODE_PRIVATE)
@@ -498,7 +503,9 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        val autoCheckin = intent.getBooleanExtra(EXTRA_AUTO_CHECKIN, false)
+        dismissActiveDialog()
+        val fromHistory = (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+        val autoCheckin = !fromHistory && intent.getBooleanExtra(EXTRA_AUTO_CHECKIN, false)
         if (autoCheckin) {
             intent.removeExtra(EXTRA_AUTO_CHECKIN)
             if (credStore.load() != null) {
@@ -511,17 +518,22 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         refreshWifiChipAsync()
         val apk = pendingInstallApk
-        if (apk != null && apk.isFile && packageManager.canRequestPackageInstalls()) {
-            pendingInstallApk = null
+        if (!updateBannerDismissed && apk != null && apk.isFile && packageManager.canRequestPackageInstalls()) {
+            val btnRef = pendingInstallBtn
+            val titleRef = pendingInstallTitle
+            val noteRef = pendingInstallNote
+            clearPendingInstallRefs()
             autoPromptedVersion = readyStagedVersion
             val verLabel = readyStagedVersion.ifBlank { "Update" }
-            pendingInstallTitle?.text = if (readyStagedVersion.isNotBlank()) "v$verLabel ready to install" else "Update ready to install"
-            pendingInstallNote?.text = "Confirm update in Android installer"
-            pendingInstallBtn?.apply {
+            titleRef?.text = if (readyStagedVersion.isNotBlank()) "v$verLabel ready to install" else "Update ready to install"
+            noteRef?.text = "Confirm update in Android installer"
+            btnRef?.apply {
                 text = "Install"
                 setOnClickListener {
-                    autoPromptedVersion = readyStagedVersion
-                    launchApkInstaller(apk)
+                    if (apk.isFile) {
+                        autoPromptedVersion = readyStagedVersion
+                        launchApkInstaller(apk)
+                    }
                 }
             }
             launchApkInstaller(apk)
@@ -541,14 +553,49 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        dismissActiveDialog()
+        clearPendingInstallRefs()
         super.onDestroy()
         executor.shutdownNow()
     }
 
+    private fun runBg(block: () -> Unit) {
+        if (executor.isShutdown || isFinishing || isDestroyed) return
+        try {
+            executor.execute(block)
+        } catch (_: RejectedExecutionException) {
+        }
+    }
+
+    private fun dismissActiveDialog() {
+        try {
+            activeDialog?.dismiss()
+        } catch (_: Exception) {
+        }
+        activeDialog = null
+    }
+
+    private fun showTrackedDialog(dialog: AlertDialog) {
+        dismissActiveDialog()
+        activeDialog = dialog
+        dialog.setOnDismissListener {
+            if (activeDialog === dialog) activeDialog = null
+        }
+        if (!isFinishing && !isDestroyed) {
+            dialog.show()
+        }
+    }
+
+    private fun clearPendingInstallRefs() {
+        pendingInstallApk = null
+        pendingInstallBtn = null
+        pendingInstallTitle = null
+        pendingInstallNote = null
+    }
+
     private fun applyWifiChip(wifi: WifiSnapshot) {
         val ssid = wifi.ssid.trim()
-        val low = ssid.lowercase()
-        val onCampus = low == "student" || low == "student-5g" || low.startsWith("student-") || low.startsWith("student ")
+        val onCampus = RoomApManager.isCampusSsid(ssid)
         when {
             onCampus -> {
                 wifiDotView.background = roundedBg(cDotOnline, 999)
@@ -572,7 +619,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshWifiChipAsync() {
-        executor.execute {
+        runBg {
             val wifi = RoomApManager.readCurrentWifiInfo(this)
             safeUi { applyWifiChip(wifi) }
         }
@@ -600,14 +647,20 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun launchApkInstaller(apkFile: File) {
-        val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", apkFile)
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    private fun launchApkInstaller(apkFile: File): Boolean {
+        if (!apkFile.isFile) return false
+        return try {
+            val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", apkFile)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
         }
-        startActivity(intent)
     }
 
     private fun isSafeToPromptInstall(): Boolean {
@@ -686,6 +739,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 if (updateInProgress) return@setOnClickListener
                 updateBannerDismissed = true
+                clearPendingInstallRefs()
                 if (reducedMotion) {
                     updateBannerSlot.removeAllViews()
                     updateBannerSlot.visibility = View.GONE
@@ -693,8 +747,10 @@ class MainActivity : AppCompatActivity() {
                     bar.animate().alpha(0f).translationY(-dp(6).toFloat()).setDuration(170)
                         .setInterpolator(appleEaseOut)
                         .withEndAction {
-                            updateBannerSlot.removeAllViews()
-                            updateBannerSlot.visibility = View.GONE
+                            if (updateBannerDismissed && !isFinishing && !isDestroyed) {
+                                updateBannerSlot.removeAllViews()
+                                updateBannerSlot.visibility = View.GONE
+                            }
                         }.start()
                 }
             }
@@ -733,7 +789,10 @@ class MainActivity : AppCompatActivity() {
             if (updateInProgress) return
             if (!upd.isDirectApk) {
                 if (!autoMode) {
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(upd.downloadUrl)))
+                    try {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(upd.downloadUrl)))
+                    } catch (_: Exception) {
+                    }
                 }
                 return
             }
@@ -751,16 +810,13 @@ class MainActivity : AppCompatActivity() {
             progTrack.progress = 0
 
             val ver = currentVersionName()
-            executor.execute {
+            runBg {
                 try {
                     val updatesDir = File(cacheDir, "updates").apply { mkdirs() }
                     val destApk = File(updatesDir, "XMUM-Attendance-${upd.version}.apk")
                     val downloaded = if (UpdateChecker.verifyApkFile(destApk, upd.expectedSha256)) {
                         destApk
                     } else {
-                        updatesDir.listFiles()?.forEach { f ->
-                            if (f.name.endsWith(".apk") || f.name.endsWith(".tmp")) f.delete()
-                        }
                         UpdateChecker.downloadApk(
                             url = upd.downloadUrl,
                             destFile = destApk,
@@ -778,6 +834,12 @@ class MainActivity : AppCompatActivity() {
                                 } else {
                                     progTrack.isIndeterminate = true
                                     pctPill.text = "…"
+                                }
+                            }
+                        }.also {
+                            updatesDir.listFiles()?.forEach { f ->
+                                if (f.name.endsWith(".apk") && f.name != destApk.name) {
+                                    f.delete()
                                 }
                             }
                         }
@@ -805,8 +867,12 @@ class MainActivity : AppCompatActivity() {
                             btn.text = "Install"
                             btn.visibility = View.VISIBLE
                             btn.setOnClickListener {
-                                autoPromptedVersion = upd.version
-                                launchApkInstaller(downloaded)
+                                if (downloaded.isFile) {
+                                    autoPromptedVersion = upd.version
+                                    launchApkInstaller(downloaded)
+                                } else {
+                                    startInAppUpdate(autoMode = false)
+                                }
                             }
                             if (!autoMode) {
                                 autoPromptedVersion = upd.version
@@ -824,12 +890,15 @@ class MainActivity : AppCompatActivity() {
                             btn.text = "Allow"
                             btn.visibility = View.VISIBLE
                             val openSettings = {
-                                startActivity(
-                                    Intent(
-                                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                                        Uri.parse("package:$packageName")
+                                try {
+                                    startActivity(
+                                        Intent(
+                                            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                            Uri.parse("package:$packageName")
+                                        )
                                     )
-                                )
+                                } catch (_: Exception) {
+                                }
                             }
                             btn.setOnClickListener { openSettings() }
                             if (!autoMode) {
@@ -838,7 +907,8 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 } catch (exc: Exception) {
-                    if (autoMode && !UpdateChecker.isTransientNetworkError(exc)) {
+                    val interrupted = Thread.currentThread().isInterrupted || isFinishing || isDestroyed
+                    if (autoMode && !interrupted && !UpdateChecker.isTransientNetworkError(exc)) {
                         getSharedPreferences("xmum_att_ui", MODE_PRIVATE).edit()
                             .putString("auto_upd_failed_ver", upd.version)
                             .putLong("auto_upd_failed_ts", System.currentTimeMillis())
@@ -913,7 +983,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun startInitialFlow() {
         val accounts = credStore.listAccounts()
-        val autoFromWidget = intent?.getBooleanExtra(EXTRA_AUTO_CHECKIN, false) == true
+        val fromHistory = ((intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+        val autoFromWidget = !fromHistory && intent?.getBooleanExtra(EXTRA_AUTO_CHECKIN, false) == true
         if (autoFromWidget) {
             intent?.removeExtra(EXTRA_AUTO_CHECKIN)
         }
@@ -1394,23 +1465,25 @@ class MainActivity : AppCompatActivity() {
                     ).apply { marginEnd = dp(6) }
                 }
                 val delBtn = makeButton("Delete", primary = false) {
-                    AlertDialog.Builder(this)
-                        .setTitle("Delete account")
-                        .setMessage("Remove $acct and its saved credentials from this device?")
-                        .setPositiveButton("Delete") { _, _ ->
-                            val hadBack = loginCanGoBack
-                            val prevU = loginPrevUser
-                            credStore.removeAccount(acct)
-                            val remaining = credStore.listAccounts()
-                            if (remaining.isEmpty()) {
-                                showLoginScreen(allowBack = false, chooserMode = false)
-                            } else {
-                                val keepBack = hadBack && prevU.isNotEmpty() && prevU != acct && remaining.contains(prevU)
-                                showLoginScreen(allowBack = keepBack, chooserMode = true)
+                    showTrackedDialog(
+                        AlertDialog.Builder(this)
+                            .setTitle("Delete account")
+                            .setMessage("Remove $acct and its saved credentials from this device?")
+                            .setPositiveButton("Delete") { _, _ ->
+                                val hadBack = loginCanGoBack
+                                val prevU = loginPrevUser
+                                credStore.removeAccount(acct)
+                                val remaining = credStore.listAccounts()
+                                if (remaining.isEmpty()) {
+                                    showLoginScreen(allowBack = false, chooserMode = false)
+                                } else {
+                                    val keepBack = hadBack && prevU.isNotEmpty() && prevU != acct && remaining.contains(prevU)
+                                    showLoginScreen(allowBack = keepBack, chooserMode = true)
+                                }
                             }
-                        }
-                        .setNegativeButton("Cancel", null)
-                        .show()
+                            .setNegativeButton("Cancel", null)
+                            .create()
+                    )
                 }.apply {
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                     setTextColor(cDangerFg)
@@ -1582,7 +1655,9 @@ class MainActivity : AppCompatActivity() {
         updateSegmentedSelection("today", animate = true)
         showLoading("Checking in…", "")
 
-        executor.execute {
+        val sessSnapshot = currentSession
+        val semSnapshot = currentSemester
+        runBg {
             val wifi = RoomApManager.readCurrentWifiInfo(this)
             try {
                 val outcome = AttendanceClient.runAttendanceCheckin(
@@ -1590,16 +1665,11 @@ class MainActivity : AppCompatActivity() {
                     password = pass,
                     code = pinCode,
                     statusOnly = false,
-                    existingSession = currentSession,
-                    existingSemester = currentSemester,
+                    existingSession = sessSnapshot,
+                    existingSemester = semSnapshot,
                     targetSettingId = targetSettingId
                 )
-                if (reqId != activeReqId || epoch != sessionEpoch) return@execute
-                currentSession = outcome.session
-                currentSemester = outcome.semesterId
-                scheduleCache[outcome.dateIso] = outcome.classes
-                statsCache = null
-                lastTodayOutcome = outcome
+                if (reqId != activeReqId || epoch != sessionEpoch) return@runBg
 
                 var apMatch: ApMatchResult? = null
                 val roomName = outcome.primaryClass?.roomName.orEmpty()
@@ -1610,31 +1680,33 @@ class MainActivity : AppCompatActivity() {
                 } else if (outcome.status == "failed" && !outcome.needsPin && roomName.isNotEmpty()) {
                     apMatch = RoomApManager.checkRoomApMatch(roomName, wifi, apCacheFile)
                 }
-                if (reqId != activeReqId || epoch != sessionEpoch) return@execute
-                lastTodayApMatch = apMatch
-                ensureCalendarLoadedAsync(outcome.session, outcome.semesterId, epoch)
+                if (reqId != activeReqId || epoch != sessionEpoch) return@runBg
 
                 safeUi {
                     if (reqId == activeReqId && epoch == sessionEpoch) {
+                        currentSession = outcome.session
+                        currentSemester = outcome.semesterId
+                        statsCache = null
+                        lastTodayOutcome = outcome
+                        lastTodayApMatch = apMatch
                         checkinInFlight = false
                         renderTodayOutcome(outcome, user, wifi, apMatch)
+                        ensureCalendarLoadedAsync(outcome.session, outcome.semesterId, epoch)
                         maybePromptStagedApk()
                     }
                 }
             } catch (auth: AuthError) {
-                if (reqId != activeReqId || epoch != sessionEpoch) return@execute
-                currentSession = null
                 safeUi {
                     if (reqId == activeReqId && epoch == sessionEpoch) {
+                        currentSession = null
                         checkinInFlight = false
                         showLoginScreen(prefillUser = user, errorMessage = auth.message ?: "Login rejected.")
                     }
                 }
             } catch (exc: Exception) {
-                if (reqId != activeReqId || epoch != sessionEpoch) return@execute
-                currentSession = null
                 safeUi {
                     if (reqId == activeReqId && epoch == sessionEpoch) {
+                        currentSession = null
                         checkinInFlight = false
                         renderErrorCard("Connection Error", exc.message ?: "Could not reach XMUM portal.", showWifiButton = true)
                         maybePromptStagedApk()
@@ -1673,61 +1745,69 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun ensureCalendarLoadedAsync(session: PortalSession?, semesterId: String?, epoch: Int = sessionEpoch) {
-        if (session == null || semesterId.isNullOrBlank() || prewarmRunning || epoch != sessionEpoch) return
+        if (session == null || semesterId.isNullOrBlank() || prewarmRunning || epoch != sessionEpoch || executor.isShutdown) return
         val needCal = calendarCache == null
         val needStats = statsCache == null
         if (!needCal && !needStats) return
         prewarmRunning = true
-        executor.execute {
+        runBg {
             val creds = credStore.load()
-            val calFut = if (needCal) {
-                executor.submit<AcademicCalendar?> {
-                    try {
-                        AttendanceClient.fetchAcademicCalendar(session, semesterId)
-                    } catch (_: Exception) {
-                        null
+            val calFut = if (needCal && !executor.isShutdown) {
+                try {
+                    executor.submit<AcademicCalendar?> {
+                        try {
+                            AttendanceClient.fetchAcademicCalendar(session, semesterId)
+                        } catch (_: Exception) {
+                            null
+                        }
                     }
+                } catch (_: RejectedExecutionException) {
+                    null
                 }
             } else {
                 null
             }
-            val statsFut = if (needStats && creds != null) {
-                executor.submit<AttendanceSummary?> {
-                    try {
-                        AttendanceClient.fetchAttendanceSummary(
-                            username = creds.first,
-                            password = creds.second,
-                            existingSession = session,
-                            existingSemester = semesterId
-                        )
-                    } catch (_: Exception) {
-                        null
+            val statsFut = if (needStats && creds != null && !executor.isShutdown) {
+                try {
+                    executor.submit<AttendanceSummary?> {
+                        try {
+                            AttendanceClient.fetchAttendanceSummary(
+                                username = creds.first,
+                                password = creds.second,
+                                existingSession = session,
+                                existingSemester = semesterId
+                            )
+                        } catch (_: Exception) {
+                            null
+                        }
                     }
+                } catch (_: RejectedExecutionException) {
+                    null
                 }
             } else {
                 null
             }
             val cal = try { calFut?.get() } catch (_: Exception) { null }
             val stats = try { statsFut?.get() } catch (_: Exception) { null }
-            if (epoch != sessionEpoch) return@execute
-            prewarmRunning = false
-
-            if (cal != null && cal.weeksByDate.isNotEmpty()) calendarCache = cal
-            if (stats != null) {
-                statsCache = stats
-                indexSemesterClasses(stats.semesterClasses, cal ?: calendarCache)
-            }
-            if (cal != null && cal.weeksByDate.isNotEmpty()) {
-                safeUi {
-                    if (epoch != sessionEpoch || isLoginScreen || checkinInFlight) return@safeUi
+            val wifiNow = if (cal != null && cal.weeksByDate.isNotEmpty()) RoomApManager.readCurrentWifiInfo(this) else null
+            safeUi {
+                if (epoch != sessionEpoch) return@safeUi
+                prewarmRunning = false
+                if (cal != null && cal.weeksByDate.isNotEmpty()) calendarCache = cal
+                if (stats != null) {
+                    statsCache = stats
+                    indexSemesterClasses(stats.semesterClasses, cal ?: calendarCache)
+                }
+                if (cal != null && cal.weeksByDate.isNotEmpty()) {
+                    if (isLoginScreen || checkinInFlight) return@safeUi
                     val todayIso = AttendanceClient.getMytDateIso(0L)
                     when {
-                        activeDayKey == "stats" && statsCache != null -> renderStatsScreen(statsCache!!)
+                        activeDayKey == "stats" -> statsCache?.let { renderStatsScreen(it) }
                         activeDayOffset == 0L && lastTodayOutcome?.dateIso == todayIso -> {
                             val u = credStore.activeUsername()
-                            renderTodayOutcome(lastTodayOutcome!!, u, RoomApManager.readCurrentWifiInfo(this), lastTodayApMatch)
+                            renderTodayOutcome(lastTodayOutcome!!, u, wifiNow ?: WifiSnapshot(), lastTodayApMatch)
                         }
-                        else -> {
+                        activeDayOffset != 0L -> {
                             val iso = AttendanceClient.getMytDateIso(activeDayOffset)
                             val cached = scheduleCache[iso]
                             if (cached != null) renderScheduleOnly(activeDayOffset, iso, cached)
@@ -1745,13 +1825,25 @@ class MainActivity : AppCompatActivity() {
         classes: List<ClassSession>? = null
     ): LinearLayout {
         val calInfo = AttendanceClient.getDateCalendarInfo(dateIso, calendarCache, classes)
+        val hasTodayJump = kotlin.math.abs(activeDayOffset) >= 2L
+        val hasHoliday = calInfo.holiday.isNotBlank()
+        val stackSecondRow = hasHoliday || (hasTodayJump && statusText.isNotBlank()) ||
+            (calInfo.weekLabel.isNotBlank() && statusText.length > 14)
+
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(10) }
+            )
         }
         val prevBtn = TextView(this).apply {
             text = "‹"
@@ -1784,11 +1876,6 @@ class MainActivity : AppCompatActivity() {
             attachApplePressScale(this)
             setOnClickListener { loadScheduleOffset(activeDayOffset + 1L) }
         }
-        val rightSlot = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(6)
-            }
-        }
         bar.addView(prevBtn)
         bar.addView(dateTv)
         bar.addView(nextBtn)
@@ -1802,7 +1889,7 @@ class MainActivity : AppCompatActivity() {
                 ).apply { marginStart = dp(6) }
             })
         }
-        if (kotlin.math.abs(activeDayOffset) >= 2L) {
+        if (hasTodayJump) {
             bar.addView(makePill("Today", cSuccessBg, cSuccessFg).apply {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 setPadding(dp(8), dp(3), dp(8), dp(3))
@@ -1814,19 +1901,12 @@ class MainActivity : AppCompatActivity() {
                 setOnClickListener { loadScheduleOffset(0L) }
             })
         }
-        if (calInfo.holiday.isNotBlank()) {
-            rightSlot.addView(makePill(calInfo.holiday, cWarnBg, cWarnFg).apply {
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                setPadding(dp(8), dp(3), dp(8), dp(3))
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-                layoutParams = FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    Gravity.END or Gravity.CENTER_VERTICAL
-                )
-            })
-        } else if (statusText.isNotBlank()) {
+        if (!stackSecondRow && statusText.isNotBlank()) {
+            val rightSlot = FrameLayout(this).apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(6)
+                }
+            }
             rightSlot.addView(TextView(this).apply {
                 text = statusText
                 setTextColor(if (statusSuccess) cSuccessFg else cSubtle)
@@ -1840,9 +1920,43 @@ class MainActivity : AppCompatActivity() {
                     Gravity.END or Gravity.CENTER_VERTICAL
                 )
             })
+            bar.addView(rightSlot)
         }
-        bar.addView(rightSlot)
-        return bar
+        wrap.addView(bar)
+        if (stackSecondRow && (hasHoliday || statusText.isNotBlank())) {
+            val subRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(6) }
+            }
+            if (hasHoliday) {
+                subRow.addView(makePill(calInfo.holiday, cWarnBg, cWarnFg).apply {
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    setPadding(dp(8), dp(3), dp(8), dp(3))
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+            }
+            if (statusText.isNotBlank()) {
+                subRow.addView(TextView(this).apply {
+                    text = statusText
+                    setTextColor(if (statusSuccess) cSuccessFg else cSubtle)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setTypeface(null, if (statusSuccess) Typeface.BOLD else Typeface.NORMAL)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { if (hasHoliday) marginStart = dp(8) }
+                })
+            }
+            wrap.addView(subRow)
+        }
+        return wrap
     }
 
     private fun loadScheduleOffset(rawOffset: Long) {
@@ -1865,28 +1979,35 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val dateIso = AttendanceClient.getMytDateIso(offset)
-        val cached = scheduleCache[dateIso]
-        if (cached != null) {
-            renderScheduleOnly(offset, dateIso, cached)
-            return
+        if (offset != 0L) {
+            val cached = scheduleCache[dateIso]
+            if (cached != null) {
+                renderScheduleOnly(offset, dateIso, cached)
+                return
+            }
         }
         showLoading("Loading…", AttendanceClient.formatCompactDate(dateIso))
-        executor.execute {
+        val sessSnapshot = currentSession
+        val semSnapshot = currentSemester
+        runBg {
             try {
                 val res = AttendanceClient.runAttendanceCheckin(
                     username = creds.first,
                     password = creds.second,
                     statusOnly = true,
                     dateIso = dateIso,
-                    existingSession = currentSession,
-                    existingSemester = currentSemester
+                    existingSession = sessSnapshot,
+                    existingSemester = semSnapshot
                 )
-                if (reqId != activeReqId || epoch != sessionEpoch) return@execute
-                currentSession = res.session
-                currentSemester = res.semesterId
-                scheduleCache[dateIso] = res.classes
                 safeUi {
-                    if (reqId == activeReqId && epoch == sessionEpoch) renderScheduleOnly(offset, dateIso, res.classes)
+                    if (reqId == activeReqId && epoch == sessionEpoch) {
+                        currentSession = res.session
+                        currentSemester = res.semesterId
+                        if (offset != 0L) {
+                            scheduleCache[dateIso] = res.classes
+                        }
+                        renderScheduleOnly(offset, dateIso, res.classes)
+                    }
                 }
             } catch (auth: AuthError) {
                 safeUi {
@@ -1928,21 +2049,24 @@ class MainActivity : AppCompatActivity() {
             return
         }
         showLoading("Loading rates…", currentSemester.orEmpty())
-        executor.execute {
+        val sessSnapshot = currentSession
+        val semSnapshot = currentSemester
+        runBg {
             try {
                 val res = AttendanceClient.fetchAttendanceSummary(
                     username = creds.first,
                     password = creds.second,
-                    existingSession = currentSession,
-                    existingSemester = currentSemester
+                    existingSession = sessSnapshot,
+                    existingSemester = semSnapshot
                 )
-                if (reqId != activeReqId || epoch != sessionEpoch) return@execute
-                currentSession = res.session
-                if (res.semesterId.isNotBlank()) currentSemester = res.semesterId
-                statsCache = res
-                indexSemesterClasses(res.semesterClasses, calendarCache)
                 safeUi {
-                    if (reqId == activeReqId && epoch == sessionEpoch) renderStatsScreen(res)
+                    if (reqId == activeReqId && epoch == sessionEpoch) {
+                        currentSession = res.session
+                        if (res.semesterId.isNotBlank()) currentSemester = res.semesterId
+                        statsCache = res
+                        indexSemesterClasses(res.semesterClasses, calendarCache)
+                        renderStatsScreen(res)
+                    }
                 }
             } catch (auth: AuthError) {
                 safeUi {
@@ -2113,15 +2237,23 @@ class MainActivity : AppCompatActivity() {
                 barWrap.addView(track)
                 barWrap.addView(fill)
                 barWrap.addView(tick)
-                barWrap.post {
-                    val w = barWrap.width
-                    if (w > 0) {
-                        fill.layoutParams = (fill.layoutParams as FrameLayout.LayoutParams).apply {
-                            width = (w * pct) / 100
-                        }
-                        tick.translationX = (w * summary.thresholdPercent / 100f)
+                fun updateBarMetrics(w: Int) {
+                    if (w <= 0) return
+                    val lp = fill.layoutParams as FrameLayout.LayoutParams
+                    val targetW = (w * pct) / 100
+                    if (lp.width != targetW) {
+                        lp.width = targetW
+                        fill.layoutParams = lp
+                    }
+                    tick.translationX = (w * summary.thresholdPercent / 100f)
+                }
+                barWrap.addOnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
+                    val w = right - left
+                    if (w > 0 && w != (oldRight - oldLeft)) {
+                        updateBarMetrics(w)
                     }
                 }
+                barWrap.post { updateBarMetrics(barWrap.width) }
                 item.addView(barWrap)
 
                 item.addView(TextView(this).apply {
@@ -2398,16 +2530,18 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(20), dp(12), dp(20), 0)
             addView(input)
         }
-        AlertDialog.Builder(this)
-            .setTitle("Attendance PIN")
-            .setMessage(courseLabel)
-            .setView(wrap)
-            .setPositiveButton("Sign In") { _, _ ->
-                val pin = input.text.toString().trim()
-                if (pin.isNotEmpty()) runCheckinFlow(pinCode = pin, targetSettingId = targetSettingId)
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+        showTrackedDialog(
+            AlertDialog.Builder(this)
+                .setTitle("Attendance PIN")
+                .setMessage(courseLabel)
+                .setView(wrap)
+                .setPositiveButton("Sign In") { _, _ ->
+                    val pin = input.text.toString().trim()
+                    if (pin.isNotEmpty()) runCheckinFlow(pinCode = pin, targetSettingId = targetSettingId)
+                }
+                .setNegativeButton("Cancel", null)
+                .create()
+        )
     }
 
     private fun openWifiSettings() {
@@ -2419,7 +2553,10 @@ class MainActivity : AppCompatActivity() {
         try {
             startActivity(intent)
         } catch (_: Exception) {
-            startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
+            try {
+                startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
+            } catch (_: Exception) {
+            }
         }
     }
 }

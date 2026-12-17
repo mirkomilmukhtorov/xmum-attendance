@@ -6,12 +6,14 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URL
 import java.net.UnknownHostException
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipFile
 import javax.net.ssl.SSLException
 
@@ -39,6 +41,7 @@ object UpdateChecker {
         "release-assets.githubusercontent.com"
     )
     private const val AUTO_FAIL_COOLDOWN_MS = 6L * 60L * 60L * 1000L
+    private val downloadLocks = ConcurrentHashMap<String, Any>()
 
     fun shouldAutoDownload(
         failedVersion: String?,
@@ -195,6 +198,7 @@ object UpdateChecker {
 
     fun isTransientNetworkError(t: Throwable): Boolean {
         if (t is SecurityException || t is SSLException) return false
+        if (t is InterruptedIOException && t !is SocketTimeoutException) return false
         if (t is UnknownHostException || t is SocketTimeoutException) return true
         if (t is IOException) return true
         val msg = t.message?.lowercase().orEmpty()
@@ -202,6 +206,7 @@ object UpdateChecker {
             msg.contains("nodename nor servname") ||
             msg.contains("timed out") ||
             msg.contains("connection reset") ||
+            msg.contains("http 429") ||
             msg.contains("http 502") ||
             msg.contains("http 503") ||
             msg.contains("http 504")
@@ -235,32 +240,43 @@ object UpdateChecker {
         if (!isAllowedDownloadUrl(url)) {
             throw SecurityException("Refusing untrusted update URL")
         }
-        val attempts = maxAttempts.coerceAtLeast(1)
-        var lastErr: Throwable? = null
-        for (attempt in 1..attempts) {
-            try {
-                return downloadApkOnce(
-                    url = url,
-                    destFile = destFile,
-                    currentVersion = currentVersion,
-                    expectedSha256 = expectedSha256,
-                    onProgress = onProgress
-                )
-            } catch (t: Throwable) {
-                lastErr = t
-                if (attempt < attempts && isTransientNetworkError(t)) {
-                    try {
-                        Thread.sleep(1500L * attempt)
-                    } catch (_: InterruptedException) {
-                        Thread.currentThread().interrupt()
-                        throw t
-                    }
-                    continue
-                }
-                throw t
+        val lockKey = try { destFile.canonicalPath } catch (_: Exception) { destFile.absolutePath }
+        val lock = downloadLocks.computeIfAbsent(lockKey) { Any() }
+        synchronized(lock) {
+            if (verifyApkFile(destFile, expectedSha256)) {
+                return destFile
             }
+            val attempts = maxAttempts.coerceAtLeast(1)
+            var lastErr: Throwable? = null
+            for (attempt in 1..attempts) {
+                if (Thread.currentThread().isInterrupted) {
+                    throw InterruptedIOException("Update download cancelled")
+                }
+                try {
+                    return downloadApkOnce(
+                        url = url,
+                        destFile = destFile,
+                        currentVersion = currentVersion,
+                        expectedSha256 = expectedSha256,
+                        onProgress = onProgress
+                    )
+                } catch (t: Throwable) {
+                    lastErr = t
+                    if (Thread.currentThread().isInterrupted) throw t
+                    if (attempt < attempts && isTransientNetworkError(t)) {
+                        try {
+                            Thread.sleep(1500L * attempt)
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            throw t
+                        }
+                        continue
+                    }
+                    throw t
+                }
+            }
+            throw lastErr ?: IllegalStateException("Could not download update.")
         }
-        throw lastErr ?: IllegalStateException("Could not download update.")
     }
 
     private fun downloadApkOnce(
@@ -276,6 +292,9 @@ object UpdateChecker {
         var currentUrl = url.trim()
         var conn: HttpURLConnection? = null
         for (hop in 0..5) {
+            if (Thread.currentThread().isInterrupted) {
+                throw InterruptedIOException("Update download cancelled")
+            }
             val c = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 instanceFollowRedirects = false
@@ -283,7 +302,12 @@ object UpdateChecker {
                 readTimeout = 30_000
                 setRequestProperty("User-Agent", "xmum-attendance-android/$currentVersion")
             }
-            val code = c.responseCode
+            val code = try {
+                c.responseCode
+            } catch (exc: Throwable) {
+                c.disconnect()
+                throw exc
+            }
             if (code in setOf(301, 302, 303, 307, 308)) {
                 val loc = c.getHeaderField("Location").orEmpty().trim()
                 c.disconnect()
@@ -303,8 +327,8 @@ object UpdateChecker {
             break
         }
         val activeConn = conn ?: throw IllegalStateException("Too many redirects while downloading update")
-        destFile.parentFile?.mkdirs()
-        val tmpFile = File(destFile.parentFile, "${destFile.name}.tmp")
+        val parentDir = destFile.parentFile?.apply { mkdirs() }
+        val tmpFile = File.createTempFile("upd-", ".tmp", parentDir)
         try {
             val total = activeConn.contentLengthLong.coerceAtLeast(0L)
             var downloaded = 0L
@@ -330,6 +354,9 @@ object UpdateChecker {
                 FileOutputStream(tmpFile).use { output ->
                     val buf = ByteArray(32 * 1024)
                     while (true) {
+                        if (Thread.currentThread().isInterrupted) {
+                            throw InterruptedIOException("Update download cancelled")
+                        }
                         val read = input.read(buf)
                         if (read <= 0) break
                         if (headerCaptured < 4) {
@@ -365,6 +392,10 @@ object UpdateChecker {
                         }
                     }
                 }
+            }
+            if (total > 0L && downloaded != total) {
+                tmpFile.delete()
+                throw IOException("Connection dropped early ($downloaded / $total bytes)")
             }
             val isZipMagic = headerCaptured >= 4 &&
                 headerBytes[0] == 0x50.toByte() &&

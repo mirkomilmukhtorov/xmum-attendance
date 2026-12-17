@@ -2027,7 +2027,7 @@
         </div>
         <div class="brand-text">
           <h1 class="brand-title">XMUM Attendance</h1>
-          <p class="brand-meta" id="brand-meta">v1.9.14</p>
+          <p class="brand-meta" id="brand-meta">v1.9.15</p>
         </div>
       </div>
       <div class="wifi-chip" id="wifi-chip" data-state="checking" role="status" aria-live="polite">
@@ -2091,7 +2091,10 @@
       let state = BOOT.initialState || {};
       let lastScreenSig = "";
       let lastScreen = "";
+      let lastDayKey = "";
+      let lastDayOffset = 0;
       let modalResolve = null;
+      let modalPrevFocus = null;
       let toastTimer = null;
 
       const elHeader = document.getElementById("app-header");
@@ -2148,12 +2151,15 @@
       }
 
       function confirmSheet(title, body, confirmLabel) {
+        modalPrevFocus = document.activeElement;
         elModalTitle.textContent = title;
         elModalBody.textContent = body;
         elModalConfirm.textContent = confirmLabel || "Continue";
         elModal.setAttribute("aria-hidden", "false");
         elModal.classList.add("open");
-        setTimeout(() => elModalConfirm.focus(), 40);
+        setTimeout(() => {
+          if (elModal.classList.contains("open")) elModalConfirm.focus();
+        }, 40);
         return new Promise((resolve) => {
           modalResolve = resolve;
         });
@@ -2163,8 +2169,13 @@
         if (!elModal.classList.contains("open")) return;
         elModal.classList.remove("open");
         elModal.setAttribute("aria-hidden", "true");
+        const restoreEl = modalPrevFocus;
+        modalPrevFocus = null;
         const fn = modalResolve;
         modalResolve = null;
+        if (restoreEl && typeof restoreEl.focus === "function" && document.contains(restoreEl)) {
+          try { restoreEl.focus(); } catch {}
+        }
         if (fn) fn(Boolean(result));
       }
 
@@ -2254,10 +2265,17 @@
       /* Keyboard shortcuts matching macOS & Windows HIG */
       document.addEventListener("keydown", (e) => {
         if (elModal.classList.contains("open")) {
+          if (e.key === "Tab") {
+            e.preventDefault();
+            if (document.activeElement === elModalCancel) elModalConfirm.focus();
+            else elModalCancel.focus();
+            return;
+          }
           if (e.key === "Escape") { e.preventDefault(); closeModal(false); }
           if (e.key === "Enter") {
             e.preventDefault();
-            closeModal(document.activeElement !== elModalCancel);
+            if (document.activeElement === elModalConfirm) closeModal(true);
+            else if (document.activeElement === elModalCancel) closeModal(false);
           }
           return;
         }
@@ -2267,7 +2285,7 @@
           return;
         }
         const mod = state.platform === "darwin" ? e.metaKey : e.ctrlKey;
-        if (!mod) return;
+        if (!mod || e.altKey) return;
         const k = e.key.toLowerCase();
         if (k === "w" || (state.platform === "darwin" && k === "q")) {
           e.preventDefault();
@@ -2276,6 +2294,7 @@
         }
         const curScr = state.view && state.view.screen;
         if (curScr === "login" || curScr === "loading") return;
+        if (e.target && e.target.closest && e.target.closest("input, textarea")) return;
         if (k === "r") { e.preventDefault(); sendAction("checkin"); }
         else if (k === "1") { e.preventDefault(); sendAction("load_day", { dayKey: "yesterday" }); }
         else if (k === "2") { e.preventDefault(); sendAction("load_day", { dayKey: "today" }); }
@@ -2289,6 +2308,14 @@
       function getMytMinutes() {
         const d = new Date(Date.now() + 8 * 3600 * 1000);
         return d.getUTCHours() * 60 + d.getUTCMinutes();
+      }
+
+      function getMytDateIso() {
+        const d = new Date(Date.now() + 8 * 3600 * 1000);
+        const y = d.getUTCFullYear();
+        const m = String(d.getUTCMonth() + 1).padStart(2, "0");
+        const day = String(d.getUTCDate()).padStart(2, "0");
+        return `${y}-${m}-${day}`;
       }
 
       function parseHHMM(raw) {
@@ -2330,6 +2357,14 @@
       function refreshCountdowns() {
         const tags = elCardBody.querySelectorAll("[data-cd-start]");
         if (!tags.length) return;
+        const viewDate = state.view && state.view.dateIso ? String(state.view.dateIso).slice(0, 10) : "";
+        if (viewDate && viewDate !== getMytDateIso()) {
+          tags.forEach((el) => {
+            el.hidden = true;
+            el.innerHTML = "";
+          });
+          return;
+        }
         const nowM = getMytMinutes();
         tags.forEach((el) => {
           const cd = computeCountdown(el.getAttribute("data-cd-start"), el.getAttribute("data-cd-end"), nowM);
@@ -2682,7 +2717,11 @@
               note: "Connecting to GitHub…",
             });
           }
-          sendAction("apply_update");
+          sendAction("apply_update")
+            .then((r) => {
+              if (!r || !r.ok) renderTopStack(state);
+            })
+            .catch(() => renderTopStack(state));
         });
 
         updCtrl.els.btnDismiss.addEventListener("click", () => {
@@ -2698,7 +2737,11 @@
               headline: `${ver} ready`,
               note: "Will install automatically when you quit",
             });
-            sendAction("cancel_auto_restart");
+            sendAction("cancel_auto_restart")
+              .then((r) => {
+                if (!r || !r.ok) renderTopStack(state);
+              })
+              .catch(() => renderTopStack(state));
             return;
           }
           updCtrl.dismissPending = true;
@@ -2993,6 +3036,7 @@
         }
 
         /* Preserve live form inputs on login/auth-error if only wifi chip or HUD updated */
+        const cObj = v.course || {};
         const sig = JSON.stringify({
           screen: screen,
           kind: v.kind,
@@ -3004,6 +3048,13 @@
           message: v.message || "",
           askPin: Boolean(v.askPin),
           isAuthError: Boolean(v.isAuthError),
+          authUser: v.authUser || "",
+          canInlinePw: Boolean(v.canInlinePw),
+          casCode: v.casCode || "",
+          btnLabel: v.btnLabel || "",
+          ctaLabel: v.ctaLabel || "",
+          targetSettingId: v.targetSettingId || "",
+          courseKey: `${cObj.settingId || ""}:${cObj.title || ""}:${cObj.roomLabel || ""}:${cObj.timeRange || ""}`,
           offline: Boolean(v.offline),
           dateIso: v.dateIso,
           dateLabel: v.dateLabel,
@@ -3013,20 +3064,32 @@
           apMessage: v.apMessage,
           error: v.error,
           classesLen: (v.classes || []).length,
-          classesKey: (v.classes || []).map((c) => `${c.settingId}:${c.badge}`).join("|"),
-          statsKey: (v.courses || []).map((c) => `${c.courseCode}:${c.ratePercent}:${c.skipLabel}`).join("|"),
+          classesKey: (v.classes || [])
+            .map((c) => `${c.settingId}:${c.badge}:${c.canCheckin ? 1 : 0}:${c.title || ""}:${c.roomLabel || ""}`)
+            .join("|"),
+          statsKey: (v.courses || []).map((c) => `${c.courseCode}:${c.ratePercent}:${c.skipLabel}:${c.meta || ""}`).join("|"),
+          semesterId: v.semesterId || "",
+          thresholdPercent: v.thresholdPercent || 80,
           overallRate: v.overallRatePercent,
           savedKey: (v.savedAccounts || []).join(","),
           activeAccount: v.activeAccount || "",
           canGoBack: Boolean(v.canGoBack),
           chooserMode: Boolean(v.chooserMode),
+          focusPassword: Boolean(v.focusPassword),
           heading: v.heading || "",
           subtitle: v.subtitle || "",
           prefill: v.prefillUser,
         });
         if (sig === lastScreenSig) return;
+        const navChanged =
+          screen !== lastScreen ||
+          String(v.activeDay || "") !== lastDayKey ||
+          Number(v.dayOffset || 0) !== lastDayOffset;
         lastScreenSig = sig;
         lastScreen = screen;
+        lastDayKey = String(v.activeDay || "");
+        lastDayOffset = Number(v.dayOffset || 0);
+        if (navChanged) elCardBody.scrollTop = 0;
 
         function wireRowCheckins(container) {
           container.querySelectorAll("[data-row-checkin]").forEach((btn) => {
@@ -3051,7 +3114,7 @@
         if (screen === "today") {
           const isOk = v.kind === "signed_in" || v.kind === "already_signed_in";
           const c = v.course || {};
-          const statusTxt = isOk ? "" : (v.headline || "No open attendance");
+          const statusTxt = isOk ? "" : (v.headline != null ? v.headline : "No open attendance");
           const statusTone = statusTxt === "All signed in" ? "success" : (v.offline ? "warn" : "neutral");
           let body = `<div class="view-stage">`;
           body += renderDateStrip(v.dateLabel || v.dateIso || "", statusTxt, statusTone, v.weekLabel || "", v.holiday || "");

@@ -245,6 +245,7 @@ def check_for_update(
     platform: Optional[str] = None,
     fetch_fn: Optional[Callable[[str, Dict[str, str], float], Any]] = None,
     timeout: float = 4.0,
+    raise_on_error: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Query GitHub latest release and return update metadata if newer version exists."""
     plat = platform or sys.platform
@@ -261,6 +262,8 @@ def check_for_update(
             if isinstance(raw, tuple):
                 status, payload = raw
                 if int(status) != 200:
+                    if raise_on_error:
+                        raise RuntimeError(f"GitHub releases returned HTTP {status}")
                     return None
                 data = json.loads(payload.decode("utf-8") if isinstance(payload, (bytes, bytearray)) else str(payload))
             elif isinstance(raw, (bytes, bytearray, str)):
@@ -268,12 +271,16 @@ def check_for_update(
             elif isinstance(raw, dict):
                 data = raw
             else:
+                if raise_on_error:
+                    raise RuntimeError("Invalid GitHub releases payload")
                 return None
             break
         except Exception as exc:
             if attempt < attempts and is_transient_network_error(exc):
                 time.sleep(1.5)
                 continue
+            if raise_on_error:
+                raise
             return None
     if not isinstance(data, dict):
         return None
@@ -603,7 +610,9 @@ def stage_update(
                 emit_phase("installing", "Preparing Attendance.app…", progress=1.0, indeterminate=True)
                 subprocess.run(["ditto", str(src_app), str(staged_app)], check=True)
             finally:
-                subprocess.run(["hdiutil", "detach", "-quiet", str(mnt_dir)], check=False)
+                det = subprocess.run(["hdiutil", "detach", "-quiet", str(mnt_dir)], check=False)
+                if det.returncode != 0:
+                    subprocess.run(["hdiutil", "detach", "-force", "-quiet", str(mnt_dir)], check=False)
 
             dmg_path.unlink(missing_ok=True)
             emit_phase("installing", "Verifying update…", progress=1.0, indeterminate=True)
@@ -707,27 +716,33 @@ def commit_staged_update(
         if not tmp_exe.is_file():
             raise RuntimeError("Staged Windows executable is no longer available.")
         bat_path = exe_path.parent / "_xmum_update.bat"
-        relaunch_line = f"start \"\" \"{exe_path}\"\r\n" if relaunch else ""
+        src_esc = str(tmp_exe).replace("%", "%%")
+        dst_esc = str(exe_path).replace("%", "%%")
+        relaunch_line = 'start "" "!DST!"\r\n' if relaunch else ""
         bat_path.write_text(
             "@echo off\r\n"
             "chcp 65001 >NUL\r\n"
+            "setlocal disabledelayedexpansion\r\n"
+            f'set "SRC={src_esc}"\r\n'
+            f'set "DST={dst_esc}"\r\n'
             "setlocal enabledelayedexpansion\r\n"
-            f":wait\r\ntasklist /FI \"PID eq {target_pid}\" 2>NUL | find \"{target_pid}\" >NUL\r\n"
+            f':wait\r\ntasklist /FI "PID eq {target_pid}" 2>NUL | find "{target_pid}" >NUL\r\n'
             "if not errorlevel 1 (\r\n  ping -n 2 127.0.0.1 >NUL\r\n  goto wait\r\n)\r\n"
             "set RETRIES=0\r\n"
             ":swap\r\n"
-            f"move /Y \"{tmp_exe}\" \"{exe_path}\" >NUL 2>&1\r\n"
+            'move /Y "!SRC!" "!DST!" >NUL 2>&1\r\n'
             "if errorlevel 1 (\r\n"
             "  set /a RETRIES+=1\r\n"
             "  if !RETRIES! LSS 15 (\r\n"
             "    ping -n 2 127.0.0.1 >NUL\r\n"
             "    goto swap\r\n"
             "  )\r\n"
+            '  if exist "!SRC!" del /F /Q "!SRC!" >NUL 2>&1\r\n'
             "  goto done\r\n"
             ")\r\n"
             f"{relaunch_line}"
             ":done\r\n"
-            "del \"%~f0\"\r\n",
+            'del "%~f0"\r\n',
             encoding="utf-8",
         )
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -930,7 +945,10 @@ def detect_install_location_prompt(
 
 
 def _ps_single_quote(val: str) -> str:
-    return "'" + str(val).replace("'", "''") + "'"
+    s = str(val)
+    for ch in ("'", "\u2018", "\u2019", "\u201a", "\u201b"):
+        s = s.replace(ch, "''")
+    return "'" + s + "'"
 
 
 def install_app_to_standard_location(
@@ -1022,23 +1040,33 @@ def install_app_to_standard_location(
         ps_cmd = (
             "$ws = New-Object -ComObject WScript.Shell; "
             "$desk = [Environment]::GetFolderPath('Desktop'); "
-            f"if (-not $desk) {{ $desk = {_ps_single_quote(str(fallback_desktop))} }}; "
+            "if (-not $desk) { $desk = $env:XMUM_FALLBACK_DESK }; "
             "$desktopLnk = Join-Path $desk 'XMUM Attendance.lnk'; "
-            f"foreach ($lnkPath in @({_ps_single_quote(str(start_menu_lnk))}, $desktopLnk)) {{ "
+            "foreach ($lnkPath in @($env:XMUM_START_LNK, $desktopLnk)) { "
             "try { "
             "$sc = $ws.CreateShortcut($lnkPath); "
-            f"$sc.TargetPath = {_ps_single_quote(str(target_exe))}; "
-            f"$sc.WorkingDirectory = {_ps_single_quote(str(target_dir))}; "
-            f"$sc.IconLocation = {_ps_single_quote(str(target_exe) + ',0')}; "
+            "$sc.TargetPath = $env:XMUM_TARGET_EXE; "
+            "$sc.WorkingDirectory = $env:XMUM_TARGET_DIR; "
+            "$sc.IconLocation = ($env:XMUM_TARGET_EXE + ',0'); "
             "$sc.Description = 'XMUM Attendance'; "
             "$sc.Save(); "
             "} catch {} }"
+        )
+        ps_env = dict(os.environ)
+        ps_env.update(
+            {
+                "XMUM_FALLBACK_DESK": str(fallback_desktop),
+                "XMUM_START_LNK": str(start_menu_lnk),
+                "XMUM_TARGET_EXE": str(target_exe),
+                "XMUM_TARGET_DIR": str(target_dir),
+            }
         )
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         subprocess.run(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
             capture_output=True,
             check=False,
+            env=ps_env,
             creationflags=creationflags,
         )
         subprocess.Popen([str(target_exe)], close_fds=True)

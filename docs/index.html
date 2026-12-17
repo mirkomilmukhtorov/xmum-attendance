@@ -1646,7 +1646,7 @@
           </svg>
           <span>Phone</span>
         </button>
-        <span id="version-label">v1.9.14</span>
+        <span id="version-label">v1.9.15</span>
       </nav>
     </div>
     <div class="scroll-progress" id="scroll-progress" aria-hidden="true"></div>
@@ -1931,6 +1931,8 @@
       window.addEventListener("scroll", syncNav, { passive: true });
       syncNav();
 
+      var syncParallaxMetrics = function () {};
+
       // Detect iOS in-app browsers (Telegram, Instagram, Facebook, Line, WeChat, TikTok, etc.)
       (function initInAppBanner() {
         var banner = document.getElementById("inapp-banner");
@@ -1944,7 +1946,10 @@
           banner.hidden = false;
         }
         if (closeBtn) {
-          closeBtn.addEventListener("click", function () { banner.hidden = true; });
+          closeBtn.addEventListener("click", function () {
+            banner.hidden = true;
+            syncParallaxMetrics();
+          });
         }
       })();
 
@@ -2042,10 +2047,14 @@
           dlHintActions.hidden = true;
         }
         dlHint.hidden = false;
+        syncParallaxMetrics();
       }
 
       if (dlHintClose && dlHint) {
-        dlHintClose.addEventListener("click", function () { dlHint.hidden = true; });
+        dlHintClose.addEventListener("click", function () {
+          dlHint.hidden = true;
+          syncParallaxMetrics();
+        });
       }
 
       document.querySelectorAll("[data-dl-hint]").forEach(function (link) {
@@ -2070,6 +2079,7 @@
         deviceFrame.setAttribute("data-form", name === "ios" || name === "android" ? "phone" : "desktop");
         deviceFrame.setAttribute("data-os", name);
         placeThumb(activeBtn, instant);
+        syncParallaxMetrics();
       }
 
       segBtns.forEach(function (btn, idx) {
@@ -2094,18 +2104,45 @@
       selectPlatform(currentPlatform, true);
 
       // Copy helpers
+      function fallbackCopyText(txt) {
+        try {
+          var ta = document.createElement("textarea");
+          ta.value = txt;
+          ta.setAttribute("readonly", "");
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          ta.style.pointerEvents = "none";
+          ta.style.left = "-9999px";
+          document.body.appendChild(ta);
+          ta.focus();
+          ta.select();
+          var ok = false;
+          try { ok = document.execCommand("copy"); } catch (e) {}
+          document.body.removeChild(ta);
+          return ok;
+        } catch (e) {
+          return false;
+        }
+      }
+
       function bindCopy(el) {
         var labelSpan = el.querySelector("span") || el;
         var orig = labelSpan.textContent;
         var timer = 0;
+        function markCopied() {
+          clearTimeout(timer);
+          labelSpan.textContent = "Copied";
+          timer = setTimeout(function () { labelSpan.textContent = orig; }, 1800);
+        }
         el.addEventListener("click", function () {
           var txt = el.getAttribute("data-copy") || "";
-          if (!navigator.clipboard || !navigator.clipboard.writeText) return;
-          navigator.clipboard.writeText(txt).then(function () {
-            clearTimeout(timer);
-            labelSpan.textContent = "Copied";
-            timer = setTimeout(function () { labelSpan.textContent = orig; }, 1800);
-          });
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(txt).then(markCopied).catch(function () {
+              if (fallbackCopyText(txt)) markCopied();
+            });
+          } else if (fallbackCopyText(txt)) {
+            markCopied();
+          }
         });
       }
       document.querySelectorAll("[data-copy]").forEach(bindCopy);
@@ -2256,19 +2293,35 @@
         }
       ];
 
+      var iosDoneMem = null;
+
+      function normalizeIosDone(arr) {
+        var out = [];
+        if (!Array.isArray(arr)) return out;
+        arr.forEach(function (id) {
+          if ((id === "scriptable" || id === "shortcut") && out.indexOf(id) < 0) {
+            out.push(id);
+          }
+        });
+        return out;
+      }
+
       function loadIosDone() {
         try {
           var raw = localStorage.getItem("xmum_ios_setup_done");
-          var parsed = raw ? JSON.parse(raw) : [];
-          if (!Array.isArray(parsed)) return [];
-          return parsed.filter(function (id) { return id === "scriptable" || id === "shortcut"; });
-        } catch (e) {
-          return [];
-        }
+          if (raw) {
+            var clean = normalizeIosDone(JSON.parse(raw));
+            iosDoneMem = clean.slice();
+            return clean;
+          }
+        } catch (e) {}
+        return iosDoneMem ? iosDoneMem.slice() : [];
       }
 
       function saveIosDone(arr) {
-        try { localStorage.setItem("xmum_ios_setup_done", JSON.stringify(arr)); } catch (e) {}
+        var clean = normalizeIosDone(arr);
+        iosDoneMem = clean.slice();
+        try { localStorage.setItem("xmum_ios_setup_done", JSON.stringify(clean)); } catch (e) {}
       }
 
       function renderIosSetupSheet() {
@@ -2320,7 +2373,9 @@
               cur.push(id);
               saveIosDone(cur);
             }
-            setTimeout(renderIosSetupSheet, 120);
+            setTimeout(function () {
+              if (activeSheetKey === "ios-setup" && !sheet.hidden) renderIosSetupSheet();
+            }, 120);
           });
         });
         var resetBtn = document.getElementById("ios-reset-steps");
@@ -2328,15 +2383,20 @@
           resetBtn.addEventListener("click", function () {
             saveIosDone([]);
             renderIosSetupSheet();
+            var firstStep = sheetBody.querySelector("[data-ios-step]");
+            if (firstStep && firstStep.focus) firstStep.focus();
+            else if (sheetClose && sheetClose.focus) sheetClose.focus();
           });
         }
       }
 
       var sheetCloseTimer = 0;
+      var activeSheetKey = "";
 
       function openSheet(kind) {
         clearTimeout(sheetCloseTimer);
         var key = kind === "current" ? (currentPlatform === "ios" ? "ios-setup" : currentPlatform) : kind;
+        activeSheetKey = key;
         var data = sheetContent[key] || sheetContent.macos;
         prevFocus = document.activeElement;
         sheetTitle.textContent = data.title;
@@ -2356,6 +2416,9 @@
 
       function closeSheet() {
         clearTimeout(sheetCloseTimer);
+        activeSheetKey = "";
+        drag = null;
+        sheetPanel.style.transition = "";
         sheet.classList.remove("open");
         document.documentElement.removeAttribute("data-sheet-open");
         sheetPanel.style.transform = "";
@@ -2370,7 +2433,31 @@
       });
       sheetClose.addEventListener("click", closeSheet);
       sheet.addEventListener("click", function (e) { if (e.target === sheet) closeSheet(); });
-      window.addEventListener("keydown", function (e) { if (e.key === "Escape" && !sheet.hidden) closeSheet(); });
+      window.addEventListener("keydown", function (e) {
+        if (sheet.hidden) return;
+        if (e.key === "Escape") {
+          e.preventDefault();
+          closeSheet();
+          return;
+        }
+        if (e.key === "Tab") {
+          var focusables = Array.prototype.slice
+            .call(sheetPanel.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'))
+            .filter(function (el) { return !el.hidden && el.offsetParent !== null; });
+          if (!focusables.length) return;
+          var first = focusables[0];
+          var last = focusables[focusables.length - 1];
+          if (e.shiftKey) {
+            if (document.activeElement === first || !sheetPanel.contains(document.activeElement)) {
+              e.preventDefault();
+              last.focus();
+            }
+          } else if (document.activeElement === last || !sheetPanel.contains(document.activeElement)) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
+      });
 
       // Swipe-to-dismiss on mobile bottom sheet (handle + header strip)
       var drag = null;
@@ -2573,6 +2660,16 @@
           }
         }
 
+        var parallaxSyncTimer = 0;
+        syncParallaxMetrics = function () {
+          clearTimeout(parallaxSyncTimer);
+          parallaxSyncTimer = setTimeout(function () {
+            measure();
+            if (rmQuery && rmQuery.matches) resetParallax();
+            else applyFrame(Math.max(0, window.scrollY || 0));
+          }, 40);
+        };
+
         if (!(rmQuery && rmQuery.matches)) {
           measure();
           applyFrame(pxState.curY);
@@ -2583,14 +2680,6 @@
           if (rmQuery && rmQuery.matches) resetParallax();
           else applyFrame(Math.max(0, window.scrollY || 0));
         }, { passive: true });
-        segBtns.forEach(function (btn) {
-          btn.addEventListener("click", function () {
-            setTimeout(function () {
-              measure();
-              if (!(rmQuery && rmQuery.matches)) applyFrame(Math.max(0, window.scrollY || 0));
-            }, 40);
-          });
-        });
         if (rmQuery && rmQuery.addEventListener) {
           rmQuery.addEventListener("change", function () {
             if (rmQuery.matches) resetParallax();

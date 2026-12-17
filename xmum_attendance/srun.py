@@ -364,7 +364,13 @@ def srun_login(
     err_str = str(res.get("error") or "").strip().lower()
     res_str = str(res.get("res") or "").strip().lower()
     suc_str = str(res.get("suc_msg") or "").strip().lower()
-    ok = err_str == "ok" or res_str == "ok" or suc_str == "login_ok"
+    err_msg_raw = str(res.get("error_msg") or res.get("ploy_msg") or "")
+    already_online_conflict = (
+        "ip_already_online_error" in suc_str
+        or "ip_already_online_error" in err_str
+        or "ip_already_online_error" in err_msg_raw.lower()
+    )
+    ok = (not already_online_conflict) and (err_str == "ok" or res_str == "ok" or suc_str == "login_ok")
     if ok:
         return {
             "ok": True,
@@ -372,11 +378,17 @@ def srun_login(
             "ip": str(res.get("client_ip") or resolved_ip),
             "raw": res,
         }
-    err_msg = str(res.get("error_msg") or res.get("ploy_msg") or res.get("error") or "Srun portal login failed")
+    err_msg = str(
+        res.get("error_msg")
+        or res.get("ploy_msg")
+        or (res.get("suc_msg") if already_online_conflict else "")
+        or res.get("error")
+        or "Srun portal login failed"
+    )
     return {
         "ok": False,
         "auth_failed": _is_srun_auth_error(res),
-        "already_online_conflict": "ip_already_online_error" in err_msg.lower() or "ip_already_online_error" in suc_str,
+        "already_online_conflict": already_online_conflict,
         "ip": resolved_ip,
         "error": err_msg,
         "raw": res,
@@ -426,7 +438,7 @@ def ensure_srun_portal_login(
     logged_out_prev = False
     if already_online and (force_reauth or (cur_user and cur_user.upper() != clean_user.upper())):
         try:
-            srun_logout(
+            logout_res = srun_logout(
                 cur_user or clean_user,
                 ip=cur_ip,
                 ac_id=ac_id,
@@ -435,7 +447,7 @@ def ensure_srun_portal_login(
                 get_fn=get_fn,
                 sleep_fn=sleep_fn,
             )
-            logged_out_prev = True
+            logged_out_prev = bool(isinstance(logout_res, dict) and logout_res.get("ok"))
             sleep_fn(0.5)
         except Exception:
             pass
@@ -457,7 +469,7 @@ def ensure_srun_portal_login(
     # If the gateway still reports ip_already_online_error, force logout once and retry login
     if not login_res.get("ok") and login_res.get("already_online_conflict") and not logged_out_prev:
         try:
-            srun_logout(
+            logout_res2 = srun_logout(
                 cur_user or clean_user,
                 ip=login_res.get("ip") or cur_ip,
                 ac_id=ac_id,
@@ -466,6 +478,8 @@ def ensure_srun_portal_login(
                 get_fn=get_fn,
                 sleep_fn=sleep_fn,
             )
+            if isinstance(logout_res2, dict) and logout_res2.get("ok"):
+                logged_out_prev = True
             sleep_fn(0.5)
             login_res = srun_login(
                 clean_user,
@@ -477,6 +491,8 @@ def ensure_srun_portal_login(
                 get_fn=get_fn,
                 platform=platform,
             )
+            if login_res.get("ok"):
+                logged_out_prev = True
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 

@@ -1,6 +1,7 @@
 """Native desktop notifications and smart back-to-back open-attendance watcher."""
 from __future__ import annotations
 
+import base64
 import shutil
 import subprocess
 import sys
@@ -26,11 +27,20 @@ def _escape_applescript(text: str) -> str:
 
 
 def _escape_ps_single(text: str) -> str:
-    return str(text or "").replace("'", "''").replace("\r", " ").replace("\n", " ")
+    s = str(text or "").replace("\r", " ").replace("\n", " ")
+    for ch in ("'", "\u2018", "\u2019", "\u201a", "\u201b"):
+        s = s.replace(ch, "''")
+    return s
 
 
-def _default_run_notify(cmd: List[str]) -> int:
-    kwargs: Dict[str, Any] = {"capture_output": True, "text": True, "timeout": 10}
+def _ps_b64_utf8_expr(text: str) -> str:
+    clean = str(text or "").replace("\r", " ").replace("\n", " ")
+    b64 = base64.b64encode(clean.encode("utf-8")).decode("ascii")
+    return f"[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{b64}'))"
+
+
+def _default_run_notify(cmd: List[str], *, timeout: int = 10) -> int:
+    kwargs: Dict[str, Any] = {"capture_output": True, "text": True, "timeout": timeout}
     if sys.platform == "win32" and hasattr(subprocess, "CREATE_NO_WINDOW"):
         kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
     proc = subprocess.run(cmd, **kwargs)
@@ -63,15 +73,23 @@ def send_notification(
                 "Add-Type -AssemblyName System.Windows.Forms; "
                 "Add-Type -AssemblyName System.Drawing; "
                 "$n = New-Object System.Windows.Forms.NotifyIcon; "
+                "try { "
                 "$n.Icon = [System.Drawing.SystemIcons]::Information; "
-                f"$n.BalloonTipTitle = '{_escape_ps_single(title)}'; "
-                f"$n.BalloonTipText = '{_escape_ps_single(message)}'; "
+                f"$n.BalloonTipTitle = {_ps_b64_utf8_expr(title)}; "
+                f"$n.BalloonTipText = {_ps_b64_utf8_expr(message)}; "
                 "$n.Visible = $true; "
-                "$n.ShowBalloonTip(7000); "
-                "Start-Sleep -Seconds 7; "
-                "$n.Dispose()"
+                "$n.ShowBalloonTip(5000); "
+                "Start-Sleep -Seconds 5; "
+                "} finally { "
+                "$n.Visible = $false; "
+                "$n.Dispose() "
+                "}"
             )
-            res = runner(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", ps_script])
+            cmd = ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", ps_script]
+            if run_fn is None:
+                res = _default_run_notify(cmd, timeout=20)
+            else:
+                res = runner(cmd)
             rc = res[0] if isinstance(res, tuple) else int(res)
             return rc == 0
 
