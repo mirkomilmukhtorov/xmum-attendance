@@ -3,16 +3,20 @@ package com.xmum.attendance
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
+import java.security.MessageDigest
+import java.util.zip.ZipFile
 
 data class ReleaseUpdate(
     val version: String,
     val tag: String,
     val downloadUrl: String,
-    val isDirectApk: Boolean = downloadUrl.lowercase().endsWith(".apk")
+    val isDirectApk: Boolean = downloadUrl.lowercase().endsWith(".apk"),
+    val expectedSha256: String = ""
 )
 
 data class DownloadProgress(
@@ -30,6 +34,49 @@ object UpdateChecker {
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com"
     )
+    private const val AUTO_FAIL_COOLDOWN_MS = 6L * 60L * 60L * 1000L
+
+    fun shouldAutoDownload(
+        failedVersion: String?,
+        failedAtMs: Long,
+        targetVersion: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val target = targetVersion.trim().removePrefix("v").removePrefix("V")
+        if (target.isEmpty()) return false
+        val failed = failedVersion?.trim()?.removePrefix("v")?.removePrefix("V").orEmpty()
+        if (failed != target) return true
+        return failedAtMs <= 0L || (nowMs - failedAtMs) >= AUTO_FAIL_COOLDOWN_MS
+    }
+
+    fun sha256Hex(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).use { input ->
+            val buf = ByteArray(32 * 1024)
+            while (true) {
+                val r = input.read(buf)
+                if (r <= 0) break
+                md.update(buf, 0, r)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun verifyApkFile(file: File, expectedSha256: String = ""): Boolean {
+        if (!file.isFile || file.length() < 500_000L) return false
+        val hasManifest = try {
+            ZipFile(file).use { zf -> zf.getEntry("AndroidManifest.xml") != null }
+        } catch (_: Exception) {
+            false
+        }
+        if (!hasManifest) return false
+        val want = expectedSha256.trim().lowercase()
+        if (want.length == 64) {
+            val actual = try { sha256Hex(file) } catch (_: Exception) { return false }
+            if (actual != want) return false
+        }
+        return true
+    }
 
     fun parseVersion(tag: String): List<Int> {
         val clean = tag.trim().removePrefix("v").removePrefix("V")
@@ -83,6 +130,7 @@ object UpdateChecker {
             if (tag.isEmpty() || !isNewerVersion(tag, currentVersion)) return null
 
             var assetUrl = ""
+            var assetSha256 = ""
             val assets = data.optJSONArray("assets") ?: JSONArray()
             for (i in 0 until assets.length()) {
                 val a = assets.optJSONObject(i) ?: continue
@@ -90,6 +138,13 @@ object UpdateChecker {
                     val cand = a.optString("browser_download_url").trim()
                     if (isAllowedDownloadUrl(cand)) {
                         assetUrl = cand
+                        val digest = a.optString("digest").trim()
+                        if (digest.lowercase().startsWith("sha256:")) {
+                            val hex = digest.substringAfter(':').trim().lowercase()
+                            if (hex.length == 64 && hex.all { it in '0'..'9' || it in 'a'..'f' }) {
+                                assetSha256 = hex
+                            }
+                        }
                     }
                     break
                 }
@@ -102,7 +157,8 @@ object UpdateChecker {
                 version = tag.removePrefix("v").removePrefix("V"),
                 tag = tag,
                 downloadUrl = finalUrl,
-                isDirectApk = assetUrl.isNotBlank()
+                isDirectApk = assetUrl.isNotBlank(),
+                expectedSha256 = assetSha256
             )
         } catch (_: Exception) {
             null
@@ -137,6 +193,7 @@ object UpdateChecker {
         url: String,
         destFile: File,
         currentVersion: String = "1.0",
+        expectedSha256: String = "",
         onProgress: ((DownloadProgress) -> Unit)? = null
     ): File {
         if (!isAllowedDownloadUrl(url)) {
@@ -184,6 +241,7 @@ object UpdateChecker {
             var ewmaBps = 0.0
             val headerBytes = ByteArray(4)
             var headerCaptured = 0
+            val digest = MessageDigest.getInstance("SHA-256")
 
             onProgress?.invoke(
                 DownloadProgress(
@@ -206,6 +264,7 @@ object UpdateChecker {
                             headerCaptured += take
                         }
                         output.write(buf, 0, read)
+                        digest.update(buf, 0, read)
                         downloaded += read
                         val nowNs = System.nanoTime()
                         val dtSpeed = (nowNs - lastSpeedNs) / 1e9
@@ -241,6 +300,23 @@ object UpdateChecker {
             if (!isZipMagic || downloaded < 500_000L) {
                 tmpFile.delete()
                 throw IllegalStateException("Downloaded APK appears incomplete or invalid.")
+            }
+            val wantSha = expectedSha256.trim().lowercase()
+            if (wantSha.length == 64) {
+                val gotSha = digest.digest().joinToString("") { "%02x".format(it) }
+                if (gotSha != wantSha) {
+                    tmpFile.delete()
+                    throw IllegalStateException("Downloaded APK failed checksum verification.")
+                }
+            }
+            val hasManifest = try {
+                ZipFile(tmpFile).use { zf -> zf.getEntry("AndroidManifest.xml") != null }
+            } catch (_: Exception) {
+                false
+            }
+            if (!hasManifest) {
+                tmpFile.delete()
+                throw IllegalStateException("Downloaded APK archive is corrupt.")
             }
             if (destFile.exists()) destFile.delete()
             if (!tmpFile.renameTo(destFile)) {

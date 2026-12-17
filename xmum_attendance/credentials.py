@@ -629,6 +629,7 @@ _DEFAULT_PREFS: Dict[str, Any] = {
     "watch_enabled": True,
     "sync_room_ap": True,
     "auto_checkin_ap": False,
+    "auto_update": True,
 }
 
 

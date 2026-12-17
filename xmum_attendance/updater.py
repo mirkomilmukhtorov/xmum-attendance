@@ -1,6 +1,7 @@
 """Pure-stdlib GitHub Release update checker and self-updater for Desktop installs."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shlex
@@ -20,6 +21,9 @@ from .client import build_ssl_context
 
 REPO_SLUG = "mirkomilmukhtorov/xmum-attendance"
 RELEASES_API_URL = f"https://api.github.com/repos/{REPO_SLUG}/releases/latest"
+
+_AUTO_UPDATE_FAIL_COOLDOWN_SEC = 6 * 3600
+_AUTO_UPDATE_MAX_FAILS = 2
 
 _ALLOWED_DOWNLOAD_HOSTS = {
     "github.com",
@@ -104,6 +108,128 @@ def detect_install_mode(
     return {"mode": "manual"}
 
 
+def can_auto_update(install_info: Optional[Dict[str, Any]] = None) -> bool:
+    """Return True only when the active installation is a writable packaged desktop app."""
+    info = install_info or detect_install_mode()
+    mode = info.get("mode", "manual")
+    if mode == "macos_app":
+        app_path = Path(info["app_path"])
+        if str(app_path).startswith("/Volumes/"):
+            return False
+        return os.access(app_path.parent, os.W_OK)
+    if mode == "windows_exe":
+        exe_path = Path(info["exe_path"])
+        return os.access(exe_path.parent, os.W_OK)
+    return False
+
+
+def default_updater_state_path(platform: Optional[str] = None) -> Path:
+    plat = platform or sys.platform
+    if plat == "win32":
+        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return Path(base) / "XMUM-Attendance" / "updater-state.json"
+    return Path.home() / ".xmum-attendance-updater.json"
+
+
+def load_auto_update_state(
+    state_path: Optional[Path] = None,
+    platform: Optional[str] = None,
+) -> Dict[str, Any]:
+    target = state_path or default_updater_state_path(platform=platform)
+    if not target.is_file():
+        return {}
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_auto_update_state(
+    state: Dict[str, Any],
+    state_path: Optional[Path] = None,
+    platform: Optional[str] = None,
+) -> None:
+    target = state_path or default_updater_state_path(platform=platform)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(target.suffix + ".tmp")
+        tmp.write_text(json.dumps(state or {}, indent=2), encoding="utf-8")
+        if (platform or sys.platform) != "win32":
+            try:
+                os.chmod(tmp, 0o600)
+            except Exception:
+                pass
+        tmp.replace(target)
+    except Exception:
+        pass
+
+
+def should_attempt_auto_update(
+    version: str,
+    *,
+    state_path: Optional[Path] = None,
+    platform: Optional[str] = None,
+    now_ts: Optional[float] = None,
+) -> bool:
+    """Guard against endless background retry loops on broken assets or offline networks."""
+    clean_ver = str(version or "").strip().lstrip("vV")
+    if not clean_ver:
+        return False
+    st = load_auto_update_state(state_path=state_path, platform=platform)
+    failed_ver = str(st.get("last_failed_version") or "").strip().lstrip("vV")
+    if failed_ver != clean_ver:
+        return True
+    fail_count = int(st.get("fail_count") or 0)
+    if fail_count >= _AUTO_UPDATE_MAX_FAILS:
+        return False
+    failed_at = float(st.get("failed_at") or 0.0)
+    ref_now = float(now_ts) if now_ts is not None else time.time()
+    if failed_at > 0 and (ref_now - failed_at) < _AUTO_UPDATE_FAIL_COOLDOWN_SEC:
+        return False
+    return True
+
+
+def record_auto_update_failure(
+    version: str,
+    error: str = "",
+    *,
+    state_path: Optional[Path] = None,
+    platform: Optional[str] = None,
+    now_ts: Optional[float] = None,
+) -> None:
+    clean_ver = str(version or "").strip().lstrip("vV")
+    if not clean_ver:
+        return
+    st = load_auto_update_state(state_path=state_path, platform=platform)
+    prev_ver = str(st.get("last_failed_version") or "").strip().lstrip("vV")
+    count = int(st.get("fail_count") or 0) + 1 if prev_ver == clean_ver else 1
+    ref_now = float(now_ts) if now_ts is not None else time.time()
+    save_auto_update_state(
+        {
+            "last_failed_version": clean_ver,
+            "failed_at": int(ref_now),
+            "fail_count": count,
+            "last_error": str(error or "")[:240],
+        },
+        state_path=state_path,
+        platform=platform,
+    )
+
+
+def clear_auto_update_failure(
+    *,
+    state_path: Optional[Path] = None,
+    platform: Optional[str] = None,
+) -> None:
+    target = state_path or default_updater_state_path(platform=platform)
+    try:
+        if target.exists():
+            target.unlink()
+    except Exception:
+        pass
+
+
 def _default_fetch_json(url: str, headers: Dict[str, str], timeout: float) -> Tuple[int, bytes]:
     req = urllib.request.Request(url, headers=headers, method="GET")
     opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=build_ssl_context()))
@@ -153,6 +279,8 @@ def check_for_update(
 
     asset_url = ""
     asset_name = ""
+    asset_sha256 = ""
+    asset_size = 0
     if target_asset:
         for asset in data.get("assets") or []:
             if asset.get("name") == target_asset:
@@ -160,6 +288,15 @@ def check_for_update(
                 if is_allowed_download_url(candidate):
                     asset_url = candidate
                     asset_name = target_asset
+                    raw_digest = str(asset.get("digest") or "").strip()
+                    if raw_digest.lower().startswith("sha256:"):
+                        cand_hex = raw_digest.split(":", 1)[1].strip().lower()
+                        if len(cand_hex) == 64 and all(ch in "0123456789abcdef" for ch in cand_hex):
+                            asset_sha256 = cand_hex
+                    try:
+                        asset_size = int(asset.get("size") or 0)
+                    except (TypeError, ValueError):
+                        asset_size = 0
                 break
 
     html_url = str(data.get("html_url") or f"https://github.com/{REPO_SLUG}/releases/latest")
@@ -169,6 +306,8 @@ def check_for_update(
         "release_url": html_url,
         "asset_url": asset_url,
         "asset_name": asset_name,
+        "asset_sha256": asset_sha256,
+        "asset_size": asset_size,
         "notes": str(data.get("body") or ""),
         "preserves_login_note": "Saved login & settings stay preserved.",
     }
@@ -179,6 +318,7 @@ def _download_file(
     dest: Path,
     on_progress: Optional[Callable[[str], None]] = None,
     on_detail: Optional[Callable[[Dict[str, Any]], None]] = None,
+    expected_sha256: str = "",
 ) -> None:
     if not is_allowed_download_url(url):
         raise ValueError(f"Refusing untrusted update URL: {url}")
@@ -188,6 +328,7 @@ def _download_file(
         urllib.request.HTTPSHandler(context=build_ssl_context()),
         _AllowedRedirectHandler(),
     )
+    hasher = hashlib.sha256()
     with opener.open(req, timeout=60.0) as resp:
         total = int(resp.headers.get("Content-Length") or 0)
         downloaded = 0
@@ -216,6 +357,7 @@ def _download_file(
                 if not chunk:
                     break
                 fh.write(chunk)
+                hasher.update(chunk)
                 downloaded += len(chunk)
                 now = time.monotonic()
 
@@ -248,6 +390,15 @@ def _download_file(
                     last_pct = pct
                     on_progress(f"Downloading update… {pct}%")
 
+        if expected_sha256:
+            actual_sha = hasher.hexdigest().lower()
+            if actual_sha != expected_sha256.strip().lower():
+                try:
+                    dest.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                raise RuntimeError("Downloaded update failed checksum verification.")
+
         if downloaded > 0:
             if on_progress and total > 0 and last_pct < 100:
                 on_progress("Downloading update… 100%")
@@ -262,6 +413,244 @@ def _download_file(
                         "indeterminate": False,
                     }
                 )
+
+
+def _verify_macos_app_bundle(app_dir: Path) -> None:
+    plist = app_dir / "Contents" / "Info.plist"
+    macos_dir = app_dir / "Contents" / "MacOS"
+    if not plist.is_file() or not macos_dir.is_dir():
+        raise RuntimeError("Staged Attendance.app bundle is incomplete.")
+    binaries = [p for p in macos_dir.iterdir() if p.is_file() and p.stat().st_size > 0]
+    if not binaries:
+        raise RuntimeError("Staged Attendance.app is missing its executable.")
+
+
+def _verify_windows_exe(exe_file: Path) -> None:
+    if not exe_file.is_file() or exe_file.stat().st_size < 500_000:
+        exe_file.unlink(missing_ok=True)
+        raise RuntimeError("Downloaded executable appears incomplete.")
+    with open(exe_file, "rb") as fh:
+        magic = fh.read(2)
+    if magic != b"MZ":
+        exe_file.unlink(missing_ok=True)
+        raise RuntimeError("Downloaded file is not a valid Windows executable.")
+
+
+def stage_update(
+    update_info: Dict[str, Any],
+    on_progress: Optional[Callable[[str], None]] = None,
+    install_info: Optional[Dict[str, Any]] = None,
+    on_detail: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> Dict[str, Any]:
+    """Download, verify, and unpack a desktop release without interrupting the running app."""
+    info = install_info or detect_install_mode()
+    mode = info.get("mode", "manual")
+    asset_url = str(update_info.get("asset_url") or "")
+    expected_sha256 = str(update_info.get("asset_sha256") or "").strip().lower()
+    ver = str(update_info.get("version") or update_info.get("tag") or "").strip().lstrip("vV")
+
+    def emit_phase(
+        phase: str,
+        message: str,
+        *,
+        progress: Optional[float] = None,
+        indeterminate: bool = True,
+    ) -> None:
+        if on_detail:
+            on_detail(
+                {
+                    "phase": phase,
+                    "message": message,
+                    "progress": progress,
+                    "indeterminate": indeterminate,
+                }
+            )
+        if on_progress:
+            on_progress(message)
+
+    if not asset_url or not is_allowed_download_url(asset_url):
+        return {"status": "unsupported", "mode": mode, "reason": "no_asset_url"}
+
+    if mode == "macos_app":
+        app_path = Path(info["app_path"])
+        if str(app_path).startswith("/Volumes/") or not os.access(app_path.parent, os.W_OK):
+            return {"status": "unsupported", "mode": mode, "reason": "not_writable"}
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix="xmum-update-"))
+        dmg_path = tmp_dir / "XMUM-Attendance-macOS.dmg"
+        mnt_dir = tmp_dir / "mnt"
+        staged_app = tmp_dir / "Attendance.app"
+        mnt_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            emit_phase("connecting", "Connecting to GitHub…", progress=0.0, indeterminate=True)
+            _download_file(
+                asset_url,
+                dmg_path,
+                on_progress=on_progress,
+                on_detail=on_detail,
+                expected_sha256=expected_sha256,
+            )
+
+            emit_phase("installing", "Mounting installer…", progress=1.0, indeterminate=True)
+            subprocess.run(
+                ["hdiutil", "attach", "-nobrowse", "-quiet", "-mountpoint", str(mnt_dir), str(dmg_path)],
+                check=True,
+            )
+            try:
+                src_app = mnt_dir / "Attendance.app"
+                if not src_app.exists():
+                    raise RuntimeError("Attendance.app not found inside DMG")
+                emit_phase("installing", "Preparing Attendance.app…", progress=1.0, indeterminate=True)
+                subprocess.run(["ditto", str(src_app), str(staged_app)], check=True)
+            finally:
+                subprocess.run(["hdiutil", "detach", "-quiet", str(mnt_dir)], check=False)
+
+            dmg_path.unlink(missing_ok=True)
+            emit_phase("installing", "Verifying update…", progress=1.0, indeterminate=True)
+            subprocess.run(["xattr", "-cr", str(staged_app)], check=False)
+            _verify_macos_app_bundle(staged_app)
+            return {
+                "status": "staged",
+                "mode": "macos_app",
+                "version": ver,
+                "app_path": str(app_path),
+                "staged_app": str(staged_app),
+                "tmp_dir": str(tmp_dir),
+            }
+        except Exception:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
+
+    if mode == "windows_exe":
+        exe_path = Path(info["exe_path"])
+        if not os.access(exe_path.parent, os.W_OK):
+            return {"status": "unsupported", "mode": mode, "reason": "not_writable"}
+        tmp_exe = exe_path.with_suffix(".exe.new")
+        try:
+            emit_phase("connecting", "Connecting to GitHub…", progress=0.0, indeterminate=True)
+            _download_file(
+                asset_url,
+                tmp_exe,
+                on_progress=on_progress,
+                on_detail=on_detail,
+                expected_sha256=expected_sha256,
+            )
+            emit_phase("installing", "Verifying update…", progress=1.0, indeterminate=True)
+            _verify_windows_exe(tmp_exe)
+            return {
+                "status": "staged",
+                "mode": "windows_exe",
+                "version": ver,
+                "exe_path": str(exe_path),
+                "staged_exe": str(tmp_exe),
+            }
+        except Exception:
+            tmp_exe.unlink(missing_ok=True)
+            raise
+
+    return {"status": "unsupported", "mode": mode, "reason": "unsupported_mode"}
+
+
+def commit_staged_update(
+    staged_info: Dict[str, Any],
+    *,
+    relaunch: bool = True,
+    pid: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Spawn a detached swap helper to apply a previously staged update after this process exits."""
+    if not isinstance(staged_info, dict) or staged_info.get("status") != "staged":
+        raise ValueError("No staged update ready to commit")
+
+    mode = str(staged_info.get("mode") or "")
+    target_pid = int(pid if pid is not None else os.getpid())
+
+    if mode == "macos_app":
+        app_path = Path(str(staged_info["app_path"]))
+        staged_app = Path(str(staged_info["staged_app"]))
+        tmp_dir = Path(str(staged_info["tmp_dir"]))
+        if not staged_app.exists():
+            raise RuntimeError("Staged macOS app bundle is no longer available.")
+        backup_path = app_path.parent / f".{app_path.name}.prev"
+        swap_script = tmp_dir / "swap.sh"
+        relaunch_line = f"  open -a {shlex.quote(str(app_path))}\n" if relaunch else ""
+        swap_script.write_text(
+            "#!/bin/sh\n"
+            f"PID={target_pid}\n"
+            "while kill -0 \"$PID\" 2>/dev/null; do sleep 0.2; done\n"
+            f"APP={shlex.quote(str(app_path))}\n"
+            f"STAGED={shlex.quote(str(staged_app))}\n"
+            f"BACKUP={shlex.quote(str(backup_path))}\n"
+            f"TMPDIR={shlex.quote(str(tmp_dir))}\n"
+            "rm -rf \"$BACKUP\"\n"
+            "if [ -e \"$APP\" ]; then mv \"$APP\" \"$BACKUP\" || exit 1; fi\n"
+            "if mv \"$STAGED\" \"$APP\"; then\n"
+            "  rm -rf \"$BACKUP\"\n"
+            "  rm -rf \"$TMPDIR\"\n"
+            f"{relaunch_line}"
+            "else\n"
+            "  if [ -e \"$BACKUP\" ]; then mv \"$BACKUP\" \"$APP\"; fi\n"
+            "  rm -rf \"$TMPDIR\"\n"
+            "  exit 1\n"
+            "fi\n",
+            encoding="utf-8",
+        )
+        os.chmod(swap_script, 0o700)
+        subprocess.Popen(["/bin/sh", str(swap_script)], start_new_session=True)
+        return {
+            "status": "restarting" if relaunch else "scheduled_on_quit",
+            "message": "Update ready — restarting Attendance…" if relaunch else "Update will install on exit.",
+        }
+
+    if mode == "windows_exe":
+        exe_path = Path(str(staged_info["exe_path"]))
+        tmp_exe = Path(str(staged_info["staged_exe"]))
+        if not tmp_exe.is_file():
+            raise RuntimeError("Staged Windows executable is no longer available.")
+        bat_path = exe_path.parent / "_xmum_update.bat"
+        relaunch_line = f"start \"\" \"{exe_path}\"\r\n" if relaunch else ""
+        bat_path.write_text(
+            "@echo off\r\n"
+            "setlocal\r\n"
+            f":wait\r\ntasklist /FI \"PID eq {target_pid}\" 2>NUL | find \"{target_pid}\" >NUL\r\n"
+            "if not errorlevel 1 (\r\n  timeout /t 1 /nobreak >NUL\r\n  goto wait\r\n)\r\n"
+            "set RETRIES=0\r\n"
+            ":swap\r\n"
+            f"move /Y \"{tmp_exe}\" \"{exe_path}\" >NUL 2>&1\r\n"
+            "if errorlevel 1 (\r\n"
+            "  set /a RETRIES+=1\r\n"
+            "  if %RETRIES% LSS 15 (\r\n"
+            "    timeout /t 1 /nobreak >NUL\r\n"
+            "    goto swap\r\n"
+            "  )\r\n"
+            "  goto done\r\n"
+            ")\r\n"
+            f"{relaunch_line}"
+            ":done\r\n"
+            "del \"%~f0\"\r\n",
+            encoding="utf-8",
+        )
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.Popen(["cmd", "/c", str(bat_path)], creationflags=creationflags)
+        return {
+            "status": "restarting" if relaunch else "scheduled_on_quit",
+            "message": "Update ready — restarting Attendance…" if relaunch else "Update will install on exit.",
+        }
+
+    raise ValueError(f"Unsupported staged update mode: {mode}")
+
+
+def cleanup_staged_update(staged_info: Optional[Dict[str, Any]]) -> None:
+    """Best-effort cleanup of an uncommitted staged update directory/file."""
+    if not isinstance(staged_info, dict):
+        return
+    mode = str(staged_info.get("mode") or "")
+    try:
+        if mode == "macos_app" and staged_info.get("tmp_dir"):
+            shutil.rmtree(str(staged_info["tmp_dir"]), ignore_errors=True)
+        elif mode == "windows_exe" and staged_info.get("staged_exe"):
+            Path(str(staged_info["staged_exe"])).unlink(missing_ok=True)
+    except Exception:
+        pass
 
 
 def apply_update(
@@ -317,76 +706,43 @@ def apply_update(
 
     if mode == "macos_app":
         app_path = Path(info["app_path"])
+        if not str(app_path).startswith("/Volumes/") and os.access(app_path.parent, os.W_OK):
+            staged = stage_update(
+                update_info,
+                on_progress=on_progress,
+                install_info=info,
+                on_detail=on_detail,
+            )
+            emit_phase("restarting", "Restarting Attendance…", progress=1.0, indeterminate=False)
+            return commit_staged_update(staged, relaunch=True)
+
         tmp_dir = Path(tempfile.mkdtemp(prefix="xmum-update-"))
         dmg_path = tmp_dir / "XMUM-Attendance-macOS.dmg"
-        mnt_dir = tmp_dir / "mnt"
-        staged_app = tmp_dir / "Attendance.app"
-        mnt_dir.mkdir(parents=True, exist_ok=True)
-
         emit_phase("connecting", "Connecting to GitHub…", progress=0.0, indeterminate=True)
-        _download_file(asset_url, dmg_path, on_progress=on_progress, on_detail=on_detail)
-
-        emit_phase("installing", "Mounting installer…", progress=1.0, indeterminate=True)
-        subprocess.run(["hdiutil", "attach", "-nobrowse", "-quiet", "-mountpoint", str(mnt_dir), str(dmg_path)], check=True)
-        try:
-            src_app = mnt_dir / "Attendance.app"
-            if not src_app.exists():
-                raise RuntimeError("Attendance.app not found inside DMG")
-            emit_phase("installing", "Installing Attendance.app…", progress=1.0, indeterminate=True)
-            subprocess.run(["ditto", str(src_app), str(staged_app)], check=True)
-        finally:
-            subprocess.run(["hdiutil", "detach", "-quiet", str(mnt_dir)], check=False)
-
-        emit_phase("installing", "Finalizing update…", progress=1.0, indeterminate=True)
-        subprocess.run(["xattr", "-cr", str(staged_app)], check=False)
-
-        if os.access(app_path.parent, os.W_OK):
-            swap_script = tmp_dir / "swap.sh"
-            pid = os.getpid()
-            swap_script.write_text(
-                "#!/bin/sh\n"
-                f"PID={pid}\n"
-                "while kill -0 \"$PID\" 2>/dev/null; do sleep 0.2; done\n"
-                f"rm -rf {shlex.quote(str(app_path))}\n"
-                f"mv {shlex.quote(str(staged_app))} {shlex.quote(str(app_path))}\n"
-                f"rm -rf {shlex.quote(str(tmp_dir))}\n"
-                f"open -a {shlex.quote(str(app_path))}\n",
-                encoding="utf-8",
-            )
-            os.chmod(swap_script, 0o700)
-            subprocess.Popen(["/bin/sh", str(swap_script)], start_new_session=True)
-            return {"status": "restarting", "message": "Update ready — restarting Attendance…"}
-
+        _download_file(
+            asset_url,
+            dmg_path,
+            on_progress=on_progress,
+            on_detail=on_detail,
+            expected_sha256=str(update_info.get("asset_sha256") or "").strip().lower(),
+        )
         subprocess.run(["open", str(dmg_path)], check=False)
         if str(app_path).startswith("/Volumes/"):
             return {"status": "manual_dmg", "message": "Drag Attendance.app to Applications first so 1-click updates work."}
         return {"status": "manual_dmg", "message": "Opened installer DMG. Drag Attendance.app to Applications."}
 
     if mode == "windows_exe":
-        exe_path = Path(info["exe_path"])
-        tmp_exe = exe_path.with_suffix(".exe.new")
-        emit_phase("connecting", "Connecting to GitHub…", progress=0.0, indeterminate=True)
-        _download_file(asset_url, tmp_exe, on_progress=on_progress, on_detail=on_detail)
-        emit_phase("installing", "Verifying update…", progress=1.0, indeterminate=True)
-        if tmp_exe.stat().st_size < 500_000:
-            tmp_exe.unlink(missing_ok=True)
-            raise RuntimeError("Downloaded executable appears incomplete.")
-
-        emit_phase("restarting", "Restarting with new version…", progress=1.0, indeterminate=False)
-        pid = os.getpid()
-        bat_path = exe_path.parent / "_xmum_update.bat"
-        bat_path.write_text(
-            "@echo off\r\n"
-            f":wait\r\ntasklist /FI \"PID eq {pid}\" 2>NUL | find \"{pid}\" >NUL\r\n"
-            "if not errorlevel 1 (\r\n  timeout /t 1 /nobreak >NUL\r\n  goto wait\r\n)\r\n"
-            f"move /Y \"{tmp_exe}\" \"{exe_path}\"\r\n"
-            f"start \"\" \"{exe_path}\"\r\n"
-            "del \"%~f0\"\r\n",
-            encoding="utf-8",
+        staged = stage_update(
+            update_info,
+            on_progress=on_progress,
+            install_info=info,
+            on_detail=on_detail,
         )
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        subprocess.Popen(["cmd", "/c", str(bat_path)], creationflags=creationflags)
-        return {"status": "restarting", "message": "Update ready — restarting Attendance…"}
+        if staged.get("status") != "staged":
+            webbrowser.open(release_url)
+            return {"status": "opened_browser", "message": "Opened download page in browser."}
+        emit_phase("restarting", "Restarting with new version…", progress=1.0, indeterminate=False)
+        return commit_staged_update(staged, relaunch=True)
 
     webbrowser.open(release_url)
     return {"status": "opened_browser", "message": "Opened download page in browser."}

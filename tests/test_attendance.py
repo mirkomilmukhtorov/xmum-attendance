@@ -527,16 +527,16 @@ class TestAttendance(unittest.TestCase):
             pp = Path(tmp) / "prefs.json"
             self.assertEqual(
                 load_prefs(prefs_path=pp, platform="darwin"),
-                {"refresh_wifi": True, "watch_enabled": True, "sync_room_ap": True, "auto_checkin_ap": False},
+                {"refresh_wifi": True, "watch_enabled": True, "sync_room_ap": True, "auto_checkin_ap": False, "auto_update": True},
             )
             save_prefs(
-                {"refresh_wifi": False, "watch_enabled": False, "sync_room_ap": False, "auto_checkin_ap": True},
+                {"refresh_wifi": False, "watch_enabled": False, "sync_room_ap": False, "auto_checkin_ap": True, "auto_update": False},
                 prefs_path=pp,
                 platform="darwin",
             )
             self.assertEqual(
                 load_prefs(prefs_path=pp, platform="darwin"),
-                {"refresh_wifi": False, "watch_enabled": False, "sync_room_ap": False, "auto_checkin_ap": True},
+                {"refresh_wifi": False, "watch_enabled": False, "sync_room_ap": False, "auto_checkin_ap": True, "auto_update": False},
             )
 
         # Notifier commands
@@ -5540,6 +5540,275 @@ console.log("IOS_PARITY_OK");
         ]
         matched_dual = select_best_visible_room_ap(vis_dual, ["bc:62:0e:09:fe:41"], candidates=["Student"])
         self.assertEqual([ap["bssid"] for ap in matched_dual], ["bc:62:0e:09:fe:55"])
+
+    def test_auto_updater_staging_countdown_cancel_quit_and_anti_loop(self):
+        import argparse
+        import hashlib
+        from xmum_attendance.desktop_bridge import DesktopController
+        from xmum_attendance.updater import (
+            can_auto_update,
+            check_for_update,
+            clear_auto_update_failure,
+            commit_staged_update,
+            record_auto_update_failure,
+            should_attempt_auto_update,
+        )
+
+        # 1. can_auto_update gates strictly to writable packaged desktop installs
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp) / "Attendance.app"
+            app_dir.mkdir()
+            exe_path = Path(tmp) / "XMUM-Attendance-Windows.exe"
+            exe_path.write_bytes(b"MZ" + b"\x00" * 10)
+            self.assertTrue(can_auto_update({"mode": "macos_app", "app_path": app_dir}))
+            self.assertTrue(can_auto_update({"mode": "windows_exe", "exe_path": exe_path}))
+            self.assertFalse(can_auto_update({"mode": "macos_app", "app_path": Path("/Volumes/XMUM/Attendance.app")}))
+            self.assertFalse(can_auto_update({"mode": "git_checkout", "repo_dir": Path(tmp)}))
+            self.assertFalse(can_auto_update({"mode": "manual"}))
+
+            # 2. Anti-loop failure state cooldown & reset on newer release
+            st_file = Path(tmp) / "updater.json"
+            self.assertTrue(should_attempt_auto_update("1.9.7", state_path=st_file, now_ts=1000))
+            record_auto_update_failure("1.9.7", "timeout", state_path=st_file, now_ts=1000)
+            self.assertFalse(should_attempt_auto_update("1.9.7", state_path=st_file, now_ts=1500))
+            # Newer version bypasses older failure immediately
+            self.assertTrue(should_attempt_auto_update("1.9.8", state_path=st_file, now_ts=1500))
+            # After 6h cooldown, one retry allowed; 2nd failure stops auto-retry for that version
+            self.assertTrue(should_attempt_auto_update("1.9.7", state_path=st_file, now_ts=1000 + 7 * 3600))
+            record_auto_update_failure("1.9.7", "timeout2", state_path=st_file, now_ts=1000 + 7 * 3600)
+            self.assertFalse(should_attempt_auto_update("1.9.7", state_path=st_file, now_ts=1000 + 20 * 3600))
+            clear_auto_update_failure(state_path=st_file)
+            self.assertTrue(should_attempt_auto_update("1.9.7", state_path=st_file, now_ts=1000 + 20 * 3600))
+
+            # 3. GitHub release digest (sha256:...) parsing
+            fake_sha = hashlib.sha256(b"payload").hexdigest()
+            upd_meta = check_for_update(
+                current_version="1.9.6",
+                platform="darwin",
+                fetch_fn=lambda _u, _h, _t: (
+                    200,
+                    json.dumps(
+                        {
+                            "tag_name": "v1.9.7",
+                            "html_url": "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/tag/v1.9.7",
+                            "assets": [
+                                {
+                                    "name": "XMUM-Attendance-macOS.dmg",
+                                    "browser_download_url": "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/download/v1.9.7/XMUM-Attendance-macOS.dmg",
+                                    "digest": f"sha256:{fake_sha}",
+                                    "size": 12345678,
+                                }
+                            ],
+                        }
+                    ).encode("utf-8"),
+                ),
+            )
+            self.assertIsNotNone(upd_meta)
+            self.assertEqual(upd_meta["asset_sha256"], fake_sha)
+            self.assertEqual(upd_meta["asset_size"], 12345678)
+
+            # 4. commit_staged_update generates atomic rollback script & respects relaunch=False vs True
+            staged_app = Path(tmp) / "stage_dir" / "Attendance.app"
+            staged_app.mkdir(parents=True)
+            spawned_cmds = []
+            with mock.patch("xmum_attendance.updater.subprocess.Popen", side_effect=lambda cmd, **kw: spawned_cmds.append(cmd)):
+                r_quit = commit_staged_update(
+                    {
+                        "status": "staged",
+                        "mode": "macos_app",
+                        "version": "1.9.7",
+                        "app_path": str(app_dir),
+                        "staged_app": str(staged_app),
+                        "tmp_dir": str(staged_app.parent),
+                    },
+                    relaunch=False,
+                    pid=4242,
+                )
+            self.assertEqual(r_quit["status"], "scheduled_on_quit")
+            script_no_relaunch = (staged_app.parent / "swap.sh").read_text(encoding="utf-8")
+            self.assertIn("BACKUP=", script_no_relaunch)
+            self.assertNotIn("open -a", script_no_relaunch)
+
+            with mock.patch("xmum_attendance.updater.subprocess.Popen", side_effect=lambda cmd, **kw: spawned_cmds.append(cmd)):
+                r_relaunch = commit_staged_update(
+                    {
+                        "status": "staged",
+                        "mode": "macos_app",
+                        "version": "1.9.7",
+                        "app_path": str(app_dir),
+                        "staged_app": str(staged_app),
+                        "tmp_dir": str(staged_app.parent),
+                    },
+                    relaunch=True,
+                    pid=4242,
+                )
+            self.assertEqual(r_relaunch["status"], "restarting")
+            script_relaunch = (staged_app.parent / "swap.sh").read_text(encoding="utf-8")
+            self.assertIn("open -a", script_relaunch)
+
+            # 5. DesktopController auto-updater Flow A: stages while check-in runs, waits until check-in settles, then auto-restarts once
+            args = argparse.Namespace(reset=False, no_ap_sync=True, no_wifi_refresh=True, no_wifi_switch=True, status=True, code="", ap_hud=False)
+            checkin_started = threading.Event()
+            release_checkin = threading.Event()
+            stage_done = threading.Event()
+            commits = []
+            quits = []
+
+            def fake_checkin(*_a, **_kw):
+                checkin_started.set()
+                release_checkin.wait(timeout=3.0)
+                return (
+                    {
+                        "status": "signed_in",
+                        "date_iso": "2026-12-17",
+                        "classes": [{"courseCode": "AIT103", "roomName": "A1#201", "attendanceStatus": "1", "signInStatus": "1", "settingId": "s1"}],
+                        "results": [{"courseCode": "AIT103", "roomName": "A1#201", "settingId": "s1"}],
+                        "session": {"s": 1},
+                        "semester_id": "2026/09",
+                    },
+                    {"skipped": True},
+                )
+
+            def fake_stage(info, on_progress=None, on_detail=None):
+                if on_detail:
+                    on_detail({"phase": "downloading", "progress": 1.0, "downloadedBytes": 1024, "totalBytes": 1024, "speedBps": 1024, "indeterminate": False})
+                stage_done.set()
+                return {"status": "staged", "mode": "macos_app", "version": info["version"], "app_path": str(app_dir), "staged_app": str(staged_app), "tmp_dir": str(staged_app.parent)}
+
+            def fake_commit(staged, *, relaunch=True):
+                commits.append({"version": staged["version"], "relaunch": relaunch})
+                return {"status": "restarting" if relaunch else "scheduled_on_quit", "message": "Restarting…"}
+
+            ctrl_a = DesktopController(
+                args,
+                on_quit=lambda: quits.append(True),
+                checkin_runner=fake_checkin,
+                fetch_calendar_fn=lambda *_a, **_kw: {},
+                load_creds_fn=lambda: ("CST2309001", "pw"),
+                list_accounts_fn=lambda: ["CST2309001"],
+                load_prefs_fn=lambda: {"refresh_wifi": False, "auto_checkin_ap": False, "auto_update": True},
+                save_prefs_fn=lambda _p: None,
+                update_check_fn=lambda current_version="": {
+                    "version": "1.9.7",
+                    "tag": "v1.9.7",
+                    "asset_url": "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/download/v1.9.7/XMUM-Attendance-macOS.dmg",
+                },
+                update_stage_fn=fake_stage,
+                update_commit_fn=fake_commit,
+                can_auto_update_fn=lambda: True,
+                updater_state_path=Path(tmp) / "st_a.json",
+                auto_restart_delay=0.12,
+                enable_background_threads=False,
+            )
+            ctrl_a.start_checkin()
+            self.assertTrue(checkin_started.wait(timeout=2.0))
+            ctrl_a._poll_updates_bg()
+            self.assertTrue(stage_done.wait(timeout=2.0))
+            # While check-in is still in flight, must hold in `staged` and NOT restart
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                u = ctrl_a.get_state().get("update") or {}
+                if u.get("state") == "staged":
+                    break
+                time.sleep(0.01)
+            self.assertEqual((ctrl_a.get_state()["update"] or {}).get("state"), "staged")
+            self.assertEqual(len(commits), 0)
+
+            # Release check-in -> auto-restart countdown completes -> commits once with relaunch=True
+            release_checkin.set()
+            deadline = time.time() + 3.0
+            while time.time() < deadline and not quits:
+                time.sleep(0.02)
+            self.assertEqual(len(commits), 1)
+            self.assertTrue(commits[0]["relaunch"])
+            self.assertEqual(len(quits), 1)
+            # Calling shutdown() must NOT commit a second time
+            ctrl_a.shutdown()
+            self.assertEqual(len(commits), 1)
+
+            # 6. DesktopController Flow B: Cancel countdown -> installs silently on quit (relaunch=False)
+            commits_b = []
+            quits_b = []
+            ctrl_b = DesktopController(
+                args,
+                on_quit=lambda: quits_b.append(True),
+                load_creds_fn=lambda: ("CST2309001", "pw"),
+                list_accounts_fn=lambda: ["CST2309001"],
+                load_prefs_fn=lambda: {"refresh_wifi": False, "auto_checkin_ap": False, "auto_update": True},
+                save_prefs_fn=lambda _p: None,
+                update_check_fn=lambda current_version="": {
+                    "version": "1.9.7",
+                    "tag": "v1.9.7",
+                    "asset_url": "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/download/v1.9.7/XMUM-Attendance-macOS.dmg",
+                },
+                update_stage_fn=fake_stage,
+                update_commit_fn=lambda s, relaunch=True: (commits_b.append(relaunch), {"status": "restarting" if relaunch else "scheduled_on_quit"})[1],
+                can_auto_update_fn=lambda: True,
+                updater_state_path=Path(tmp) / "st_b.json",
+                auto_restart_delay=2.0,
+                enable_background_threads=False,
+            )
+            # Put controller in settled today state (no open class waiting)
+            with ctrl_b._cond:
+                ctrl_b._view = {"screen": "today", "classes": [{"courseCode": "AIT103", "canCheckin": False}]}
+            ctrl_b._poll_updates_bg()
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                if (ctrl_b.get_state().get("update") or {}).get("state") == "countdown":
+                    break
+                time.sleep(0.01)
+            self.assertEqual((ctrl_b.get_state()["update"] or {}).get("state"), "countdown")
+            self.assertTrue(ctrl_b.handle_action({"action": "cancel_auto_restart"})["ok"])
+            self.assertEqual((ctrl_b.get_state()["update"] or {}).get("state"), "staged")
+            self.assertIn("quit", (ctrl_b.get_state()["update"] or {}).get("note", "").lower())
+            self.assertEqual(len(commits_b), 0)
+            self.assertEqual(len(quits_b), 0)
+            # Normal quit installs silently without relaunching
+            ctrl_b.shutdown()
+            self.assertEqual(commits_b, [False])
+
+            # 7. DesktopController Flow C: Auto-stage failure reverts calmly to `ready` and backs off on repeat poll
+            stage_calls_c = []
+
+            def failing_stage(*_a, **_kw):
+                stage_calls_c.append(1)
+                raise RuntimeError("offline")
+
+            st_c = Path(tmp) / "st_c.json"
+            ctrl_c = DesktopController(
+                args,
+                load_creds_fn=lambda: ("CST2309001", "pw"),
+                list_accounts_fn=lambda: ["CST2309001"],
+                load_prefs_fn=lambda: {"refresh_wifi": False, "auto_checkin_ap": False, "auto_update": True},
+                save_prefs_fn=lambda _p: None,
+                update_check_fn=lambda current_version="": {
+                    "version": "1.9.7",
+                    "tag": "v1.9.7",
+                    "asset_url": "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/download/v1.9.7/XMUM-Attendance-macOS.dmg",
+                },
+                update_stage_fn=failing_stage,
+                can_auto_update_fn=lambda: True,
+                updater_state_path=st_c,
+                enable_background_threads=False,
+            )
+            ctrl_c._poll_updates_bg()
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                if stage_calls_c and (ctrl_c.get_state().get("update") or {}).get("state") == "ready":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(len(stage_calls_c), 1)
+            self.assertEqual((ctrl_c.get_state()["update"] or {}).get("state"), "ready")
+            # Re-polling the same version respects backoff and does NOT loop auto-stage
+            ctrl_c._poll_updates_bg()
+            time.sleep(0.08)
+            self.assertEqual(len(stage_calls_c), 1)
+            ctrl_c.shutdown()
+
+            # 8. Desktop HTML supports staged/countdown cancel & restart actions
+            html_src = (Path(__file__).resolve().parent.parent / "xmum_attendance" / "ui_assets" / "desktop.html").read_text(encoding="utf-8")
+            self.assertIn("cancel_auto_restart", html_src)
+            self.assertIn('data-phase="staged"', html_src)
 
 
 if __name__ == "__main__":

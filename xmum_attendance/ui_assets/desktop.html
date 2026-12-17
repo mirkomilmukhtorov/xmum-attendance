@@ -369,6 +369,7 @@
       pointer-events: none;
     }
 
+    .update-banner[data-phase="staged"] .upd-ripple,
     .update-banner[data-phase="restarting"] .upd-ripple,
     .update-banner[data-phase="done"] .upd-ripple {
       animation: updRippleOut 560ms var(--ease-apple-out) 40ms 1 both;
@@ -438,6 +439,7 @@
     .update-banner[data-phase="connecting"] .upd-glyph-download,
     .update-banner[data-phase="downloading"] .upd-glyph-download,
     .update-banner[data-phase="installing"] .upd-glyph-install,
+    .update-banner[data-phase="staged"] .upd-glyph-done,
     .update-banner[data-phase="restarting"] .upd-glyph-done,
     .update-banner[data-phase="done"] .upd-glyph-done,
     .update-banner[data-phase="error"] .upd-glyph-error {
@@ -480,6 +482,7 @@
       stroke-dashoffset: 32;
     }
 
+    .update-banner[data-phase="staged"] .upd-check-path,
     .update-banner[data-phase="restarting"] .upd-check-path,
     .update-banner[data-phase="done"] .upd-check-path {
       animation: updCheckDraw 360ms var(--ease-apple-out) 60ms forwards;
@@ -1843,7 +1846,7 @@
         </div>
         <div class="brand-text">
           <h1 class="brand-title">XMUM Attendance</h1>
-          <p class="brand-meta" id="brand-meta">v1.9.6</p>
+          <p class="brand-meta" id="brand-meta">v1.9.7</p>
         </div>
       </div>
       <div class="wifi-chip" id="wifi-chip" data-state="checking" role="status" aria-live="polite">
@@ -2471,20 +2474,47 @@
         updCtrl.els.btnApply.addEventListener("click", () => {
           const curUpd = (state && state.update) || {};
           const ver = curUpd.version ? `v${curUpd.version}` : "update";
-          /* Immediate zero-latency feedback before server round-trip */
-          patchUpdateBanner({
-            version: curUpd.version || "",
-            state: "updating",
-            phase: "connecting",
-            progress: 0,
-            indeterminate: true,
-            headline: `Preparing ${ver}…`,
-            note: "Connecting to GitHub…",
-          });
+          if (curUpd.state === "staged" || curUpd.state === "countdown") {
+            patchUpdateBanner({
+              version: curUpd.version || "",
+              state: "restarting",
+              phase: "restarting",
+              progress: 1,
+              indeterminate: false,
+              headline: curUpd.version ? `Updated to ${ver}` : "Update ready",
+              note: "Restarting Attendance…",
+            });
+          } else {
+            /* Immediate zero-latency feedback before server round-trip */
+            patchUpdateBanner({
+              version: curUpd.version || "",
+              state: "updating",
+              phase: "connecting",
+              progress: 0,
+              indeterminate: true,
+              headline: `Preparing ${ver}…`,
+              note: "Connecting to GitHub…",
+            });
+          }
           sendAction("apply_update");
         });
 
         updCtrl.els.btnDismiss.addEventListener("click", () => {
+          const curUpd = (state && state.update) || {};
+          if (curUpd.state === "countdown") {
+            const ver = curUpd.version ? `v${curUpd.version}` : "Update";
+            patchUpdateBanner({
+              version: curUpd.version || "",
+              state: "staged",
+              phase: "staged",
+              progress: 1,
+              indeterminate: false,
+              headline: `${ver} ready`,
+              note: "Will install automatically when you quit",
+            });
+            sendAction("cancel_auto_restart");
+            return;
+          }
           updCtrl.dismissPending = true;
           dismissUpdateBannerSmooth();
           sendAction("dismiss_update");
@@ -2503,7 +2533,8 @@
 
       function resolveUpdatePhase(upd) {
         if (upd.phase) return String(upd.phase);
-        if (upd.state === "restarting") return "restarting";
+        if (upd.state === "staged") return "staged";
+        if (upd.state === "countdown" || upd.state === "restarting") return "restarting";
         if (upd.state === "done") return "done";
         if (upd.state === "error") return "error";
         if (upd.state === "updating") return "downloading";
@@ -2563,6 +2594,24 @@
           } else if (phase === "restarting") {
             if (els.pct.textContent !== "Ready") els.pct.textContent = "Ready";
           }
+        } else if (uState === "countdown") {
+          els.actions.hidden = false;
+          els.metric.hidden = true;
+          els.btnApply.hidden = false;
+          els.btnApply.disabled = false;
+          els.btnApply.textContent = "Restart";
+          els.btnDismiss.hidden = false;
+          els.btnDismiss.disabled = false;
+          els.btnDismiss.textContent = "Cancel";
+        } else if (uState === "staged") {
+          els.actions.hidden = false;
+          els.metric.hidden = true;
+          els.btnApply.hidden = false;
+          els.btnApply.disabled = false;
+          els.btnApply.textContent = "Restart";
+          els.btnDismiss.hidden = false;
+          els.btnDismiss.disabled = false;
+          els.btnDismiss.textContent = "Later";
         } else if (uState === "done") {
           els.actions.hidden = false;
           els.metric.hidden = true;
@@ -2590,6 +2639,10 @@
         } else if (phase === "installing") {
           dlSt = "done";
           instSt = "active";
+        } else if (phase === "staged") {
+          dlSt = "done";
+          instSt = "done";
+          rstSt = "pending";
         } else if (phase === "restarting") {
           dlSt = "done";
           instSt = "done";
@@ -2609,7 +2662,7 @@
         } else if (phase === "downloading" && !trackIndet) {
           const resetToZero = updCtrl.lastPhase !== "downloading" && rawProg < updCtrl.displayPct;
           setUpdProgressTarget(hasProg ? rawProg : 0, resetToZero);
-        } else if (phase === "installing" || phase === "restarting" || phase === "done") {
+        } else if (phase === "installing" || phase === "staged" || phase === "restarting" || phase === "done") {
           setUpdProgressTarget(1, false);
         } else if (phase === "ready" || phase === "error") {
           stopUpdProgressLoop();

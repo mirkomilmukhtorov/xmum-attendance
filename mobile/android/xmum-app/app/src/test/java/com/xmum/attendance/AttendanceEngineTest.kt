@@ -271,5 +271,32 @@ class AttendanceEngineTest {
         assertTrue(UpdateChecker.isAllowedDownloadUrl("https://github.com/mirkomilmukhtorov/xmum-attendance/releases/download/v1.7.0/XMUM-Attendance-Android.apk"))
         assertFalse(UpdateChecker.isAllowedDownloadUrl("https://evil.example.com/app.apk"))
         assertFalse(UpdateChecker.isAllowedDownloadUrl("http://github.com/app.apk"))
+
+        // Auto-download cooldown & APK verification
+        val nowMs = 1_700_000_000_000L
+        assertTrue(UpdateChecker.shouldAutoDownload("", 0L, "1.9.7", nowMs))
+        assertFalse(UpdateChecker.shouldAutoDownload("1.9.7", nowMs - 10_000L, "1.9.7", nowMs))
+        assertTrue(UpdateChecker.shouldAutoDownload("1.9.7", nowMs - 10_000L, "1.9.8", nowMs))
+        assertTrue(UpdateChecker.shouldAutoDownload("1.9.7", nowMs - 7L * 3600L * 1000L, "1.9.7", nowMs))
+
+        val validApk = File.createTempFile("xmum-valid-", ".apk")
+        try {
+            java.util.zip.ZipOutputStream(validApk.outputStream()).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry("AndroidManifest.xml"))
+                zos.write(ByteArray(32) { 1 })
+                zos.closeEntry()
+                zos.putNextEntry(java.util.zip.ZipEntry("classes.dex"))
+                val payload = ByteArray(550_000)
+                java.util.Random(42L).nextBytes(payload)
+                zos.write(payload)
+                zos.closeEntry()
+            }
+            val sha = UpdateChecker.sha256Hex(validApk)
+            assertEquals(64, sha.length)
+            assertTrue(UpdateChecker.verifyApkFile(validApk, sha))
+            assertFalse(UpdateChecker.verifyApkFile(validApk, "0".repeat(64)))
+        } finally {
+            validApk.delete()
+        }
     }
 }

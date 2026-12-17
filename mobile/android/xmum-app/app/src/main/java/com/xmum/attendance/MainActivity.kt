@@ -75,7 +75,13 @@ class MainActivity : AppCompatActivity() {
     private var lastTodayOutcome: CheckinOutcome? = null
     private var reducedMotion = false
     private var pendingInstallApk: File? = null
+    private var readyStagedApk: File? = null
+    private var readyStagedVersion: String = ""
+    private var autoPromptedVersion: String = ""
     private var updateInProgress = false
+    private var updateBannerDismissed = false
+    private var checkinInFlight = false
+    private var isLoginScreen = false
 
     private val cBg = Color.parseColor("#F5F5F7")
     private val cSurface = Color.parseColor("#FFFFFF")
@@ -156,9 +162,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun currentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.9.6"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.9.7"
         } catch (_: Exception) {
-            "1.9.6"
+            "1.9.7"
         }
     }
 
@@ -301,7 +307,11 @@ class MainActivity : AppCompatActivity() {
         executor.execute {
             val upd = UpdateChecker.checkForUpdate(ver)
             if (upd != null) {
-                safeUi { showUpdateBanner(upd) }
+                val pref = getSharedPreferences("xmum_att_ui", MODE_PRIVATE)
+                val failedVer = pref.getString("auto_upd_failed_ver", "")
+                val failedAt = pref.getLong("auto_upd_failed_ts", 0L)
+                val autoStart = upd.isDirectApk && UpdateChecker.shouldAutoDownload(failedVer, failedAt, upd.version)
+                safeUi { showUpdateBanner(upd, autoStart = autoStart) }
             }
         }
 
@@ -492,7 +502,26 @@ class MainActivity : AppCompatActivity() {
         startActivity(intent)
     }
 
-    private fun showUpdateBanner(upd: ReleaseUpdate) {
+    private fun isSafeToPromptInstall(): Boolean {
+        if (checkinInFlight || isLoginScreen || isFinishing || isDestroyed) return false
+        if (lastTodayOutcome?.needsPin == true) return false
+        return true
+    }
+
+    private fun maybePromptStagedApk() {
+        val apk = readyStagedApk ?: return
+        val ver = readyStagedVersion
+        if (ver.isBlank() || updateBannerDismissed || !apk.isFile) return
+        if (!isSafeToPromptInstall()) return
+        if (autoPromptedVersion == ver) return
+        if (packageManager.canRequestPackageInstalls()) {
+            autoPromptedVersion = ver
+            launchApkInstaller(apk)
+        }
+    }
+
+    private fun showUpdateBanner(upd: ReleaseUpdate, autoStart: Boolean = false) {
+        updateBannerDismissed = false
         updateBannerSlot.removeAllViews()
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -548,6 +577,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(10), dp(8), dp(10), dp(8))
             setOnClickListener {
                 if (updateInProgress) return@setOnClickListener
+                updateBannerDismissed = true
                 if (reducedMotion) {
                     updateBannerSlot.removeAllViews()
                     updateBannerSlot.visibility = View.GONE
@@ -591,17 +621,19 @@ class MainActivity : AppCompatActivity() {
         }
 
         lateinit var btn: Button
-        fun startInAppUpdate() {
+        fun startInAppUpdate(autoMode: Boolean = false) {
             if (updateInProgress) return
             if (!upd.isDirectApk) {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(upd.downloadUrl)))
+                if (!autoMode) {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(upd.downloadUrl)))
+                }
                 return
             }
             updateInProgress = true
             bar.background = roundedBg(cSuccessBg, 16, cSuccessBorder, 1)
             titleTv.setTextColor(cSuccessFg)
             titleTv.text = "Preparing v${upd.version}…"
-            noteTv.text = "Connecting to GitHub…"
+            noteTv.text = if (autoMode) "Downloading automatically…" else "Connecting to GitHub…"
             btn.visibility = View.GONE
             laterTv.visibility = View.GONE
             pctPill.visibility = View.VISIBLE
@@ -614,84 +646,121 @@ class MainActivity : AppCompatActivity() {
             executor.execute {
                 try {
                     val updatesDir = File(cacheDir, "updates").apply { mkdirs() }
-                    updatesDir.listFiles()?.forEach { f ->
-                        if (f.name.endsWith(".apk") || f.name.endsWith(".tmp")) f.delete()
-                    }
                     val destApk = File(updatesDir, "XMUM-Attendance-${upd.version}.apk")
-                    val downloaded = UpdateChecker.downloadApk(
-                        url = upd.downloadUrl,
-                        destFile = destApk,
-                        currentVersion = ver
-                    ) { p ->
-                        safeUi {
-                            titleTv.text = "Downloading v${upd.version}"
-                            noteTv.text = UpdateChecker.formatDownloadDetail(p)
-                            if (p.progress != null) {
-                                progTrack.isIndeterminate = false
-                                val pctInt = kotlin.math.round(p.progress * 100f).toInt().coerceIn(0, 100)
-                                pctPill.text = "$pctInt%"
-                                setSmoothProgress((p.progress * 1000f).toInt())
-                            } else {
-                                progTrack.isIndeterminate = true
-                                pctPill.text = "…"
+                    val downloaded = if (UpdateChecker.verifyApkFile(destApk, upd.expectedSha256)) {
+                        destApk
+                    } else {
+                        updatesDir.listFiles()?.forEach { f ->
+                            if (f.name.endsWith(".apk") || f.name.endsWith(".tmp")) f.delete()
+                        }
+                        UpdateChecker.downloadApk(
+                            url = upd.downloadUrl,
+                            destFile = destApk,
+                            currentVersion = ver,
+                            expectedSha256 = upd.expectedSha256
+                        ) { p ->
+                            safeUi {
+                                titleTv.text = "Downloading v${upd.version}"
+                                noteTv.text = UpdateChecker.formatDownloadDetail(p)
+                                if (p.progress != null) {
+                                    progTrack.isIndeterminate = false
+                                    val pctInt = kotlin.math.round(p.progress * 100f).toInt().coerceIn(0, 100)
+                                    pctPill.text = "$pctInt%"
+                                    setSmoothProgress((p.progress * 1000f).toInt())
+                                } else {
+                                    progTrack.isIndeterminate = true
+                                    pctPill.text = "…"
+                                }
                             }
                         }
                     }
+                    getSharedPreferences("xmum_att_ui", MODE_PRIVATE).edit()
+                        .remove("auto_upd_failed_ver")
+                        .remove("auto_upd_failed_ts")
+                        .apply()
                     safeUi {
                         updateInProgress = false
+                        readyStagedApk = downloaded
+                        readyStagedVersion = upd.version
                         progTrack.isIndeterminate = false
                         setSmoothProgress(1000)
-                        if (packageManager.canRequestPackageInstalls()) {
-                            titleTv.text = "Ready to install v${upd.version}"
-                            noteTv.text = "Confirm update in Android installer"
-                            pctPill.text = "Install"
-                            btn.text = "Install"
-                            btn.visibility = View.VISIBLE
-                            pctPill.visibility = View.GONE
-                            btn.setOnClickListener { launchApkInstaller(downloaded) }
-                            launchApkInstaller(downloaded)
-                        } else {
-                            pendingInstallApk = downloaded
-                            titleTv.text = "Allow app installs"
-                            noteTv.text = "Enable XMUM Attendance in Settings, then return here"
-                            pctPill.visibility = View.GONE
-                            btn.text = "Open Settings"
-                            btn.visibility = View.VISIBLE
-                            btn.setOnClickListener {
-                                val settingsIntent = Intent(
-                                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                                    Uri.parse("package:$packageName")
-                                )
-                                startActivity(settingsIntent)
-                            }
-                            startActivity(
-                                Intent(
-                                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                                    Uri.parse("package:$packageName")
-                                )
-                            )
-                        }
-                    }
-                } catch (exc: Exception) {
-                    safeUi {
-                        updateInProgress = false
-                        bar.background = roundedBg(cDangerBg, 16, cDangerBorder, 1)
-                        titleTv.setTextColor(cDangerFg)
-                        titleTv.text = "Update failed"
-                        noteTv.text = exc.message?.take(120) ?: "Could not download APK."
                         progTrack.visibility = View.GONE
                         pctPill.visibility = View.GONE
                         laterTv.visibility = View.VISIBLE
-                        btn.text = "Retry"
+                        if (packageManager.canRequestPackageInstalls()) {
+                            titleTv.text = "v${upd.version} ready to install"
+                            noteTv.text = if (isSafeToPromptInstall()) {
+                                "Confirm update in Android installer"
+                            } else {
+                                "Will open installer after check-in"
+                            }
+                            btn.text = "Install"
+                            btn.visibility = View.VISIBLE
+                            btn.setOnClickListener {
+                                autoPromptedVersion = upd.version
+                                launchApkInstaller(downloaded)
+                            }
+                            if (!autoMode) {
+                                autoPromptedVersion = upd.version
+                                launchApkInstaller(downloaded)
+                            } else {
+                                maybePromptStagedApk()
+                            }
+                        } else {
+                            pendingInstallApk = downloaded
+                            titleTv.text = "v${upd.version} downloaded"
+                            noteTv.text = "Allow XMUM Attendance to install updates"
+                            btn.text = "Allow"
+                            btn.visibility = View.VISIBLE
+                            val openSettings = {
+                                startActivity(
+                                    Intent(
+                                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                        Uri.parse("package:$packageName")
+                                    )
+                                )
+                            }
+                            btn.setOnClickListener { openSettings() }
+                            if (!autoMode) {
+                                openSettings()
+                            }
+                        }
+                    }
+                } catch (exc: Exception) {
+                    if (autoMode) {
+                        getSharedPreferences("xmum_att_ui", MODE_PRIVATE).edit()
+                            .putString("auto_upd_failed_ver", upd.version)
+                            .putLong("auto_upd_failed_ts", System.currentTimeMillis())
+                            .apply()
+                    }
+                    safeUi {
+                        updateInProgress = false
+                        progTrack.visibility = View.GONE
+                        pctPill.visibility = View.GONE
+                        laterTv.visibility = View.VISIBLE
                         btn.visibility = View.VISIBLE
-                        btn.setOnClickListener { startInAppUpdate() }
+                        if (autoMode) {
+                            bar.background = roundedBg(cSuccessBg, 16, cSuccessBorder, 1)
+                            titleTv.setTextColor(cSuccessFg)
+                            titleTv.text = "v${upd.version} available"
+                            noteTv.text = "Login stays saved"
+                            btn.text = "Update"
+                            btn.setOnClickListener { startInAppUpdate(autoMode = false) }
+                        } else {
+                            bar.background = roundedBg(cDangerBg, 16, cDangerBorder, 1)
+                            titleTv.setTextColor(cDangerFg)
+                            titleTv.text = "Update failed"
+                            noteTv.text = exc.message?.take(120) ?: "Could not download APK."
+                            btn.text = "Retry"
+                            btn.setOnClickListener { startInAppUpdate(autoMode = false) }
+                        }
                     }
                 }
             }
         }
 
         btn = makeButton("Update", primary = true) {
-            startInAppUpdate()
+            startInAppUpdate(autoMode = false)
         }.apply {
             setPadding(dp(14), dp(6), dp(14), dp(6))
             minHeight = dp(34)
@@ -711,6 +780,9 @@ class MainActivity : AppCompatActivity() {
             bar.translationY = -dp(6).toFloat()
             bar.animate().alpha(1f).translationY(0f).setDuration(240)
                 .setInterpolator(appleEaseOut).start()
+        }
+        if (autoStart && upd.isDirectApk) {
+            startInAppUpdate(autoMode = true)
         }
     }
 
@@ -781,6 +853,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun showLoginScreen(prefillUser: String = "", errorMessage: String = "") {
         activeReqId++
+        checkinInFlight = false
+        isLoginScreen = true
         activeDayOffset = 0L
         currentSession = null
         currentSemester = null
@@ -953,6 +1027,8 @@ class MainActivity : AppCompatActivity() {
         val (user, pass) = creds
         headerMeta.text = "v${currentVersionName()} · $user"
         val reqId = ++activeReqId
+        checkinInFlight = true
+        isLoginScreen = false
         activeDayOffset = 0L
         segContainer.visibility = View.VISIBLE
         updateSegmentedSelection("today", animate = true)
@@ -989,17 +1065,26 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 safeUi {
-                    if (reqId == activeReqId) renderTodayOutcome(outcome, user, wifi, apMatch)
+                    if (reqId == activeReqId) {
+                        checkinInFlight = false
+                        renderTodayOutcome(outcome, user, wifi, apMatch)
+                        maybePromptStagedApk()
+                    }
                 }
             } catch (auth: AuthError) {
                 if (reqId != activeReqId) return@execute
                 currentSession = null
-                safeUi { showLoginScreen(prefillUser = user, errorMessage = auth.message ?: "CAS login rejected.") }
+                safeUi {
+                    checkinInFlight = false
+                    showLoginScreen(prefillUser = user, errorMessage = auth.message ?: "CAS login rejected.")
+                }
             } catch (exc: Exception) {
                 if (reqId != activeReqId) return@execute
                 currentSession = null
                 safeUi {
+                    checkinInFlight = false
                     renderErrorCard("Connection Error", exc.message ?: "Could not reach XMUM portal.", showWifiButton = true)
+                    maybePromptStagedApk()
                 }
             }
         }

@@ -57,7 +57,17 @@ from .room_ap import (
     request_macos_location_access,
     send_active_heartbeat,
 )
-from .updater import apply_update, check_for_update
+from .updater import (
+    apply_update,
+    can_auto_update,
+    check_for_update,
+    cleanup_staged_update,
+    clear_auto_update_failure,
+    commit_staged_update,
+    record_auto_update_failure,
+    should_attempt_auto_update,
+    stage_update,
+)
 
 
 def _resource_path(rel: str) -> Path:
@@ -239,6 +249,12 @@ class DesktopController:
         find_room_fn: Callable[..., str] = find_room_for_bssid,
         update_check_fn: Callable[..., Optional[Dict[str, Any]]] = check_for_update,
         update_apply_fn: Callable[..., Dict[str, Any]] = apply_update,
+        update_stage_fn: Callable[..., Dict[str, Any]] = stage_update,
+        update_commit_fn: Callable[..., Dict[str, Any]] = commit_staged_update,
+        can_auto_update_fn: Callable[[], bool] = can_auto_update,
+        updater_state_path: Optional[Path] = None,
+        auto_restart_delay: float = 4.0,
+        update_poll_interval: float = 4 * 3600.0,
         heartbeat_fn: Callable[..., Any] = send_active_heartbeat,
         notify_fn: Callable[[str, str], Any] = send_notification,
         open_url_fn: Callable[[str], Any] = webbrowser.open,
@@ -295,6 +311,12 @@ class DesktopController:
         self._find_room_fn = find_room_fn
         self._update_check_fn = update_check_fn
         self._update_apply_fn = update_apply_fn
+        self._update_stage_fn = update_stage_fn
+        self._update_commit_fn = update_commit_fn
+        self._can_auto_update_fn = can_auto_update_fn
+        self._updater_state_path = updater_state_path
+        self._auto_restart_delay = max(0.05, float(auto_restart_delay))
+        self._update_poll_interval = max(1.0, float(update_poll_interval))
         self._heartbeat_fn = heartbeat_fn
         self._notify_fn = notify_fn
         self._open_url_fn = open_url_fn
@@ -337,6 +359,12 @@ class DesktopController:
         self._watcher: Optional[Any] = None
         self._bg_watch_cleaned = False
         self._update_raw: Optional[Dict[str, Any]] = None
+        self._staged_update: Optional[Dict[str, Any]] = None
+        self._staged_committed: bool = False
+        self._auto_restart_canceled: bool = False
+        self._auto_restart_seq: int = 0
+        self._dismissed_update_ver: str = ""
+        self._checkin_in_flight: bool = False
         self._wifi_cond = threading.Condition()
         self._window_visible: bool = True
         self._wifi_refresh_seq: int = 0
@@ -710,7 +738,7 @@ class DesktopController:
                 pass
 
         if self._enable_bg:
-            threading.Thread(target=self._poll_updates_bg, daemon=True).start()
+            threading.Thread(target=self._update_poll_loop, daemon=True).start()
             if self._sync_on:
                 threading.Thread(target=lambda: self._heartbeat_fn(sync_enabled=True), daemon=True).start()
             if self.hud_enabled:
@@ -729,6 +757,13 @@ class DesktopController:
 
     def shutdown(self) -> None:
         self._stop_event.set()
+        with self._cond:
+            self._auto_restart_seq += 1
+            if self._staged_update is not None and not self._staged_committed:
+                try:
+                    self._commit_staged_locked(relaunch=False)
+                except Exception:
+                    pass
         self._stop_watcher()
         obs = self._wifi_observer
         self._wifi_observer = None
@@ -775,6 +810,431 @@ class DesktopController:
                 self._wifi_cond.wait()
             return self._stop_event.is_set()
 
+    def _update_poll_loop(self) -> None:
+        if self._update_check_fn is check_for_update:
+            if self._stop_event.wait(0.8):
+                return
+        while not self._stop_event.is_set():
+            self._poll_updates_bg()
+            if self._stop_event.wait(self._update_poll_interval):
+                break
+
+    def _is_safe_to_auto_restart_locked(self) -> bool:
+        if self._stop_event.is_set() or self._checkin_in_flight:
+            return False
+        screen = str(self._view.get("screen") or "")
+        if screen in ("loading", "login", "open_alert"):
+            return False
+        if screen == "error" and (self._view.get("askPin") or self._view.get("isAuthError")):
+            return False
+        if screen == "today":
+            for row in self._view.get("classes") or []:
+                if isinstance(row, dict) and row.get("canCheckin"):
+                    return False
+        return True
+
+    def _pause_auto_restart_countdown_locked(self, note: str = "Will update after check-in · or on quit") -> None:
+        self._auto_restart_seq += 1
+        if self._staged_update is not None and not self._staged_committed and self._update_view is not None:
+            if self._update_view.get("state") == "countdown":
+                ver = str(self._update_view.get("version") or self._staged_update.get("version") or "").lstrip("vV")
+                self._update_view.update(
+                    {
+                        "state": "staged",
+                        "phase": "staged",
+                        "progress": 1.0,
+                        "indeterminate": False,
+                        "speedBps": 0,
+                        "countdownSec": 0,
+                        "headline": f"v{ver} ready" if ver else "Update ready",
+                        "note": note,
+                    }
+                )
+
+    def _commit_staged_locked(self, *, relaunch: bool) -> Dict[str, Any]:
+        if self._staged_update is None or self._staged_committed:
+            return {"status": "already_committed"}
+        staged = dict(self._staged_update)
+        res = self._update_commit_fn(staged, relaunch=relaunch)
+        self._staged_committed = True
+        self._auto_restart_seq += 1
+        if relaunch and self._update_view is not None:
+            ver = str(self._update_view.get("version") or staged.get("version") or "").lstrip("vV")
+            self._update_view.update(
+                {
+                    "state": "restarting",
+                    "phase": "restarting",
+                    "progress": 1.0,
+                    "indeterminate": False,
+                    "speedBps": 0,
+                    "countdownSec": 0,
+                    "headline": f"Updated to v{ver}" if ver else "Update ready",
+                    "note": "Restarting Attendance…",
+                }
+            )
+            self._emit_locked()
+        return res
+
+    def _maybe_start_auto_restart_countdown_locked(self) -> None:
+        if self._staged_update is None or self._staged_committed or self._stop_event.is_set():
+            return
+        ver = str(
+            (self._update_view or {}).get("version")
+            or self._staged_update.get("version")
+            or ""
+        ).lstrip("vV")
+        if self._auto_restart_canceled:
+            if self._update_view is not None and self._update_view.get("state") != "staged":
+                self._update_view.update(
+                    {
+                        "state": "staged",
+                        "phase": "staged",
+                        "progress": 1.0,
+                        "indeterminate": False,
+                        "speedBps": 0,
+                        "countdownSec": 0,
+                        "headline": f"v{ver} ready" if ver else "Update ready",
+                        "note": "Will install automatically when you quit",
+                    }
+                )
+                self._emit_locked()
+            return
+        if not self._is_safe_to_auto_restart_locked():
+            if self._update_view is not None:
+                self._update_view.update(
+                    {
+                        "state": "staged",
+                        "phase": "staged",
+                        "progress": 1.0,
+                        "indeterminate": False,
+                        "speedBps": 0,
+                        "countdownSec": 0,
+                        "headline": f"v{ver} ready" if ver else "Update ready",
+                        "note": "Will update after check-in · or on quit",
+                    }
+                )
+                self._emit_locked()
+            return
+        if self._update_view is not None and self._update_view.get("state") == "countdown":
+            return
+
+        self._auto_restart_seq += 1
+        my_seq = self._auto_restart_seq
+        delay_sec = self._auto_restart_delay
+        init_secs = max(1, int(round(delay_sec)))
+        if self._update_view is None:
+            self._update_view = {
+                "version": ver,
+                "error": "",
+                "downloadedBytes": 0,
+                "totalBytes": 0,
+            }
+        self._update_view.update(
+            {
+                "version": ver,
+                "state": "countdown",
+                "phase": "restarting",
+                "progress": 1.0,
+                "indeterminate": False,
+                "speedBps": 0,
+                "countdownSec": init_secs,
+                "headline": f"v{ver} ready to install" if ver else "Update ready to install",
+                "note": f"Restarting in {init_secs}s… Login stays saved",
+                "error": "",
+            }
+        )
+        self._emit_locked()
+
+        def countdown_worker() -> None:
+            remaining = delay_sec
+            while remaining > 0:
+                step = min(1.0, remaining)
+                if self._stop_event.wait(step):
+                    return
+                remaining = max(0.0, remaining - step)
+                with self._cond:
+                    if my_seq != self._auto_restart_seq or self._staged_committed or self._auto_restart_canceled:
+                        return
+                    if not self._is_safe_to_auto_restart_locked():
+                        self._pause_auto_restart_countdown_locked()
+                        self._emit_locked()
+                        return
+                    if remaining > 0.05 and self._update_view is not None:
+                        secs_left = max(1, int(round(remaining)))
+                        self._update_view["countdownSec"] = secs_left
+                        self._update_view["note"] = f"Restarting in {secs_left}s… Login stays saved"
+                        self._emit_locked()
+
+            should_quit = False
+            with self._cond:
+                if my_seq != self._auto_restart_seq or self._staged_committed or self._auto_restart_canceled:
+                    return
+                if not self._is_safe_to_auto_restart_locked():
+                    self._pause_auto_restart_countdown_locked()
+                    self._emit_locked()
+                    return
+                try:
+                    res = self._commit_staged_locked(relaunch=True)
+                    should_quit = str(res.get("status") or "") == "restarting"
+                except Exception as exc:
+                    if self._update_view is not None:
+                        self._update_view.update(
+                            {
+                                "state": "error",
+                                "phase": "error",
+                                "indeterminate": False,
+                                "speedBps": 0,
+                                "countdownSec": 0,
+                                "headline": "Update failed",
+                                "note": str(exc) or "Could not apply update.",
+                                "error": str(exc),
+                            }
+                        )
+                        self._emit_locked()
+            if should_quit and self._on_quit is not None:
+                threading.Timer(0.35, self._on_quit).start()
+
+        threading.Thread(target=countdown_worker, daemon=True).start()
+
+    def _start_update_worker(self, *, auto_mode: bool) -> Dict[str, Any]:
+        with self._cond:
+            upd_info = dict(self._update_raw) if self._update_raw else None
+            if not upd_info or not self._update_view:
+                return {"ok": False, "error": "No update available"}
+            ver = str(
+                self._update_view.get("version")
+                or upd_info.get("version")
+                or upd_info.get("tag")
+                or ""
+            ).lstrip("vV")
+
+            # If already staged for this version, commit immediately on manual trigger or arm countdown on auto
+            if self._staged_update is not None and not self._staged_committed:
+                if not auto_mode:
+                    try:
+                        res = self._commit_staged_locked(relaunch=True)
+                    except Exception as exc:
+                        self._update_view.update(
+                            {
+                                "state": "error",
+                                "phase": "error",
+                                "indeterminate": False,
+                                "speedBps": 0,
+                                "headline": "Update failed",
+                                "note": str(exc) or "Could not apply update.",
+                                "error": str(exc),
+                            }
+                        )
+                        self._emit_locked()
+                        return {"ok": False, "error": str(exc)}
+                    if str(res.get("status") or "") == "restarting" and self._on_quit is not None:
+                        threading.Timer(0.35, self._on_quit).start()
+                    return {"ok": True}
+                self._maybe_start_auto_restart_countdown_locked()
+                return {"ok": True}
+
+            if self._update_view.get("state") in ("updating", "restarting"):
+                return {"ok": True}
+
+            self._update_view.update(
+                {
+                    "state": "updating",
+                    "phase": "connecting",
+                    "progress": 0.0,
+                    "indeterminate": True,
+                    "downloadedBytes": 0,
+                    "totalBytes": 0,
+                    "speedBps": 0,
+                    "countdownSec": 0,
+                    "auto": bool(auto_mode),
+                    "headline": f"Preparing v{ver}…" if ver else "Preparing update…",
+                    "note": "Automatic update · connecting…" if auto_mode else "Connecting to GitHub…",
+                    "error": "",
+                }
+            )
+            self._emit_locked()
+
+        def run_upd() -> None:
+            used_detail = [False]
+
+            def on_detail(detail: Dict[str, Any]) -> None:
+                used_detail[0] = True
+                phase = str(detail.get("phase") or "downloading")
+                raw_prog = detail.get("progress")
+                indet = bool(detail.get("indeterminate", raw_prog is None))
+                dl_b = int(detail.get("downloadedBytes") or 0)
+                tot_b = int(detail.get("totalBytes") or 0)
+                spd = int(detail.get("speedBps") or 0)
+                msg = str(detail.get("message") or "").strip()
+
+                with self._cond:
+                    uv = self._update_view
+                    if uv is None:
+                        return
+                    uv["phase"] = phase
+                    uv["indeterminate"] = indet
+                    if raw_prog is not None:
+                        uv["progress"] = max(0.0, min(1.0, float(raw_prog)))
+                    if dl_b > 0 or phase == "downloading":
+                        uv["downloadedBytes"] = dl_b
+                    if tot_b > 0:
+                        uv["totalBytes"] = tot_b
+                    uv["speedBps"] = spd if phase == "downloading" else 0
+
+                    if phase == "connecting":
+                        uv["headline"] = f"Preparing v{ver}…" if ver else "Preparing update…"
+                        uv["note"] = msg or "Connecting to GitHub…"
+                    elif phase == "downloading":
+                        uv["headline"] = f"Downloading v{ver}" if ver else "Downloading update"
+                        uv["note"] = _format_download_note(dl_b, tot_b, spd)
+                    elif phase == "installing":
+                        uv["headline"] = f"Preparing v{ver}…" if auto_mode else (f"Installing v{ver}…" if ver else "Installing update…")
+                        uv["note"] = msg or "Verifying update package…"
+                    elif phase == "restarting":
+                        uv["headline"] = msg or "Restarting Attendance…"
+                        uv["note"] = "Login stays saved"
+                    self._emit_locked()
+
+            def on_prog(m: str) -> None:
+                if used_detail[0]:
+                    return
+                text = str(m or "").strip()
+                low = text.lower()
+                pct_match = re.search(r"(\d{1,3})\s*%", text)
+                with self._cond:
+                    uv = self._update_view
+                    if uv is None:
+                        return
+                    if pct_match:
+                        pct_val = max(0, min(100, int(pct_match.group(1))))
+                        uv["phase"] = "downloading"
+                        uv["progress"] = pct_val / 100.0
+                        uv["indeterminate"] = False
+                        uv["headline"] = f"Downloading v{ver}" if ver else "Downloading update"
+                        uv["note"] = f"{pct_val}% complete"
+                    elif any(k in low for k in ("install", "mount", "copy", "pull", "verify", "finaliz", "prepar")):
+                        uv["phase"] = "installing"
+                        uv["progress"] = 1.0
+                        uv["indeterminate"] = True
+                        uv["headline"] = f"Preparing v{ver}…" if auto_mode else (f"Installing v{ver}…" if ver else "Installing update…")
+                        uv["note"] = text
+                    elif "restart" in low:
+                        uv["phase"] = "restarting"
+                        uv["progress"] = 1.0
+                        uv["indeterminate"] = False
+                        uv["headline"] = text
+                        uv["note"] = "Login stays saved"
+                    else:
+                        uv["headline"] = text or uv.get("headline") or "Updating…"
+                    self._emit_locked()
+
+            try:
+                use_staged_pipeline = auto_mode or (
+                    self._update_apply_fn is apply_update and bool(self._can_auto_update_fn())
+                )
+                if use_staged_pipeline:
+                    if _supports_kwarg(self._update_stage_fn, "on_detail"):
+                        res = self._update_stage_fn(upd_info, on_progress=on_prog, on_detail=on_detail)
+                    else:
+                        res = self._update_stage_fn(upd_info, on_progress=on_prog)
+
+                    if str(res.get("status") or "") == "staged":
+                        clear_auto_update_failure(state_path=self._updater_state_path)
+                        should_quit = False
+                        with self._cond:
+                            if self._stop_event.is_set():
+                                cleanup_staged_update(res)
+                                return
+                            self._staged_update = dict(res)
+                            self._staged_committed = False
+                            if not auto_mode:
+                                commit_res = self._commit_staged_locked(relaunch=True)
+                                should_quit = str(commit_res.get("status") or "") == "restarting"
+                            else:
+                                self._maybe_start_auto_restart_countdown_locked()
+                        if should_quit and self._on_quit is not None:
+                            threading.Timer(0.35, self._on_quit).start()
+                        return
+
+                    if auto_mode:
+                        # Stage not supported for this install mode — revert cleanly to ready banner
+                        with self._cond:
+                            if self._update_view is not None:
+                                self._update_view.update(
+                                    {
+                                        "state": "ready",
+                                        "phase": "ready",
+                                        "progress": 0.0,
+                                        "indeterminate": False,
+                                        "speedBps": 0,
+                                        "headline": f"v{ver} available" if ver else "Update available",
+                                        "note": "Login stays saved",
+                                        "error": "",
+                                    }
+                                )
+                                self._emit_locked()
+                        return
+
+                if _supports_kwarg(self._update_apply_fn, "on_detail"):
+                    res = self._update_apply_fn(upd_info, on_progress=on_prog, on_detail=on_detail)
+                else:
+                    res = self._update_apply_fn(upd_info, on_progress=on_prog)
+                status = str(res.get("status") or "")
+                with self._cond:
+                    if self._update_view is not None:
+                        if status == "restarting":
+                            self._update_view["state"] = "restarting"
+                            self._update_view["phase"] = "restarting"
+                            self._update_view["progress"] = 1.0
+                            self._update_view["indeterminate"] = False
+                            self._update_view["speedBps"] = 0
+                            self._update_view["headline"] = f"Updated to v{ver}" if ver else "Update ready"
+                            self._update_view["note"] = "Restarting Attendance…"
+                        else:
+                            self._update_view["state"] = "done"
+                            self._update_view["phase"] = "done"
+                            self._update_view["progress"] = 1.0
+                            self._update_view["indeterminate"] = False
+                            self._update_view["speedBps"] = 0
+                            self._update_view["headline"] = str(res.get("message") or "Update complete")
+                            self._update_view["note"] = "Login stays saved"
+                        self._emit_locked()
+                if status == "restarting" and self._on_quit is not None:
+                    threading.Timer(0.65, self._on_quit).start()
+            except Exception as exc:
+                if auto_mode:
+                    record_auto_update_failure(ver, str(exc), state_path=self._updater_state_path)
+                    with self._cond:
+                        if self._update_view is not None:
+                            self._update_view.update(
+                                {
+                                    "state": "ready",
+                                    "phase": "ready",
+                                    "progress": 0.0,
+                                    "indeterminate": False,
+                                    "speedBps": 0,
+                                    "countdownSec": 0,
+                                    "headline": f"v{ver} available" if ver else "Update available",
+                                    "note": "Login stays saved",
+                                    "error": "",
+                                }
+                            )
+                            self._emit_locked()
+                else:
+                    with self._cond:
+                        if self._update_view is not None:
+                            self._update_view["state"] = "error"
+                            self._update_view["phase"] = "error"
+                            self._update_view["indeterminate"] = False
+                            self._update_view["speedBps"] = 0
+                            self._update_view["headline"] = "Update failed"
+                            self._update_view["note"] = str(exc) or "Could not download update."
+                            self._update_view["error"] = str(exc)
+                            self._emit_locked()
+
+        threading.Thread(target=run_upd, daemon=True).start()
+        return {"ok": True}
+
     def _poll_updates_bg(self) -> None:
         try:
             info = self._update_check_fn(current_version=__version__)
@@ -782,9 +1242,39 @@ class DesktopController:
             info = None
         if not info or self._stop_event.is_set():
             return
+        ver = str(info.get("version") or info.get("latest_version") or info.get("tag") or "").lstrip("vV")
+        can_auto = False
+        try:
+            can_auto = bool(self._can_auto_update_fn())
+        except Exception:
+            can_auto = False
+
+        should_auto_stage = False
         with self._cond:
+            cur_uv = self._update_view
+            if cur_uv is not None and cur_uv.get("state") in ("updating", "restarting"):
+                return
+            if self._staged_update is not None:
+                staged_ver = str(self._staged_update.get("version") or "").lstrip("vV")
+                if staged_ver and staged_ver == ver:
+                    return
+                if not self._staged_committed:
+                    cleanup_staged_update(self._staged_update)
+                self._staged_update = None
+                self._staged_committed = False
+                self._auto_restart_canceled = False
+            if ver and ver == self._dismissed_update_ver:
+                return
+
+            auto_pref = bool(self._prefs.get("auto_update", True))
+            has_asset = bool(info.get("asset_url"))
+            should_auto_stage = (
+                auto_pref
+                and can_auto
+                and has_asset
+                and should_attempt_auto_update(ver, state_path=self._updater_state_path)
+            )
             self._update_raw = dict(info)
-            ver = str(info.get("version") or info.get("latest_version") or info.get("tag") or "").lstrip("vV")
             self._update_view = {
                 "version": ver,
                 "headline": f"v{ver} available" if ver else "Update available",
@@ -796,9 +1286,14 @@ class DesktopController:
                 "downloadedBytes": 0,
                 "totalBytes": 0,
                 "speedBps": 0,
+                "countdownSec": 0,
+                "auto": should_auto_stage,
                 "error": "",
             }
             self._emit_locked()
+
+        if should_auto_stage:
+            self._start_update_worker(auto_mode=True)
 
     def _wifi_chip_loop(self) -> None:
         event_driven = False
@@ -934,6 +1429,8 @@ class DesktopController:
         with self._cond:
             self._active_req_id += 1
             self._active_offset = 0
+            self._checkin_in_flight = False
+            self._pause_auto_restart_countdown_locked("Will update after sign-in · or on quit")
             self._auto_checked_ids.clear()
             self._session = None
             self._semester_id = None
@@ -968,6 +1465,7 @@ class DesktopController:
                     "session": self._session,
                 }
             self._active_offset = 0
+            self._pause_auto_restart_countdown_locked()
             self._view = {
                 "screen": "open_alert",
                 "activeDay": "today",
@@ -1012,6 +1510,8 @@ class DesktopController:
         with self._cond:
             if is_auth_error:
                 self._last_today.clear()
+            if ask_pin or is_auth_error:
+                self._pause_auto_restart_countdown_locked()
             self._active_offset = 0
             self._view = {
                 "screen": "error",
@@ -1070,6 +1570,8 @@ class DesktopController:
         with self._cond:
             self._active_req_id += 1
             self._active_offset = 0
+            self._checkin_in_flight = True
+            self._pause_auto_restart_countdown_locked()
             req_id = self._active_req_id
             cur_session = self._session
             cur_sem = self._semester_id
@@ -1311,6 +1813,11 @@ class DesktopController:
                         self._on_restore_window()
                     except Exception:
                         pass
+            finally:
+                with self._cond:
+                    if req_id == self._active_req_id:
+                        self._checkin_in_flight = False
+                        self._maybe_start_auto_restart_countdown_locked()
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1709,8 +2216,8 @@ class DesktopController:
 
         if action == "set_pref":
             key = str(payload.get("key") or "")
-            if key in ("refresh_wifi", "auto_checkin_ap"):
-                default_val = key == "refresh_wifi"
+            if key in ("refresh_wifi", "auto_checkin_ap", "auto_update"):
+                default_val = key in ("refresh_wifi", "auto_update")
                 with self._cond:
                     self._prefs[key] = bool(payload.get("value", default_val))
                     self._save_prefs(self._prefs)
@@ -1719,152 +2226,37 @@ class DesktopController:
             return {"ok": False, "error": "Unsupported preference"}
 
         if action == "apply_update":
+            return self._start_update_worker(auto_mode=False)
+
+        if action == "cancel_auto_restart":
             with self._cond:
-                upd_info = dict(self._update_raw) if self._update_raw else None
-                if not upd_info or not self._update_view:
-                    return {"ok": False, "error": "No update available"}
-                if self._update_view.get("state") in ("updating", "restarting"):
-                    return {"ok": True}
-                ver = str(
-                    self._update_view.get("version")
-                    or upd_info.get("version")
-                    or upd_info.get("tag")
-                    or ""
-                ).lstrip("vV")
-                self._update_view.update(
-                    {
-                        "state": "updating",
-                        "phase": "connecting",
-                        "progress": 0.0,
-                        "indeterminate": True,
-                        "downloadedBytes": 0,
-                        "totalBytes": 0,
-                        "speedBps": 0,
-                        "headline": f"Preparing v{ver}…" if ver else "Preparing update…",
-                        "note": "Connecting to GitHub…",
-                        "error": "",
-                    }
-                )
-                self._emit_locked()
-
-            def run_upd() -> None:
-                used_detail = [False]
-
-                def on_detail(detail: Dict[str, Any]) -> None:
-                    used_detail[0] = True
-                    phase = str(detail.get("phase") or "downloading")
-                    raw_prog = detail.get("progress")
-                    indet = bool(detail.get("indeterminate", raw_prog is None))
-                    dl_b = int(detail.get("downloadedBytes") or 0)
-                    tot_b = int(detail.get("totalBytes") or 0)
-                    spd = int(detail.get("speedBps") or 0)
-                    msg = str(detail.get("message") or "").strip()
-
-                    with self._cond:
-                        uv = self._update_view
-                        if uv is None:
-                            return
-                        uv["phase"] = phase
-                        uv["indeterminate"] = indet
-                        if raw_prog is not None:
-                            uv["progress"] = max(0.0, min(1.0, float(raw_prog)))
-                        if dl_b > 0 or phase == "downloading":
-                            uv["downloadedBytes"] = dl_b
-                        if tot_b > 0:
-                            uv["totalBytes"] = tot_b
-                        uv["speedBps"] = spd if phase == "downloading" else 0
-
-                        if phase == "connecting":
-                            uv["headline"] = f"Preparing v{ver}…" if ver else "Preparing update…"
-                            uv["note"] = msg or "Connecting to GitHub…"
-                        elif phase == "downloading":
-                            uv["headline"] = f"Downloading v{ver}" if ver else "Downloading update"
-                            uv["note"] = _format_download_note(dl_b, tot_b, spd)
-                        elif phase == "installing":
-                            uv["headline"] = f"Installing v{ver}…" if ver else "Installing update…"
-                            uv["note"] = msg or "Verifying & replacing app bundle…"
-                        elif phase == "restarting":
-                            uv["headline"] = msg or "Restarting Attendance…"
-                            uv["note"] = "Login stays saved"
-                        self._emit_locked()
-
-                def on_prog(m: str) -> None:
-                    if used_detail[0]:
-                        return
-                    text = str(m or "").strip()
-                    low = text.lower()
-                    pct_match = re.search(r"(\d{1,3})\s*%", text)
-                    with self._cond:
-                        uv = self._update_view
-                        if uv is None:
-                            return
-                        if pct_match:
-                            pct_val = max(0, min(100, int(pct_match.group(1))))
-                            uv["phase"] = "downloading"
-                            uv["progress"] = pct_val / 100.0
-                            uv["indeterminate"] = False
-                            uv["headline"] = f"Downloading v{ver}" if ver else "Downloading update"
-                            uv["note"] = f"{pct_val}% complete"
-                        elif any(k in low for k in ("install", "mount", "copy", "pull", "verify", "finaliz")):
-                            uv["phase"] = "installing"
-                            uv["progress"] = 1.0
-                            uv["indeterminate"] = True
-                            uv["headline"] = f"Installing v{ver}…" if ver else "Installing update…"
-                            uv["note"] = text
-                        elif "restart" in low:
-                            uv["phase"] = "restarting"
-                            uv["progress"] = 1.0
-                            uv["indeterminate"] = False
-                            uv["headline"] = text
-                            uv["note"] = "Login stays saved"
-                        else:
-                            uv["headline"] = text or uv.get("headline") or "Updating…"
-                        self._emit_locked()
-
-                try:
-                    if _supports_kwarg(self._update_apply_fn, "on_detail"):
-                        res = self._update_apply_fn(upd_info, on_progress=on_prog, on_detail=on_detail)
-                    else:
-                        res = self._update_apply_fn(upd_info, on_progress=on_prog)
-                    status = str(res.get("status") or "")
-                    with self._cond:
-                        if self._update_view is not None:
-                            if status == "restarting":
-                                self._update_view["state"] = "restarting"
-                                self._update_view["phase"] = "restarting"
-                                self._update_view["progress"] = 1.0
-                                self._update_view["indeterminate"] = False
-                                self._update_view["speedBps"] = 0
-                                self._update_view["headline"] = f"Updated to v{ver}" if ver else "Update ready"
-                                self._update_view["note"] = "Restarting Attendance…"
-                            else:
-                                self._update_view["state"] = "done"
-                                self._update_view["phase"] = "done"
-                                self._update_view["progress"] = 1.0
-                                self._update_view["indeterminate"] = False
-                                self._update_view["speedBps"] = 0
-                                self._update_view["headline"] = str(res.get("message") or "Update complete")
-                                self._update_view["note"] = "Login stays saved"
-                            self._emit_locked()
-                    if status == "restarting" and self._on_quit is not None:
-                        threading.Timer(0.65, self._on_quit).start()
-                except Exception as exc:
-                    with self._cond:
-                        if self._update_view is not None:
-                            self._update_view["state"] = "error"
-                            self._update_view["phase"] = "error"
-                            self._update_view["indeterminate"] = False
-                            self._update_view["speedBps"] = 0
-                            self._update_view["headline"] = "Update failed"
-                            self._update_view["note"] = str(exc) or "Could not download update."
-                            self._update_view["error"] = str(exc)
-                            self._emit_locked()
-
-            threading.Thread(target=run_upd, daemon=True).start()
+                self._auto_restart_canceled = True
+                self._auto_restart_seq += 1
+                if self._update_view is not None and self._staged_update is not None:
+                    ver = str(self._update_view.get("version") or self._staged_update.get("version") or "").lstrip("vV")
+                    self._update_view.update(
+                        {
+                            "state": "staged",
+                            "phase": "staged",
+                            "progress": 1.0,
+                            "indeterminate": False,
+                            "speedBps": 0,
+                            "countdownSec": 0,
+                            "headline": f"v{ver} ready" if ver else "Update ready",
+                            "note": "Will install automatically when you quit",
+                        }
+                    )
+                    self._emit_locked()
             return {"ok": True}
 
         if action == "dismiss_update":
             with self._cond:
+                if self._update_view is not None:
+                    ver = str(self._update_view.get("version") or "").lstrip("vV")
+                    if ver:
+                        self._dismissed_update_ver = ver
+                self._auto_restart_canceled = True
+                self._auto_restart_seq += 1
                 self._update_view = None
                 self._emit_locked()
             return {"ok": True}
