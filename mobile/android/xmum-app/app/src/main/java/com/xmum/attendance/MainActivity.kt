@@ -162,9 +162,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun currentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.9.8"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.9.9"
         } catch (_: Exception) {
-            "1.9.8"
+            "1.9.9"
         }
     }
 

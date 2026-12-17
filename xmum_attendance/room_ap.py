@@ -293,7 +293,7 @@ _LOCATION_MGR_REF: List[Any] = []
 
 
 def request_macos_location_access() -> bool:
-    """Ask macOS for When-In-Use Location access so bundled Attendance.app can read real Wi-Fi BSSIDs."""
+    """Ask macOS for When-In-Use Location access only if not yet decided (preserves existing grants)."""
     if sys.platform != "darwin":
         return False
     try:
@@ -304,6 +304,7 @@ def request_macos_location_access() -> bool:
         objc.sel_registerName.restype = ctypes.c_void_p
         objc.sel_registerName.argtypes = [ctypes.c_char_p]
         msg_obj = ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+        msg_int = ctypes.PYFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
         msg_void = ctypes.PYFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
 
         cls_mgr = objc.objc_getClass(b"CLLocationManager")
@@ -312,6 +313,10 @@ def request_macos_location_access() -> bool:
         mgr = msg_obj(msg_obj(cls_mgr, objc.sel_registerName(b"alloc")), objc.sel_registerName(b"init"))
         if not mgr:
             return False
+        # kCLAuthorizationStatusNotDetermined = 0; skip prompting when already authorized/denied
+        status = int(msg_int(mgr, objc.sel_registerName(b"authorizationStatus")))
+        if status != 0:
+            return status in (3, 4)
         _LOCATION_MGR_REF.append(mgr)
         msg_void(mgr, objc.sel_registerName(b"requestWhenInUseAuthorization"))
         return True
