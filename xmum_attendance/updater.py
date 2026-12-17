@@ -867,7 +867,9 @@ def detect_install_location_prompt(
         except Exception:
             app_path = raw_path
         raw_str = str(raw_path)
-        norm_lower = f"{raw_str} {app_path}".lower()
+        raw_posix = raw_path.as_posix()
+        app_posix = app_path.as_posix()
+        norm_lower = f"{raw_posix} {app_posix}".lower()
         apps_sys = Path("/Applications")
         apps_user = home / "Applications"
         try:
@@ -880,7 +882,7 @@ def detect_install_location_prompt(
             in_apps = False
         if in_apps:
             return None
-        from_dmg = raw_str.startswith("/Volumes/") or str(app_path).startswith("/Volumes/")
+        from_dmg = raw_posix.startswith("/Volumes/") or app_posix.startswith("/Volumes/")
         from_transloc = "apptranslocation" in norm_lower
         from_downloads = (home / "Downloads") in app_path.parents
         from_desktop = (home / "Desktop") in app_path.parents
