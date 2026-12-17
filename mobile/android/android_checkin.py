@@ -22,7 +22,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-APP_VERSION = "1.9.5"
+APP_VERSION = "1.9.6"
 REPO_SLUG = "mirkomilmukhtorov/xmum-attendance"
 RELEASES_API_URL = f"https://api.github.com/repos/{REPO_SLUG}/releases/latest"
 AP_REGISTRY_URL = "https://xmum-ap.149-118-48-80.sslip.io"
@@ -271,6 +271,22 @@ def normalize_bssid(raw: Any) -> str:
     return "" if mac in _FORBIDDEN_MACS else mac
 
 
+def bssid_physical_ap_base(raw: Any) -> str:
+    mac = normalize_bssid(raw)
+    if not mac:
+        return ""
+    parts = mac.split(":")
+    base_octet = int(parts[5], 16) & 0xE0
+    return f"{':'.join(parts[:5])}:{base_octet:02x}"
+
+
+def is_same_physical_ap(bssid_a: Any, bssid_b: Any) -> bool:
+    base_a = bssid_physical_ap_base(bssid_a)
+    if not base_a:
+        return False
+    return base_a == bssid_physical_ap_base(bssid_b)
+
+
 def is_campus_ssid(ssid: Any) -> bool:
     return str(ssid or "").strip().lower() in CAMPUS_SSIDS
 
@@ -416,7 +432,13 @@ def check_room_ap_match(
     entries = cache.setdefault(norm_room, []) if isinstance(cache.get(norm_room), list) else []
     cache[norm_room] = entries
     known = {normalize_bssid(item.get("bssid")) for item in entries if isinstance(item, dict)} - {""}
-    if bssid in known:
+    exact_other_room = any(
+        other_room != norm_room
+        and isinstance(other_entries, list)
+        and any(isinstance(item, dict) and normalize_bssid(item.get("bssid")) == bssid for item in other_entries)
+        for other_room, other_entries in cache.items()
+    )
+    if bssid in known or (not exact_other_room and any(is_same_physical_ap(bssid, k) for k in known)):
         return {"status": "matched", "matched": True, "bssid": bssid, "roomName": norm_room}
 
     if sync_enabled:
@@ -449,7 +471,7 @@ def check_room_ap_match(
 
     if not known:
         return {"status": "unknown", "matched": False, "bssid": bssid, "roomName": norm_room}
-    if bssid in known:
+    if bssid in known or (not exact_other_room and any(is_same_physical_ap(bssid, k) for k in known)):
         return {"status": "matched", "matched": True, "bssid": bssid, "roomName": norm_room}
     return {"status": "different_ap", "matched": False, "bssid": bssid, "roomName": norm_room}
 
