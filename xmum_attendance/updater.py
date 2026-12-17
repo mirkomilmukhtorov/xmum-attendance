@@ -786,6 +786,7 @@ def commit_staged_update(
             "endlocal\r\n"
             'del "%~f0"\r\n',
             encoding="utf-8",
+            newline="",
         )
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         bat_env = _clean_relaunch_env()

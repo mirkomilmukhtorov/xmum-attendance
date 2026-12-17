@@ -7487,11 +7487,13 @@ const mod = require({json.dumps(str(ios_script))});
                     {"status": "staged", "mode": "windows_exe", "exe_path": str(exe_p), "staged_exe": str(staged_p)},
                     relaunch=True,
                 )
-            bat = (amp_dir / "_xmum_update.bat").read_text(encoding="utf-8")
+            bat_bytes = (amp_dir / "_xmum_update.bat").read_bytes()
+            bat = bat_bytes.decode("utf-8")
+            self.assertNotIn(b"\r\r\n", bat_bytes)
             self.assertIn('set "SWAP_OK=0"', bat)
             self.assertIn('if not errorlevel 1 if exist "!DST!" set "SWAP_OK=1"', bat)
             self.assertIn('if exist "!DST!" if exist "!OLD!" del /F /Q "!OLD!"', bat)
-            self.assertIn('endlocal\r\ndel "%~f0"', bat.replace("\n", "\r\n").replace("\r\r\n", "\r\n"))
+            self.assertIn(b'endlocal\r\ndel "%~f0"', bat_bytes)
             self.assertEqual(pop_calls[0][0], ["cmd", "/d", "/c", "call", "%XMUM_UPD_BAT%"])
             self.assertEqual(pop_calls[0][1]["env"]["XMUM_UPD_BAT"], str(amp_dir / "_xmum_update.bat"))
 
