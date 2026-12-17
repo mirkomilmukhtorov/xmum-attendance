@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">XMUM Attendance</string>
-    <string name="widget_title">XMUM Check In</string>
+    <string name="widget_title">Attendance</string>
     <string name="widget_subtitle">Tap in class</string>
-    <string name="widget_cta">Check In</string>
+    <string name="widget_cta">Check in</string>
+    <string name="widget_description">One-tap XMUM classroom attendance check-in.</string>
 </resources>

@@ -6,7 +6,7 @@
 // Runs directly on your iPhone over Campus Wi-Fi (Student / Student-5G) with iOS Keychain credentials.
 // Supports Smart Wi-Fi AP Refresh + post-refresh Room-AP Recheck via Apple Shortcuts.
 
-const SCRIPT_VERSION = "1.9.15";
+const SCRIPT_VERSION = "1.9.16";
 const REPO_SLUG = "mirkomilmukhtorov/xmum-attendance";
 const RELEASES_API_URL = `https://api.github.com/repos/${REPO_SLUG}/releases/latest`;
 const CAS_BASE = "https://cas.xmu.edu.my/lyuapServer";
@@ -656,6 +656,7 @@ function parseShortcutParam(raw) {
     syncAp: true,
     showAp: false,
     shortcutNotifies: false,
+    fromHome: false,
     hudToggle: "",
     registryUrl: AP_REGISTRY_URL,
   };
@@ -689,6 +690,8 @@ function parseShortcutParam(raw) {
       } else if (lower === "smart" || lower === "loop") {
         base.mode = "smart";
         base.maxAttempts = 2;
+      } else if (lower === "home") {
+        base.fromHome = true;
       } else if (lower === "checkin" || lower === "refresh_done") {
         base.mode = "checkin";
         base.maxAttempts = 1;
@@ -725,6 +728,7 @@ function parseShortcutParam(raw) {
   base.syncAp = parseBoolOption(pick("syncap", "sync_ap", "sync"), true);
   base.showAp = parseBoolOption(pick("showap", "show_ap", "hud", "aphud", "ap_hud"), false);
   base.shortcutNotifies = parseBoolOption(pick("shortcutnotifies", "shortcut_notifies"), false);
+  base.fromHome = parseBoolOption(pick("fromhome", "from_home"), false) || String(pick("source") || "").toLowerCase() === "home";
   const customUrl = String(pick("registryurl", "registry_url") || "").trim().replace(/\/+$/, "");
   if (customUrl && /^https?:\/\//i.test(customUrl)) base.registryUrl = customUrl;
 
@@ -1333,12 +1337,22 @@ function absorbResponseCookies(cookieMap, req) {
     }
   }
   for (const raw of setCookieEntries) {
-    const kv = raw.split(";")[0];
+    const parts = raw.split(";");
+    const kv = parts[0];
     const eq = kv.indexOf("=");
     if (eq <= 0) continue;
     const name = kv.slice(0, eq).trim();
     const val = kv.slice(eq + 1).trim();
-    if (!val || val === "deleteMe") cookieMap.delete(name);
+    let expired = false;
+    for (let i = 1; i < parts.length; i++) {
+      const attr = parts[i].trim();
+      const m = /^max-age\s*=\s*(-?\d+)/i.exec(attr);
+      if (m && parseInt(m[1], 10) <= 0) {
+        expired = true;
+        break;
+      }
+    }
+    if (expired || !val || val === "deleteMe") cookieMap.delete(name);
     else cookieMap.set(name, val);
   }
 }
@@ -1482,19 +1496,29 @@ function createKeychainAccountStore(kc = typeof Keychain !== "undefined" ? Keych
 }
 
 async function promptCredentials(existingUser = "", store = createKeychainAccountStore()) {
-  const alert = new Alert();
-  alert.title = existingUser ? `Update ${existingUser}` : "Sign in";
-  alert.message = "Login credentials · Saved locally in iOS Keychain.";
-  alert.addTextField("Student ID (e.g. CST2309001)", existingUser);
-  alert.addSecureTextField("Password", "");
-  alert.addAction("Save & Check In");
-  alert.addCancelAction("Cancel");
-  const idx = await alert.presentAlert();
-  if (idx === -1) return null;
-  const u = (alert.textFieldValue(0) || "").trim().toUpperCase();
-  const p = alert.textFieldValue(1) || "";
-  if (!u || !p) return null;
-  return store.saveAccount(u, p);
+  let curUser = String(existingUser || "").trim().toUpperCase();
+  let errNote = "";
+  while (true) {
+    const alert = new Alert();
+    alert.title = existingUser ? `Update ${existingUser}` : "Sign in";
+    alert.message = errNote
+      ? `${errNote}\nLogin credentials · Saved locally in iOS Keychain.`
+      : "Login credentials · Saved locally in iOS Keychain.";
+    alert.addTextField("Student ID (e.g. CST2309001)", curUser);
+    alert.addSecureTextField("Password", "");
+    alert.addAction("Save & Check In");
+    alert.addCancelAction("Cancel");
+    const idx = await alert.presentAlert();
+    if (idx === -1) return null;
+    const u = (alert.textFieldValue(0) || "").trim().toUpperCase();
+    const p = alert.textFieldValue(1) || "";
+    if (!u || !p) {
+      curUser = u || curUser;
+      errNote = "Enter both Student ID and password.";
+      continue;
+    }
+    return store.saveAccount(u, p);
+  }
 }
 
 async function presentAccountManager({ allowCancel = true, store = createKeychainAccountStore() } = {}) {
@@ -1510,15 +1534,17 @@ async function presentAccountManager({ allowCancel = true, store = createKeychai
     const sheet = new Alert();
     sheet.title = allowCancel ? "Accounts" : "Choose Account";
     sheet.message = allowCancel
-      ? "Select an account to sign in, add another, or delete a saved account."
+      ? "Select an account to sign in, update a password, add another, or delete a saved account."
       : "Select an account to sign in.";
 
     for (const u of accounts) {
       sheet.addAction(u === active ? `✓ ${u}` : u);
     }
     const addIdx = accounts.length;
-    sheet.addAction("+ Add / Update Account");
-    const delIdx = accounts.length + 1;
+    sheet.addAction("+ Add Account");
+    const updateIdx = accounts.length + 1;
+    sheet.addAction("Update Password…");
+    const delIdx = accounts.length + 2;
     sheet.addDestructiveAction("Delete Account…");
     sheet.addCancelAction(allowCancel ? "Back" : "Cancel");
 
@@ -1534,6 +1560,22 @@ async function presentAccountManager({ allowCancel = true, store = createKeychai
     if (choice === addIdx) {
       const created = await promptCredentials("", store);
       if (created) return { action: "switched", creds: created };
+      continue;
+    }
+    if (choice === updateIdx) {
+      let target = accounts[0];
+      if (accounts.length > 1) {
+        const pickUpd = new Alert();
+        pickUpd.title = "Update Password";
+        pickUpd.message = "Choose a saved account to update.";
+        for (const u of accounts) pickUpd.addAction(u === active ? `✓ ${u}` : u);
+        pickUpd.addCancelAction("Cancel");
+        const uChoice = await pickUpd.presentSheet();
+        if (uChoice === -1) continue;
+        target = accounts[uChoice];
+      }
+      const updated = await promptCredentials(target, store);
+      if (updated) return { action: "switched", creds: updated };
       continue;
     }
     if (choice === delIdx) {
@@ -2173,6 +2215,127 @@ function sfSymbolImage(name, size = 22) {
   }
 }
 
+function formatCompactDateIos(dateISO) {
+  const parts = String(dateISO || "").split("-").map(Number);
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return String(dateISO || "");
+  const d = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+  const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  return `${days[d.getUTCDay()]}, ${d.getUTCDate()} ${months[d.getUTCMonth()]}`;
+}
+
+function drawStatusBadgeImage(kind) {
+  if (typeof DrawContext === "undefined" || typeof Path === "undefined") {
+    return sfSymbolImage(
+      kind === "ok" ? "checkmark.circle.fill" : kind === "err" ? "exclamationmark.triangle.fill" : "calendar.circle.fill",
+      26
+    );
+  }
+  try {
+    const isDark = typeof Device !== "undefined" && Device.isUsingDarkAppearance && Device.isUsingDarkAppearance();
+    const ctx = new DrawContext();
+    ctx.size = new Size(38, 38);
+    ctx.opaque = false;
+    ctx.respectScreenScale = true;
+    const bgHex =
+      kind === "ok"
+        ? isDark ? "#153D29" : "#FFFFFF"
+        : kind === "err"
+        ? isDark ? "#4A1C20" : "#FFFFFF"
+        : isDark ? "#173257" : "#EAF3FF";
+    const fgHex =
+      kind === "ok"
+        ? isDark ? "#34D399" : "#0F5C3A"
+        : kind === "err"
+        ? isDark ? "#F87171" : "#B91C1C"
+        : isDark ? "#60A5FA" : "#0057B8";
+    ctx.setFillColor(new Color(bgHex));
+    ctx.fillEllipse(new Rect(1, 1, 36, 36));
+    ctx.setStrokeColor(new Color(fgHex));
+    ctx.setLineWidth(2.6);
+    if (kind === "ok") {
+      const p = new Path();
+      p.move(new Point(11.5, 19.8));
+      p.addLine(new Point(16.6, 24.8));
+      p.addLine(new Point(27.0, 13.8));
+      ctx.addPath(p);
+      ctx.strokePath();
+    } else if (kind === "err") {
+      const p = new Path();
+      p.move(new Point(19, 11.5));
+      p.addLine(new Point(19, 21.2));
+      ctx.addPath(p);
+      ctx.strokePath();
+      ctx.setFillColor(new Color(fgHex));
+      ctx.fillEllipse(new Rect(17.3, 24.6, 3.4, 3.4));
+    } else {
+      ctx.setLineWidth(2.1);
+      const box = new Path();
+      box.addRoundedRect(new Rect(10.5, 12.5, 17, 15), 3.5, 3.5);
+      ctx.addPath(box);
+      ctx.strokePath();
+      const bar = new Path();
+      bar.move(new Point(10.5, 17.5));
+      bar.addLine(new Point(27.5, 17.5));
+      bar.move(new Point(15, 10.2));
+      bar.addLine(new Point(15, 14.0));
+      bar.move(new Point(23, 10.2));
+      bar.addLine(new Point(23, 14.0));
+      ctx.addPath(bar);
+      ctx.strokePath();
+    }
+    return ctx.getImage();
+  } catch {
+    return sfSymbolImage(
+      kind === "ok" ? "checkmark.circle.fill" : kind === "err" ? "exclamationmark.triangle.fill" : "calendar.circle.fill",
+      26
+    );
+  }
+}
+
+function drawStatsBarImage(ratePercent, tone, threshold = 80) {
+  if (typeof DrawContext === "undefined" || typeof Path === "undefined") return null;
+  try {
+    const isDark = typeof Device !== "undefined" && Device.isUsingDarkAppearance && Device.isUsingDarkAppearance();
+    const w = 116;
+    const h = 12;
+    const ctx = new DrawContext();
+    ctx.size = new Size(w, h);
+    ctx.opaque = false;
+    ctx.respectScreenScale = true;
+    const trackPath = new Path();
+    trackPath.addRoundedRect(new Rect(0, 3.5, w, 5), 2.5, 2.5);
+    ctx.setFillColor(new Color(isDark ? "#2C2C2E" : "#ECECF0"));
+    ctx.addPath(trackPath);
+    ctx.fillPath();
+
+    const pct = Math.max(0, Math.min(100, Number(ratePercent) || 0));
+    const fillW = Math.max(pct > 0 ? 5 : 0, (w * pct) / 100);
+    if (fillW > 0) {
+      const fillHex =
+        tone === "danger"
+          ? isDark ? "#F87171" : "#DC2626"
+          : tone === "warn"
+          ? isDark ? "#F59E0B" : "#D97706"
+          : tone === "success"
+          ? isDark ? "#34D399" : "#0F5C3A"
+          : isDark ? "#8E8E93" : "#8E8E93";
+      const fillPath = new Path();
+      fillPath.addRoundedRect(new Rect(0, 3.5, fillW, 5), 2.5, 2.5);
+      ctx.setFillColor(new Color(fillHex));
+      ctx.addPath(fillPath);
+      ctx.fillPath();
+    }
+
+    const markX = Math.max(2, Math.min(w - 3, (w * threshold) / 100 - 1));
+    ctx.setFillColor(new Color(isDark ? "#F5F5F7" : "#1D1D1F", isDark ? 0.55 : 0.38));
+    ctx.fillRect(new Rect(markX, 1, 2, 10));
+    return ctx.getImage();
+  } catch {
+    return null;
+  }
+}
+
 async function presentIosSheet(
   title,
   body,
@@ -2185,6 +2348,8 @@ async function presentIosSheet(
     loadDay = null,
     loadStats = null,
     calendar = null,
+    hideHomeIcon = false,
+    onHomeIconTapped = null,
   } = {}
 ) {
   if (typeof UITable === "undefined" || !Array.isArray(classes)) return false;
@@ -2203,22 +2368,80 @@ async function presentIosSheet(
   const accent = dyn("#0F5C3A", "#34D399");
   const ink = dyn("#1D1D1F", "#F5F5F7");
   const muted = dyn("#5A5A5F", "#A1A1A6");
-  const warn = dyn("#9A5700", "#FBBF24");
+  const warn = dyn("#945200", "#FBBF24");
   const danger = dyn("#B91C1C", "#F87171");
   const info = dyn("#0057B8", "#60A5FA");
-  const okTintBg = dyn("#E8F5EE", "#123022");
-  const errTintBg = dyn("#FDECEC", "#331717");
+  const okTintBg = dyn("#E8F5EE", "#0F291C");
+  const errTintBg = dyn("#FDECEC", "#2D1215");
   const segBg = dyn("#F5F5F7", "#1C1C1E");
 
   const dayCache = { today: classes };
   const dayErrors = {};
+  const dayLoading = {};
   let activeDay = "today";
   let statsCache = null;
   let statsLoading = false;
   let statsError = "";
+  let reqSeq = 0;
   let requestedAccountAction = false;
 
   const toneColor = (t) => (t === "success" ? accent : t === "warn" ? warn : t === "danger" ? danger : t === "info" ? info : muted);
+
+  const fetchStatsNow = async () => {
+    if (statsLoading || typeof loadStats !== "function") return;
+    const mySeq = ++reqSeq;
+    statsLoading = true;
+    statsError = "";
+    rebuild();
+    table.reload();
+    try {
+      const todayISO = getMytParts().dateISO;
+      const res = await loadStats();
+      statsCache = res;
+      if (statsCache && Array.isArray(statsCache.semesterClasses) && statsCache.semesterClasses.length > 0) {
+        const yISO = offsetDateISO(todayISO, -1);
+        const tISO = offsetDateISO(todayISO, 1);
+        if (!dayCache.yesterday) {
+          dayCache.yesterday = statsCache.semesterClasses
+            .filter((c) => String((c && c.arrangeDate) || "").slice(0, 10) === yISO)
+            .sort((a, b) => String(a.startClassTime || "").localeCompare(String(b.startClassTime || "")));
+          dayErrors.yesterday = "";
+        }
+        if (!dayCache.tomorrow) {
+          dayCache.tomorrow = statsCache.semesterClasses
+            .filter((c) => String((c && c.arrangeDate) || "").slice(0, 10) === tISO)
+            .sort((a, b) => String(a.startClassTime || "").localeCompare(String(b.startClassTime || "")));
+          dayErrors.tomorrow = "";
+        }
+      }
+    } catch (e) {
+      statsError = String((e && e.message) || "Could not load rates.");
+    }
+    statsLoading = false;
+    if (mySeq === reqSeq) {
+      rebuild();
+      table.reload();
+    }
+  };
+
+  const fetchDayNow = async (key) => {
+    if (dayLoading[key] || typeof loadDay !== "function") return;
+    const mySeq = ++reqSeq;
+    dayLoading[key] = true;
+    dayErrors[key] = "";
+    rebuild();
+    table.reload();
+    try {
+      dayCache[key] = await loadDay(key);
+    } catch (e) {
+      dayErrors[key] = String((e && e.message) || "Could not load schedule.");
+    }
+    dayLoading[key] = false;
+    if (mySeq === reqSeq) {
+      rebuild();
+      table.reload();
+    }
+  };
 
   const rebuild = () => {
     table.removeAllRows();
@@ -2226,90 +2449,70 @@ async function presentIosSheet(
     const todayISO = getMytParts().dateISO;
     const todayCal = getDateCalendarInfo(todayISO, calendar, classes);
 
-    // Unified Apple Header Row (icon + title + Wi-Fi / week / account subtitle)
-    const headerRow = new UITableRow();
-    headerRow.isHeader = true;
-    headerRow.height = 82;
-    if (isOk) headerRow.backgroundColor = okTintBg;
-    else if (isErr) headerRow.backgroundColor = errTintBg;
-
-    const symImg = sfSymbolImage(
-      isOk ? "checkmark.circle.fill" : isErr ? "exclamationmark.triangle.fill" : "calendar.circle.fill",
-      26
-    );
-    if (symImg) {
-      const iconCell = headerRow.addImage(symImg);
-      iconCell.widthWeight = 14;
-    }
+    // Unified Apple Header Row with Dark-Mode-aware DrawContext badge + dynamic height
     const metaParts = [];
     if (wifiSsid) metaParts.push(`● ${wifiSsid}`);
     if (todayCal.weekLabel) metaParts.push(todayCal.weekLabel);
     if (username) metaParts.push(username);
     metaParts.push(`v${SCRIPT_VERSION}`);
     const subLine = body ? `${body}\n${metaParts.join(" · ")}` : metaParts.join(" · ");
+    const estSubLines = subLine
+      .split("\n")
+      .reduce((acc, ln) => acc + Math.max(1, Math.ceil(ln.length / 40)), 0);
+
+    const headerRow = new UITableRow();
+    headerRow.isHeader = true;
+    headerRow.height = Math.max(76, Math.min(138, 46 + estSubLines * 17));
+    if (isOk) headerRow.backgroundColor = okTintBg;
+    else if (isErr) headerRow.backgroundColor = errTintBg;
+
+    const badgeImg = drawStatusBadgeImage(isOk ? "ok" : isErr ? "err" : "info");
+    if (badgeImg) {
+      const iconCell = headerRow.addImage(badgeImg);
+      iconCell.widthWeight = 16;
+    }
     const headText = headerRow.addText(cleanTitle, subLine);
-    headText.widthWeight = 86;
+    headText.widthWeight = 84;
     headText.titleFont = Font.boldSystemFont(18);
     headText.subtitleFont = Font.systemFont(12);
     headText.titleColor = isOk ? accent : isErr ? danger : ink;
     headText.subtitleColor = muted;
     table.addRow(headerRow);
 
-    // Apple Day + Stats Switcher Row
+    // Apple Day + Stats Switcher Row (compact labels prevent 375pt truncation)
     if (typeof loadDay === "function" || typeof loadStats === "function") {
       const tabRow = new UITableRow();
-      tabRow.height = 48;
+      tabRow.height = 46;
       tabRow.backgroundColor = segBg;
-      const days = [
-        ["yesterday", "Yesterday", 27],
-        ["today", "Today", 23],
-        ["tomorrow", "Tomorrow", 27],
-      ];
-      if (typeof loadStats === "function") days.push(["stats", "Stats", 23]);
+      const hasStats = typeof loadStats === "function";
+      const days = hasStats
+        ? [
+            ["yesterday", "Yest.", 25],
+            ["today", "Today", 25],
+            ["tomorrow", "Tmrw", 25],
+            ["stats", "Stats", 25],
+          ]
+        : [
+            ["yesterday", "Yesterday", 34],
+            ["today", "Today", 32],
+            ["tomorrow", "Tomorrow", 34],
+          ];
       for (const [key, label, weight] of days) {
         const isSel = activeDay === key;
         const btn = tabRow.addButton(isSel ? `● ${label}` : label);
         btn.centerAligned();
-        btn.widthWeight = days.length === 4 ? weight : Math.floor(100 / days.length);
+        btn.widthWeight = weight;
         btn.onTap = async () => {
           if (activeDay === key) return;
           activeDay = key;
           if (key === "stats") {
             if (!statsCache && !statsLoading && typeof loadStats === "function") {
-              statsLoading = true;
-              statsError = "";
-              rebuild();
-              table.reload();
-              try {
-                statsCache = await loadStats();
-                if (statsCache && Array.isArray(statsCache.semesterClasses) && statsCache.semesterClasses.length > 0) {
-                  const yISO = offsetDateISO(todayISO, -1);
-                  const tISO = offsetDateISO(todayISO, 1);
-                  if (!dayCache.yesterday) {
-                    dayCache.yesterday = statsCache.semesterClasses
-                      .filter((c) => String((c && c.arrangeDate) || "").slice(0, 10) === yISO)
-                      .sort((a, b) => String(a.startClassTime || "").localeCompare(String(b.startClassTime || "")));
-                    dayErrors.yesterday = "";
-                  }
-                  if (!dayCache.tomorrow) {
-                    dayCache.tomorrow = statsCache.semesterClasses
-                      .filter((c) => String((c && c.arrangeDate) || "").slice(0, 10) === tISO)
-                      .sort((a, b) => String(a.startClassTime || "").localeCompare(String(b.startClassTime || "")));
-                    dayErrors.tomorrow = "";
-                  }
-                }
-              } catch (e) {
-                statsError = String((e && e.message) || "Could not load rates.");
-              }
-              statsLoading = false;
+              await fetchStatsNow();
+              return;
             }
-          } else if (!dayCache[key] && typeof loadDay === "function") {
-            dayErrors[key] = "";
-            try {
-              dayCache[key] = await loadDay(key);
-            } catch (e) {
-              dayErrors[key] = String((e && e.message) || "Could not load schedule.");
-            }
+          } else if (!dayCache[key] && !dayLoading[key] && typeof loadDay === "function") {
+            await fetchDayNow(key);
+            return;
           }
           rebuild();
           table.reload();
@@ -2329,7 +2532,7 @@ async function presentIosSheet(
         table.addRow(loadRow);
       } else if (statsError) {
         const errRow = new UITableRow();
-        errRow.height = 64;
+        errRow.height = 68;
         const ec = errRow.addText("Could not load stats", `${statsError} · Tap to retry`);
         ec.titleFont = Font.semiboldSystemFont(14);
         ec.subtitleFont = Font.systemFont(12);
@@ -2337,35 +2540,7 @@ async function presentIosSheet(
         ec.subtitleColor = muted;
         errRow.dismissOnSelect = false;
         errRow.onSelect = async () => {
-          if (statsLoading || typeof loadStats !== "function") return;
-          statsLoading = true;
-          statsError = "";
-          rebuild();
-          table.reload();
-          try {
-            statsCache = await loadStats();
-            if (statsCache && Array.isArray(statsCache.semesterClasses) && statsCache.semesterClasses.length > 0) {
-              const yISO = offsetDateISO(todayISO, -1);
-              const tISO = offsetDateISO(todayISO, 1);
-              if (!dayCache.yesterday) {
-                dayCache.yesterday = statsCache.semesterClasses
-                  .filter((c) => String((c && c.arrangeDate) || "").slice(0, 10) === yISO)
-                  .sort((a, b) => String(a.startClassTime || "").localeCompare(String(b.startClassTime || "")));
-                dayErrors.yesterday = "";
-              }
-              if (!dayCache.tomorrow) {
-                dayCache.tomorrow = statsCache.semesterClasses
-                  .filter((c) => String((c && c.arrangeDate) || "").slice(0, 10) === tISO)
-                  .sort((a, b) => String(a.startClassTime || "").localeCompare(String(b.startClassTime || "")));
-                dayErrors.tomorrow = "";
-              }
-            }
-          } catch (e) {
-            statsError = String((e && e.message) || "Could not load rates.");
-          }
-          statsLoading = false;
-          rebuild();
-          table.reload();
+          await fetchStatsNow();
         };
         table.addRow(errRow);
       } else if (!statsCache || !Array.isArray(statsCache.courses) || statsCache.courses.length === 0) {
@@ -2378,27 +2553,45 @@ async function presentIosSheet(
         table.addRow(emptyRow);
       } else {
         const sumRow = new UITableRow();
-        sumRow.height = 44;
+        sumRow.height = 42;
         sumRow.backgroundColor = segBg;
         const wkPart = todayCal.weekLabel ? ` · ${todayCal.weekLabel}` : "";
         const avgPart = statsCache.overallRatePercent != null ? ` · ${statsCache.overallRatePercent}% avg` : "";
         const sc = sumRow.addText(`${statsCache.semesterId || "Semester"}${wkPart}${avgPart} · ${statsCache.thresholdPercent || 80}% min`);
+        sc.widthWeight = 78;
         sc.titleFont = Font.semiboldSystemFont(12);
         sc.titleColor = muted;
+        if (typeof loadStats === "function") {
+          const refBtn = sumRow.addButton("↻ Refresh");
+          refBtn.rightAligned();
+          refBtn.widthWeight = 22;
+          refBtn.onTap = async () => {
+            statsCache = null;
+            await fetchStatsNow();
+          };
+        }
         table.addRow(sumRow);
 
+        const thresh = statsCache.thresholdPercent || 80;
         for (const c of statsCache.courses) {
           const row = new UITableRow();
-          row.height = 66;
+          row.height = String(c.title || "").length > 26 ? 74 : 66;
           const left = row.addText(c.title, c.meta);
-          left.widthWeight = 66;
+          left.widthWeight = 52;
           left.titleFont = Font.semiboldSystemFont(14);
           left.subtitleFont = Font.systemFont(11);
           left.titleColor = ink;
           left.subtitleColor = muted;
 
+          const barImg = drawStatsBarImage(c.ratePercent, c.rateTone, thresh);
+          if (barImg) {
+            const barCell = row.addImage(barImg);
+            barCell.widthWeight = 20;
+            barCell.centerAligned();
+          }
+
           const right = row.addText(c.rateLabel, c.skipLabel);
-          right.widthWeight = 34;
+          right.widthWeight = barImg ? 28 : 48;
           right.rightAligned();
           right.titleFont = Font.boldSystemFont(14);
           right.subtitleFont = Font.semiboldSystemFont(12);
@@ -2413,19 +2606,29 @@ async function presentIosSheet(
       const activeClasses = Array.isArray(dayCache[activeDay]) ? dayCache[activeDay] : [];
       const dayCal = getDateCalendarInfo(viewDateISO, calendar, activeClasses);
 
-      if (dayCal.holiday && activeClasses.length > 0) {
-        const holRow = new UITableRow();
-        holRow.height = 38;
-        holRow.backgroundColor = segBg;
-        const hc = holRow.addText(dayCal.weekLabel ? `${dayCal.weekLabel} · ${dayCal.holiday}` : dayCal.holiday);
-        hc.titleFont = Font.semiboldSystemFont(12);
-        hc.titleColor = warn;
-        table.addRow(holRow);
-      }
+      // Date context sub-header row (matches Desktop & Android date strip)
+      const dateRow = new UITableRow();
+      dateRow.height = 34;
+      dateRow.backgroundColor = segBg;
+      const dateParts = [formatCompactDateIos(viewDateISO)];
+      if (dayCal.weekLabel) dateParts.push(dayCal.weekLabel);
+      if (dayCal.holiday) dateParts.push(dayCal.holiday);
+      const dc = dateRow.addText(dateParts.join(" · "));
+      dc.titleFont = Font.semiboldSystemFont(12);
+      dc.titleColor = dayCal.holiday ? warn : muted;
+      table.addRow(dateRow);
 
-      if (dayErrors[activeDay]) {
+      if (dayLoading[activeDay]) {
+        const loadRow = new UITableRow();
+        loadRow.height = 60;
+        const lc = loadRow.addText("Loading schedule…");
+        lc.centerAligned();
+        lc.titleFont = Font.systemFont(14);
+        lc.titleColor = muted;
+        table.addRow(loadRow);
+      } else if (dayErrors[activeDay]) {
         const errRow = new UITableRow();
-        errRow.height = 64;
+        errRow.height = 68;
         const ec = errRow.addText("Could not load schedule", `${dayErrors[activeDay]} · Tap to retry`);
         ec.titleFont = Font.semiboldSystemFont(14);
         ec.subtitleFont = Font.systemFont(12);
@@ -2433,16 +2636,7 @@ async function presentIosSheet(
         ec.subtitleColor = muted;
         errRow.dismissOnSelect = false;
         errRow.onSelect = async () => {
-          if (typeof loadDay !== "function") return;
-          const targetDay = activeDay;
-          dayErrors[targetDay] = "";
-          try {
-            dayCache[targetDay] = await loadDay(targetDay);
-          } catch (e) {
-            dayErrors[targetDay] = String((e && e.message) || "Could not load schedule.");
-          }
-          rebuild();
-          table.reload();
+          await fetchDayNow(activeDay);
         };
         table.addRow(errRow);
       } else if (activeClasses.length === 0) {
@@ -2462,12 +2656,12 @@ async function presentIosSheet(
       } else {
         const nowParts = getMytParts();
         for (const c of activeClasses) {
-          const row = new UITableRow();
-          row.height = 66;
           const courseTitle = `${c.courseCode || ""} ${c.courseName || "Class"}`.trim();
+          const row = new UITableRow();
+          row.height = courseTitle.length > 28 ? 74 : 66;
           const timeRange = `${c.startClassTime || "--:--"} – ${c.endClassTime || "--:--"}`;
           const room = c.roomName || c.roomNumber || "Campus";
-          const mainCell = row.addText(courseTitle, `${timeRange}  ·  ${room}`);
+          const mainCell = row.addText(courseTitle, `${timeRange} · ${room}`);
           mainCell.widthWeight = 70;
           mainCell.titleFont = Font.semiboldSystemFont(15);
           mainCell.subtitleFont = Font.systemFont(12);
@@ -2515,7 +2709,7 @@ async function presentIosSheet(
       table.addRow(wifiRow);
     }
 
-    if (typeof Safari !== "undefined" && Safari.open) {
+    if (!hideHomeIcon && typeof Safari !== "undefined" && Safari.open) {
       const homeRow = new UITableRow();
       homeRow.height = 52;
       homeRow.dismissOnSelect = true;
@@ -2524,7 +2718,12 @@ async function presentIosSheet(
       homeCell.subtitleFont = Font.systemFont(12);
       homeCell.titleColor = accent;
       homeCell.subtitleColor = muted;
-      homeRow.onSelect = () => Safari.open("https://xmum-att.vercel.app/run");
+      homeRow.onSelect = () => {
+        if (typeof onHomeIconTapped === "function") {
+          try { onHomeIconTapped(); } catch {}
+        }
+        Safari.open("https://xmum-att.vercel.app/run");
+      };
       table.addRow(homeRow);
     }
 
@@ -2572,6 +2771,8 @@ async function notifyAndOutput(
     loadDay = null,
     loadStats = null,
     calendar = null,
+    hideHomeIcon = false,
+    onHomeIconTapped = null,
     skipLocalNotification = false,
   } = {}
 ) {
@@ -2595,6 +2796,8 @@ async function notifyAndOutput(
       loadDay,
       loadStats,
       calendar,
+      hideHomeIcon,
+      onHomeIconTapped,
     }).catch(() => false);
     if (!shownSheet) {
       const a = new Alert();
@@ -2965,6 +3168,11 @@ async function runScriptable() {
   }
 
   const hudEnabled = Keychain.contains(KEY_AP_HUD) && Keychain.get(KEY_AP_HUD) === "1";
+  const metaInitial = metaStore.load();
+  if (opts.fromHome && !metaInitial.homeIconAdded) {
+    metaStore.save({ ...metaInitial, homeIconAdded: true });
+  }
+  const hideHomeIcon = Boolean(opts.fromHome || metaInitial.homeIconAdded);
   const accountStore = createKeychainAccountStore();
 
   let creds = await ensureCredentials(opts.reset, { interactive, store: accountStore });
@@ -3022,6 +3230,8 @@ async function runScriptable() {
       notify: (title, body, isInteractive, extra = {}) =>
         notifyAndOutput(title, body, isInteractive, {
           ...extra,
+          hideHomeIcon,
+          onHomeIconTapped: () => metaStore.save({ ...metaStore.load(), homeIconAdded: true }),
           skipLocalNotification: !isInteractive && Boolean(opts.shortcutNotifies),
         }),
       setShortcutOutput,
@@ -3098,6 +3308,8 @@ if (typeof module !== "undefined" && module.exports) {
     reportVerifiedRoomAp,
     parseAcademicCalendar,
     getDateCalendarInfo,
+    absorbResponseCookies,
+    formatCompactDateIos,
     computeAttendanceSummary,
     createKeychainAccountStore,
     absorbResponseCookies,

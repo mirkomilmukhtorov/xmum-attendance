@@ -282,11 +282,9 @@ class CredentialStore(context: Context) {
                 try {
                     encryptWith(getOrCreateKey(KEY_ALIAS), KEY_ALIAS)
                 } catch (_: Exception) {
-                    null
+                    return false
                 }
             } else {
-                null
-            } ?: run {
                 val otherUsesDefaultAndWorks = currentVault.accounts.any { (u, r) ->
                     u != cleanUser && r.keyAlias == DEFAULT_KEY_ALIAS && decrypt(r) != null
                 }

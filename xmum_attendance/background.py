@@ -1,6 +1,7 @@
 """Cross-platform background watcher registration (macOS LaunchAgent & Windows HKCU Run)."""
 from __future__ import annotations
 
+import base64
 import datetime as _dt
 import html
 import os
@@ -330,7 +331,8 @@ def schedule_next_wake(
         if not target.is_file():
             return False
         log_path = default_watch_log_path(platform="darwin")
-        new_xml = build_macos_plist(watch_cmd, log_path, wake_at, run_at_load=False)
+        imminent = bool(wake_at is not None and (wake_at - _dt.datetime.now()).total_seconds() <= 90.0)
+        new_xml = build_macos_plist(watch_cmd, log_path, wake_at, run_at_load=imminent)
         try:
             if target.read_text(encoding="utf-8") == new_xml:
                 return False  # unchanged -> no reload, prevents RunAtLoad restart loops
@@ -347,13 +349,15 @@ def schedule_next_wake(
         return True
 
     if plat == "win32":
-        exe = watch_cmd[0].replace("'", "''")
-        arg = subprocess.list2cmdline(watch_cmd[1:]).replace("'", "''")
+        exe_b64 = base64.b64encode(watch_cmd[0].encode("utf-8")).decode("ascii")
+        arg_b64 = base64.b64encode(subprocess.list2cmdline(watch_cmd[1:]).encode("utf-8")).decode("ascii")
         triggers = ["(New-ScheduledTaskTrigger -Daily -At 6am)"]
         if wake_at is not None:
             triggers.append(f"(New-ScheduledTaskTrigger -Once -At '{wake_at.strftime('%Y-%m-%dT%H:%M:%S')}')")
         ps = (
-            f"$a=New-ScheduledTaskAction -Execute '{exe}' -Argument '{arg}'; "
+            f"$exe=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{exe_b64}')); "
+            f"$arg=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{arg_b64}')); "
+            "$a=New-ScheduledTaskAction -Execute $exe -Argument $arg; "
             f"$t=@({','.join(triggers)}); "
             "$s=New-ScheduledTaskSettingsSet -StartWhenAvailable -WakeToRun -AllowStartIfOnBatteries "
             "-DontStopIfGoingOnBatteries; "

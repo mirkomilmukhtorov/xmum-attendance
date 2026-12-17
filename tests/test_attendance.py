@@ -6765,6 +6765,231 @@ const mod = require({json.dumps(str(ios_script))});
             proc2 = subprocess.run(["node", "-e", node_w2], capture_output=True, text=True, check=False)
             self.assertEqual(proc2.returncode, 0, f"iOS Wave 2 node tests failed:\n{proc2.stderr}\n{proc2.stdout}")
 
+    def test_wave3_bug_hunt_and_apple_craft_regressions(self):
+        import argparse
+        import datetime as _dt
+        import shutil
+        import subprocess
+        from xmum_attendance import autorunner as ar_mod
+        from xmum_attendance import background as bg_mod
+        from xmum_attendance import room_ap as rap_mod
+        from xmum_attendance.client import get_kl_now
+        from xmum_attendance.desktop_bridge import DesktopController
+
+        repo_root = Path(__file__).resolve().parent.parent
+
+        # 1. report_verified_room_ap rejects non-campus personal SSIDs (no local cache leak, no remote POST)
+        with tempfile.TemporaryDirectory() as td:
+            ap_cache = Path(td) / "room_aps.json"
+            posts = []
+            res_home = rap_mod.report_verified_room_ap(
+                "A1#201",
+                {"ssid": "HomeWiFi-5G", "bssid": "aa:bb:cc:dd:ee:01", "signal_pct": 95},
+                sync_enabled=True,
+                cache_path=ap_cache,
+                post_fn=lambda u, p, t: (posts.append((u, p)), (200, b"{}"))[1],
+            )
+            self.assertFalse(res_home["recorded_local"])
+            self.assertFalse(res_home["synced"])
+            self.assertEqual(res_home["reason"], "off_campus_ssid")
+            self.assertEqual(posts, [])
+            self.assertFalse(ap_cache.exists())
+
+        # 2. Windows 11 netsh NIC Description with '802.11ac' must NOT corrupt Band : 5 GHz
+        win_netsh = (
+            "    Name                   : Wi-Fi\n"
+            "    Description            : Realtek 8822CE Wireless LAN 802.11ac PCI-E NIC\n"
+            "    SSID                   : Student-5G\n"
+            "    AP BSSID               : bc:62:0e:09:fe:55\n"
+            "    Radio type             : 802.11ax\n"
+            "    Band                   : 5 GHz\n"
+            "    Signal                 : 92%\n"
+        )
+        parsed_win = rap_mod.parse_windows_wifi_interface(win_netsh)
+        self.assertEqual(parsed_win["ssid"], "Student-5G")
+        self.assertEqual(parsed_win["band"], "5 GHz")
+        self.assertEqual(parsed_win["signal_pct"], 92)
+
+        # 3. _remote_room_for_bssid does not poison cache on transient HTTP/network failures
+        rap_mod._REMOTE_ROOM_CACHE.pop("aa:bb:cc:dd:ee:99", None)
+        attempts = [0]
+
+        def flaky_lookup(_url, _timeout):
+            attempts[0] += 1
+            if attempts[0] == 1:
+                raise OSError("temporary network outage")
+            return (200, json.dumps({"matches": [{"roomName": "A2#G11"}]}).encode())
+
+        self.assertEqual(rap_mod._remote_room_for_bssid("aa:bb:cc:dd:ee:99", fetch_fn=flaky_lookup), "")
+        self.assertEqual(rap_mod._remote_room_for_bssid("aa:bb:cc:dd:ee:99", fetch_fn=flaky_lookup), "A2#G11")
+        self.assertEqual(attempts[0], 2)
+        rap_mod._REMOTE_ROOM_CACHE.pop("aa:bb:cc:dd:ee:99", None)
+
+        # 4. get_known_room_bssids re-reads disk cache under lock so concurrent writes are preserved
+        with tempfile.TemporaryDirectory() as td:
+            ap_cache = Path(td) / "room_aps.json"
+
+            def concurrent_fetch(_url, _timeout):
+                rap_mod.record_local_room_ap("B1#101", "11:22:33:44:55:66", ssid="Student-5G", cache_path=ap_cache)
+                return (200, json.dumps({"aps": [{"bssid": "aa:bb:cc:dd:ee:11", "ssid": "Student-5G", "seenCount": 3}]}).encode())
+
+            bssids = rap_mod.get_known_room_bssids("A1#201", sync_enabled=True, cache_path=ap_cache, fetch_fn=concurrent_fetch)
+            self.assertIn("aa:bb:cc:dd:ee:11", bssids)
+            disk = rap_mod.load_local_ap_cache(cache_path=ap_cache)
+            self.assertIn("B1#101", disk)
+            self.assertIn("A1#201", disk)
+
+        # 5. DesktopController: failed account switch re-prompts password instead of checking in as previous account;
+        #    cache-hit tab clicks bump _active_req_id and clear _checkin_in_flight; offline cached rows sanitize Open -> Offline
+        args = argparse.Namespace(code="", status=False, no_wifi_switch=True, no_wifi_refresh=True, no_ap_sync=True, ap_hud=False)
+        checkin_calls = []
+        ctrl = DesktopController(
+            args,
+            enable_background_threads=False,
+            load_creds_fn=lambda: ("CST1", "pw1"),
+            list_accounts_fn=lambda: ["CST1", "AIT2"],
+            switch_account_fn=lambda _u: ("", ""),
+            checkin_runner=lambda *a, **kw: (checkin_calls.append(a), ({"status": "none_open", "date_iso": "2026-12-17", "classes": []}, {}))[1],
+            load_prefs_fn=lambda: {"refresh_wifi": False},
+            save_prefs_fn=lambda _p: None,
+            load_schedule_cache_fn=lambda _u: {},
+            save_schedule_cache_fn=lambda _u, _d: None,
+        )
+        sw_res = ctrl.handle_action({"action": "use_saved_account", "username": "AIT2"})
+        self.assertFalse(sw_res["ok"])
+        self.assertEqual(checkin_calls, [])
+        snap_sw = ctrl.get_state()
+        self.assertEqual(snap_sw["view"]["screen"], "login")
+        self.assertEqual(snap_sw["view"]["prefillUser"], "AIT2")
+        self.assertIn("re-enter password", snap_sw["view"]["error"].lower())
+
+        today_iso = get_kl_now()[0]
+        ctrl._checkin_in_flight = True
+        ctrl._active_req_id = 7
+        ctrl._schedule_cache[today_iso] = {
+            "offline": True,
+            "classes": [{"courseCode": "CST401", "courseName": "SE", "roomName": "A1#213", "startClassTime": "00:00", "endClassTime": "23:59", "settingId": "s1", "attendanceStatus": ""}],
+        }
+        ctrl.load_schedule_day("today", force_refresh=False)
+        self.assertGreater(ctrl._active_req_id, 7)
+        self.assertFalse(ctrl._checkin_in_flight)
+        t_view = ctrl.get_state()["view"]
+        self.assertTrue(t_view["offline"])
+        self.assertFalse(t_view["classes"][0]["canCheckin"])
+        self.assertEqual(t_view["classes"][0]["badge"], "Offline")
+
+        ctrl._checkin_in_flight = True
+        prev_req = ctrl._active_req_id
+        ctrl._stats_cache = {"semesterId": "2026/09", "thresholdPercent": 80, "overallRatePercent": 92, "atRiskCount": 0, "courses": []}
+        ctrl.load_attendance_stats(force_refresh=False)
+        self.assertGreater(ctrl._active_req_id, prev_req)
+        self.assertFalse(ctrl._checkin_in_flight)
+
+        # 6. macOS _run_mac_enterprise auth_failed=True propagates immediately on fallback call sites
+        def fake_mac_run(cmd):
+            if cmd[:2] == ["networksetup", "-listallhardwareports"]:
+                return (0, "Hardware Port: Wi-Fi\nDevice: en0\n", "")
+            if cmd[:2] == ["networksetup", "-listpreferredwirelessnetworks"]:
+                return (0, "Preferred networks on en0:\n\tStudent-5G\n", "")
+            if cmd[:2] == ["networksetup", "-setairportnetwork"]:
+                return (1, "", "Could not join")
+            return (0, "", "")
+
+        mac_auth_res = ensure_campus_wifi(
+            platform="darwin",
+            timeout_sec=1.0,
+            force_refresh=False,
+            wifi_username="CST2309001",
+            wifi_password="wrong",
+            run_fn=fake_mac_run,
+            lookup_fn=lambda _host: "192.168.1.50",
+            sleep_fn=lambda _s: None,
+            enterprise_connect_fn=lambda **_kw: {"switched": False, "on_campus": False, "auth_failed": True, "error": "Wrong password"},
+        )
+        self.assertTrue(mac_auth_res.get("auth_failed"))
+
+        # 7. AutoCheckinRunner only marks succeeded classes in _done_keys on partial results
+        c_ok = {"settingId": "s1", "courseCode": "C1", "startClassTime": "10:00", "endClassTime": "11:00", "attendanceStatus": "0", "arrangeDate": "2026-12-10"}
+        c_fail = {"settingId": "s2", "courseCode": "C2", "startClassTime": "10:00", "endClassTime": "11:00", "attendanceStatus": "0", "arrangeDate": "2026-12-10"}
+        runner = ar_mod.AutoCheckinRunner(
+            "u",
+            "p",
+            checkin_fn=lambda *_a, **_kw: (
+                {
+                    "status": "signed_in",
+                    "results": [
+                        dict(c_ok, submitted=True, verified=True),
+                        dict(c_fail, submitted=False, verified=False, message="PIN required"),
+                    ],
+                },
+                {},
+            ),
+            fetch_fn=lambda *_a, **_kw: {"classes": [c_ok, c_fail]},
+            now_fn=lambda: ("2026-12-10", "10:05", 0, 0),
+            notify_fn=lambda _t, _m: True,
+        )
+        runner.step()
+        self.assertIn(runner._key("2026-12-10", c_ok), runner._done_keys)
+        self.assertNotIn(runner._key("2026-12-10", c_fail), runner._done_keys)
+
+        # 8. background.schedule_next_wake safely handles Unicode quotes on Windows & imminent RunAtLoad on macOS
+        win_cmds = []
+        with mock.patch.object(bg_mod, "_default_run", side_effect=lambda cmd: (win_cmds.append(cmd), (0, "", ""))[1]):
+            ok_w = bg_mod.schedule_next_wake(
+                time.time() + 3600,
+                cmd=[r"C:\Users\O’Connor\Attendance.exe", "--watch"],
+                platform="win32",
+            )
+            self.assertTrue(ok_w)
+            self.assertEqual(len(win_cmds), 1)
+            self.assertIn("FromBase64String", win_cmds[0][-1])
+            self.assertNotIn("O’Connor", win_cmds[0][-1])
+
+        with tempfile.TemporaryDirectory() as td:
+            pl = Path(td) / "com.xmum.attendance.watch.plist"
+            pl.write_text("<plist/>", encoding="utf-8")
+            with mock.patch("xmum_attendance.background.subprocess.Popen"):
+                changed = bg_mod.schedule_next_wake(time.time() + 30.0, cmd=["/app", "--watch"], platform="darwin", plist_path=pl)
+                self.assertTrue(changed)
+                self.assertIn("<key>RunAtLoad</key>\n    <true/>", pl.read_text(encoding="utf-8"))
+
+        # 9. iOS Scriptable Wave 3 fixes (Max-Age<=0 cookie deletion, home param, compact date formatter)
+        if shutil.which("node"):
+            ios_script = repo_root / "mobile" / "ios" / "XMUM-Attendance-Scriptable.js"
+            node_w3 = f"""
+const assert = require("assert");
+const mod = require({json.dumps(str(ios_script))});
+const cmap = new Map([["session", "alive"], ["keep", "yes"]]);
+mod.absorbResponseCookies(cmap, {{
+  response: {{ headers: {{ "Set-Cookie": ["session=stale; Max-Age=0; Path=/", "other=x; max-age=-5"] }} }}
+}});
+assert.strictEqual(cmap.has("session"), false);
+assert.strictEqual(cmap.has("other"), false);
+assert.strictEqual(cmap.get("keep"), "yes");
+assert.strictEqual(mod.parseShortcutParam("home").fromHome, true);
+assert.strictEqual(mod.formatCompactDateIos("2026-12-17"), "Thu, 17 Dec");
+"""
+            proc3 = subprocess.run(["node", "-e", node_w3], capture_output=True, text=True, check=False)
+            self.assertEqual(proc3.returncode, 0, f"iOS Wave 3 node tests failed:\n{proc3.stderr}\n{proc3.stdout}")
+
+        # 10. Apple Craft UI/UX structural contracts across desktop.html, docs/index.html, docs/run.html
+        desk_html = (repo_root / "xmum_attendance" / "ui_assets" / "desktop.html").read_text(encoding="utf-8")
+        self.assertIn("[hidden] { display: none !important; }", desk_html)
+        self.assertIn("prefers-color-scheme: dark", desk_html)
+        self.assertIn("prefers-reduced-transparency: reduce", desk_html)
+        self.assertIn('id="confirm-modal"', desk_html)
+        self.assertIn("elModal.inert", desk_html)
+
+        site_html = (repo_root / "docs" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("prefers-color-scheme: dark", site_html)
+        self.assertIn('data-day="stats"', site_html)
+        self.assertIn("setBackgroundInert", site_html)
+
+        run_html = (repo_root / "docs" / "run.html").read_text(encoding="utf-8")
+        self.assertIn("prefers-color-scheme: dark", run_html)
+        self.assertIn("safe-area-inset-top", run_html)
+        self.assertIn("prefers-reduced-motion: reduce", run_html)
+
 
 if __name__ == "__main__":
     unittest.main()

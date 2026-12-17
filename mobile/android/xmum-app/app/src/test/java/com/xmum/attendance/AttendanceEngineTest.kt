@@ -466,4 +466,13 @@ class AttendanceEngineTest {
         assertFalse(UpdateChecker.isTransientNetworkError(java.io.InterruptedIOException("Update download cancelled")))
         assertTrue(UpdateChecker.isTransientNetworkError(java.net.SocketTimeoutException("read timed out")))
     }
+
+    @Test
+    fun wave3TransientKeyFailureNeverTriggersPermanentRotation() {
+        // Non-permanent KeyStore failures (e.g. IPC timeout, SecurityException) must NEVER be classified as permanent
+        assertFalse(CredentialStore.isPermanentKeyFailure(IllegalStateException("Keystore IPC temporarily unavailable")))
+        assertFalse(CredentialStore.isPermanentKeyFailure(SecurityException("Keystore service busy")))
+        assertTrue(CredentialStore.isPermanentKeyFailure(RuntimeException("wrapped", java.security.InvalidKeyException("key invalid"))))
+        assertTrue(CredentialStore.isPermanentKeyFailure(java.security.UnrecoverableKeyException("key wiped")))
+    }
 }

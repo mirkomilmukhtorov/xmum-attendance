@@ -1954,6 +1954,8 @@ class DesktopController:
         today_iso, _, _, _ = get_kl_now()
         if delta == 0 and not force_refresh and (self._last_today.get("view") or {}).get("dateIso") == today_iso:
             with self._cond:
+                self._active_req_id += 1
+                self._checkin_in_flight = False
                 self._active_offset = 0
                 self._view = dict(self._last_today["view"])
                 self._emit_locked()
@@ -1972,18 +1974,30 @@ class DesktopController:
             self._active_offset = delta
             cached = self._schedule_cache.get(target_iso)
             if not force_refresh and cached is not None:
+                self._active_req_id += 1
+                self._checkin_in_flight = False
                 classes = list(cached.get("classes") or [])
                 cmeta = self._date_cal_meta(target_iso, classes)
                 if delta == 0:
+                    is_offline = bool(cached.get("offline"))
+                    ser_rows = []
+                    for c in classes:
+                        row = _serialize_class(c, "today", day_offset=0)
+                        if is_offline:
+                            row["canCheckin"] = False
+                            if row.get("badge") == "Open":
+                                row["badge"] = "Offline"
+                                row["badgeTone"] = "warn"
+                        ser_rows.append(row)
                     today_view = {
                         "screen": "today",
                         "activeDay": "today",
                         "dayOffset": 0,
-                        "kind": "offline_cached" if cached.get("offline") else "none_open",
-                        "offline": bool(cached.get("offline")),
-                        "headline": "Offline · cached" if cached.get("offline") else _today_idle_status(classes),
+                        "kind": "offline_cached" if is_offline else "none_open",
+                        "offline": is_offline,
+                        "headline": "Offline · cached" if is_offline else _today_idle_status(classes),
                         "course": None,
-                        "classes": [_serialize_class(c, "today", day_offset=0) for c in classes],
+                        "classes": ser_rows,
                         "dateIso": target_iso,
                         "dateLabel": date_label,
                         "weekLabel": cmeta["weekLabel"],
@@ -2165,6 +2179,8 @@ class DesktopController:
 
         with self._cond:
             if not force_refresh and self._stats_cache is not None:
+                self._active_req_id += 1
+                self._checkin_in_flight = False
                 cached = dict(self._stats_cache)
                 self._view = {
                     "screen": "stats",
@@ -2405,8 +2421,22 @@ class DesktopController:
         if action == "use_saved_account":
             acct = str(payload.get("username") or "").strip().upper()
             if acct:
-                self._switch_account(acct)
-                self._refresh_account_cache()
+                res = self._switch_account(acct)
+                cur_u, cur_p = self._refresh_account_cache()
+                if isinstance(res, tuple) and len(res) == 2:
+                    ok_switch = bool(res[0] and res[1])
+                else:
+                    ok_switch = bool(str(cur_u or "").strip().upper() == acct and cur_p)
+                if not ok_switch:
+                    with self._cond:
+                        had_prev = self._previous_view is not None
+                    self.show_login(
+                        prefill_user=acct,
+                        focus_password=True,
+                        error="Saved credentials could not be unlocked — re-enter password.",
+                        allow_back=had_prev,
+                    )
+                    return {"ok": False, "error": "Saved credentials could not be unlocked"}
                 with self._cond:
                     self._previous_view = None
                     self._previous_offset = 0

@@ -5,7 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>XMUM Attendance</title>
   <meta name="description" content="One-tap XMUM classroom check-in for Mac, Windows, iPhone, and Android." />
-  <meta name="theme-color" content="#ffffff" />
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)" />
   <meta property="og:title" content="XMUM Attendance" />
   <meta property="og:description" content="One-tap XMUM classroom check-in on campus Wi-Fi." />
   <meta property="og:type" content="website" />
@@ -32,7 +33,7 @@
     }
 
     :root {
-      color-scheme: light;
+      color-scheme: light dark;
       --font-display: "Wix Madefor Display", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif;
       --font-body: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
       --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
@@ -45,12 +46,28 @@
       --apple-muted: #59595e;
       --apple-hair: rgba(0, 0, 0, 0.08);
       --apple-hair-strong: rgba(0, 0, 0, 0.15);
+      --stage-bg: #f5f5f7;
+      --card-surface: #ffffff;
+      --win-chrome: #f3f3f3;
 
       --action: #0f5c3a;
       --action-hover: #0b472d;
       --action-active: #083823;
+      --action-fg: #0f5c3a;
       --action-tint: #e8f4ee;
       --action-ink: #ffffff;
+
+      --pill-open-bg: #fef4e5;
+      --pill-open-fg: #945200;
+      --pill-up-bg: #eaf3ff;
+      --pill-up-fg: #0057b8;
+      --inapp-bg: #eaf3ff;
+      --inapp-border: #c6ddfb;
+      --inapp-fg: #004494;
+      --inapp-ic: #0057b8;
+      --close-hover: #e0e0e6;
+      --handle-bg: rgba(0, 0, 0, 0.16);
+      --stat-mark: rgba(29, 29, 31, 0.36);
 
       --ease-apple-out: cubic-bezier(0.33, 1, 0.68, 1);
       --ease-apple-drawer: cubic-bezier(0.32, 0.72, 0, 1);
@@ -71,6 +88,85 @@
         0 24px 64px -12px rgba(0, 0, 0, 0.24);
 
       --wrap: 980px;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --apple-white: #000000;
+        --apple-band: #141416;
+        --apple-platter: #2c2c2e;
+        --apple-bar: rgba(20, 20, 22, 0.82);
+        --apple-ink: #f5f5f7;
+        --apple-muted: #a1a1a6;
+        --apple-hair: rgba(255, 255, 255, 0.12);
+        --apple-hair-strong: rgba(255, 255, 255, 0.18);
+        --stage-bg: #141416;
+        --card-surface: #1c1c1e;
+        --win-chrome: #252528;
+
+        --action: #15803d;
+        --action-hover: #166534;
+        --action-active: #14532d;
+        --action-fg: #34d399;
+        --action-tint: #0f291c;
+
+        --pill-open-bg: #2b1e08;
+        --pill-open-fg: #fbbf24;
+        --pill-up-bg: #0d223d;
+        --pill-up-fg: #60a5fa;
+        --inapp-bg: #0d223d;
+        --inapp-border: #1d4a80;
+        --inapp-fg: #bfdbfe;
+        --inapp-ic: #60a5fa;
+        --close-hover: #3a3a3c;
+        --handle-bg: rgba(255, 255, 255, 0.28);
+        --stat-mark: rgba(245, 245, 247, 0.44);
+
+        --shadow-icon:
+          0 0 0 1px rgba(255, 255, 255, 0.14),
+          0 16px 34px -12px rgba(0, 0, 0, 0.72);
+        --shadow-pill:
+          0 1px 2px rgba(0, 0, 0, 0.48),
+          0 0 0 1px rgba(255, 255, 255, 0.08);
+        --shadow-device:
+          0 0 0 1px rgba(255, 255, 255, 0.11),
+          0 28px 64px -18px rgba(0, 0, 0, 0.72);
+        --shadow-sheet:
+          0 0 0 1px rgba(255, 255, 255, 0.12),
+          0 24px 64px -12px rgba(0, 0, 0, 0.78);
+      }
+
+      ::selection {
+        background: #14532d;
+        color: #ecfdf5;
+      }
+
+      .plat-ic, .chip-ic {
+        filter: invert(1) brightness(1.08);
+      }
+
+      .apple-seg-thumb,
+      .mini-seg-thumb {
+        background: #3a3a3c;
+      }
+
+      .spec-chip,
+      .ap-pill-demo,
+      .sheet-copy {
+        background: #2c2c2e;
+      }
+
+      .sheet-backdrop {
+        background: rgba(0, 0, 0, 0.58);
+      }
+
+      .option-card {
+        box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+      }
+
+      .option-card.is-done {
+        box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+      }
     }
 
     *, *::before, *::after { box-sizing: border-box; }
@@ -107,7 +203,7 @@
     }
 
     :focus-visible {
-      outline: 2px solid var(--action);
+      outline: 2px solid var(--action-fg);
       outline-offset: 3px;
     }
 
@@ -123,6 +219,8 @@
 
     main {
       overflow-x: clip;
+      transform-origin: center top;
+      transition: transform 280ms var(--ease-apple-drawer), border-radius 280ms var(--ease-apple-drawer);
     }
 
     .wrap {
@@ -170,9 +268,9 @@
 
     /* In-app browser notice (Telegram / Instagram / etc. on iOS) */
     .inapp-banner {
-      background: #eaf3ff;
-      border-bottom: 1px solid #c6ddfb;
-      color: #004494;
+      background: var(--inapp-bg);
+      border-bottom: 1px solid var(--inapp-border);
+      color: var(--inapp-fg);
       font-size: 0.84rem;
       line-height: 1.4;
     }
@@ -200,14 +298,14 @@
       width: 17px;
       height: 17px;
       flex-shrink: 0;
-      color: #0057b8;
+      color: var(--inapp-ic);
     }
 
     .inapp-banner-close {
       appearance: none;
       border: 0;
       background: transparent;
-      color: #004494;
+      color: var(--inapp-fg);
       min-width: 44px;
       min-height: 44px;
       margin: -6px -10px -6px 0;
@@ -359,6 +457,7 @@
       font-size: 0.85rem;
       color: var(--apple-muted);
       max-width: 34ch;
+      text-wrap: pretty;
     }
 
     /* GPU-only Apple-grade layered parallax planes */
@@ -429,9 +528,11 @@
       transition: color 140ms ease;
     }
 
-    .nav-links a:hover,
-    .nav-links button:hover {
-      color: var(--apple-ink);
+    @media (hover: hover) and (pointer: fine) {
+      .nav-links a:hover,
+      .nav-links button:hover {
+        color: var(--apple-ink);
+      }
     }
 
     /* Band 1: Apple Centered Product Hero */
@@ -479,6 +580,7 @@
       line-height: 1.35;
       letter-spacing: -0.012em;
       color: var(--apple-muted);
+      text-wrap: pretty;
     }
 
     /* Apple Pill Segmented Control (from TezDori AppleSegmentedControl) */
@@ -528,8 +630,14 @@
       transition: color 150ms ease, transform 90ms ease-out;
     }
 
-    .apple-seg-btn:hover {
-      color: var(--apple-ink);
+    @media (hover: hover) and (pointer: fine) {
+      .apple-seg-btn:hover {
+        color: var(--apple-ink);
+      }
+
+      .apple-seg-btn:hover .plat-ic {
+        opacity: 1;
+      }
     }
 
     .apple-seg-btn:active {
@@ -548,7 +656,6 @@
       transition: opacity 150ms ease;
     }
 
-    .apple-seg-btn:hover .plat-ic,
     .apple-seg-btn[aria-selected="true"] .plat-ic {
       opacity: 1;
     }
@@ -643,16 +750,10 @@
       gap: 4px;
       font-size: 0.9375rem;
       font-weight: 500;
-      color: var(--action);
+      color: var(--action-fg);
       text-decoration: none;
       cursor: pointer;
       transition: color 140ms ease;
-    }
-
-    .apple-link:hover {
-      color: var(--action-hover);
-      text-decoration: underline;
-      text-underline-offset: 3px;
     }
 
     .apple-link svg {
@@ -661,15 +762,23 @@
       transition: transform 180ms var(--ease-apple-out);
     }
 
-    .apple-link:hover svg {
-      transform: translateX(2px);
+    @media (hover: hover) and (pointer: fine) {
+      .apple-link:hover {
+        color: var(--action-fg);
+        text-decoration: underline;
+        text-underline-offset: 3px;
+      }
+
+      .apple-link:hover svg {
+        transform: translateX(2px);
+      }
     }
 
     /* Hardware-Framed Interactive Product Stage */
     .stage-plinth {
       margin-top: clamp(34px, 4.5vw, 52px);
       border-radius: 28px;
-      background: var(--apple-band);
+      background: var(--stage-bg);
       padding: clamp(24px, 4.5vw, 52px) clamp(16px, 4vw, 40px);
       display: flex;
       justify-content: center;
@@ -680,7 +789,7 @@
       width: 100%;
       max-width: 520px;
       border-radius: 20px;
-      background: var(--apple-white);
+      background: var(--card-surface);
       box-shadow: var(--shadow-device);
       overflow: hidden;
       transition: max-width 320ms var(--ease-apple-out), border-radius 320ms var(--ease-apple-out);
@@ -701,19 +810,19 @@
       justify-content: space-between;
       min-height: 44px;
       padding: 0 18px;
-      background: var(--apple-band);
+      background: var(--stage-bg);
       border-bottom: 1px solid var(--apple-hair);
     }
 
     .device-frame[data-form="phone"] .device-chrome {
       padding: 14px 20px 12px;
-      background: var(--apple-white);
+      background: var(--card-surface);
     }
 
     .device-frame[data-os="windows"] .device-chrome {
       min-height: 38px;
       padding: 0 0 0 14px;
-      background: #f3f3f3;
+      background: var(--win-chrome);
     }
 
     .mac-dots {
@@ -855,7 +964,7 @@
       gap: 6px;
       font-size: 0.75rem;
       font-weight: 500;
-      color: var(--action);
+      color: var(--action-fg);
     }
 
     .wifi-dot {
@@ -870,24 +979,43 @@
     }
 
     .mini-seg {
+      position: relative;
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
+      grid-template-columns: repeat(4, 1fr);
       padding: 3px;
       border-radius: 999px;
       background: var(--apple-platter);
+      --mini-idx: 1;
+    }
+
+    .mini-seg-thumb {
+      position: absolute;
+      top: 3px;
+      left: 3px;
+      width: calc((100% - 6px) / 4);
+      height: calc(100% - 6px);
+      border-radius: 999px;
+      background: var(--card-surface);
+      box-shadow: var(--shadow-pill);
+      transform: translate3d(calc(var(--mini-idx) * 100%), 0, 0);
+      transition: transform 280ms var(--ease-apple-out);
+      pointer-events: none;
+      will-change: transform;
     }
 
     .mini-seg-btn {
+      position: relative;
+      z-index: 1;
       appearance: none;
       border: 0;
       background: transparent;
       min-height: 32px;
       border-radius: 999px;
-      font-size: 0.78rem;
+      font-size: 0.76rem;
       font-weight: 500;
       color: var(--apple-muted);
       cursor: pointer;
-      transition: background-color 160ms var(--ease-apple-out), color 160ms ease, transform 90ms ease-out;
+      transition: color 160ms ease, transform 90ms ease-out;
     }
 
     .mini-seg-btn:active {
@@ -895,10 +1023,8 @@
     }
 
     .mini-seg-btn[aria-selected="true"] {
-      background: var(--apple-white);
       color: var(--apple-ink);
       font-weight: 600;
-      box-shadow: var(--shadow-pill);
     }
 
     .preview-list {
@@ -918,6 +1044,50 @@
       border-bottom: 0;
     }
 
+    .preview-stat-row {
+      padding: 11px 2px;
+      border-bottom: 1px solid var(--apple-hair);
+    }
+
+    .preview-stat-row:last-child {
+      border-bottom: 0;
+    }
+
+    .preview-stat-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .preview-stat-track {
+      position: relative;
+      height: 5px;
+      border-radius: 999px;
+      background: var(--apple-platter);
+      margin: 7px 0 5px;
+    }
+
+    .preview-stat-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: var(--action-fg);
+    }
+
+    .preview-stat-fill.warn {
+      background: #d97706;
+    }
+
+    .preview-stat-mark {
+      position: absolute;
+      top: -2px;
+      left: 80%;
+      width: 1.5px;
+      height: 9px;
+      border-radius: 1px;
+      background: var(--stat-mark);
+    }
+
     .preview-course {
       font-family: var(--font-display);
       font-size: 0.9rem;
@@ -935,6 +1105,9 @@
 
     .preview-pill {
       flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
       font-size: 0.75rem;
       font-weight: 600;
       padding: 4px 10px;
@@ -945,17 +1118,37 @@
 
     .preview-pill.signed {
       background: var(--action-tint);
-      color: var(--action);
+      color: var(--action-fg);
     }
 
     .preview-pill.open {
-      background: #fef4e5;
-      color: #945200;
+      background: var(--pill-open-bg);
+      color: var(--pill-open-fg);
     }
 
     .preview-pill.upcoming {
-      background: #eaf3ff;
-      color: #0057b8;
+      background: var(--pill-up-bg);
+      color: var(--pill-up-fg);
+    }
+
+    .preview-check-ic {
+      width: 12px;
+      height: 12px;
+      flex-shrink: 0;
+    }
+
+    .preview-check-path {
+      stroke-dasharray: 24;
+      stroke-dashoffset: 0;
+    }
+
+    .preview-pill.just-signed .preview-check-path {
+      stroke-dashoffset: 24;
+      animation: previewCheckDraw 340ms var(--ease-apple-out) 40ms forwards;
+    }
+
+    @keyframes previewCheckDraw {
+      to { stroke-dashoffset: 0; }
     }
 
     .preview-bar {
@@ -988,8 +1181,10 @@
       transition: background-color 140ms ease, transform 90ms ease-out;
     }
 
-    .preview-cta:hover { background: var(--action-hover); }
-    .preview-cta:active { transform: scale(0.96); }
+    @media (hover: hover) and (pointer: fine) {
+      .preview-cta:hover:not(:disabled) { background: var(--action-hover); }
+    }
+    .preview-cta:active:not(:disabled) { transform: scale(0.96); }
     .preview-cta:disabled { opacity: 0.65; cursor: default; }
 
     /* Band 2: Ultra-Minimal 3-Step Strip (#f5f5f7) */
@@ -1007,6 +1202,7 @@
       line-height: 1.08;
       letter-spacing: -0.03em;
       color: var(--apple-ink);
+      text-wrap: balance;
     }
 
     .step-panel {
@@ -1044,6 +1240,7 @@
       margin: 6px 0 0;
       font-size: 0.9375rem;
       color: var(--apple-muted);
+      text-wrap: pretty;
     }
 
     .steps-foot {
@@ -1085,6 +1282,7 @@
       line-height: 1.12;
       letter-spacing: -0.028em;
       color: var(--apple-ink);
+      text-wrap: balance;
     }
 
     .bento-tile p {
@@ -1092,6 +1290,7 @@
       font-size: 0.975rem;
       color: var(--apple-muted);
       max-width: 34ch;
+      text-wrap: pretty;
     }
 
     .chip-row {
@@ -1130,7 +1329,7 @@
     }
 
     .ap-pill-demo span:last-child {
-      color: var(--action);
+      color: var(--action-fg);
       font-weight: 600;
     }
 
@@ -1172,10 +1371,12 @@
       cursor: pointer;
     }
 
-    .footer-nav a:hover,
-    .footer-nav button:hover {
-      color: var(--apple-ink);
-      text-decoration: underline;
+    @media (hover: hover) and (pointer: fine) {
+      .footer-nav a:hover,
+      .footer-nav button:hover {
+        color: var(--apple-ink);
+        text-decoration: underline;
+      }
     }
 
     /* TezDori-inspired AppleSheet modal / bottom sheet */
@@ -1206,7 +1407,7 @@
       width: 100%;
       max-width: 520px;
       border-radius: 22px;
-      background: var(--apple-white);
+      background: var(--card-surface);
       box-shadow: var(--shadow-sheet);
       padding: 22px 24px 24px;
       transform: scale(0.97) translateY(8px);
@@ -1223,7 +1424,7 @@
       width: 36px;
       height: 5px;
       border-radius: 999px;
-      background: rgba(0, 0, 0, 0.16);
+      background: var(--handle-bg);
       margin: 0 auto 14px;
       touch-action: none;
     }
@@ -1250,9 +1451,11 @@
       font-weight: 700;
       letter-spacing: -0.02em;
       color: var(--apple-ink);
+      text-wrap: balance;
     }
 
     .sheet-close {
+      position: relative;
       appearance: none;
       border: 0;
       width: 32px;
@@ -1267,7 +1470,15 @@
       transition: background-color 140ms ease, transform 90ms ease-out;
     }
 
-    .sheet-close:hover { background: #e0e0e6; }
+    .sheet-close::after {
+      content: "";
+      position: absolute;
+      inset: -6px;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .sheet-close:hover { background: var(--close-hover); }
+    }
     .sheet-close:active { transform: scale(0.94); }
 
     .sheet-body {
@@ -1369,16 +1580,23 @@
       min-height: 62px;
       padding: 12px 15px;
       border-radius: 14px;
-      background: var(--apple-white);
+      background: var(--card-surface);
       color: var(--apple-ink);
       text-decoration: none;
       box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.13);
       transition: background-color 150ms ease, box-shadow 180ms var(--ease-apple-out), transform 90ms ease-out;
     }
 
-    .option-card:hover {
-      background: var(--apple-band);
-      box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.24);
+    @media (hover: hover) and (pointer: fine) {
+      .option-card:hover {
+        background: var(--apple-band);
+        box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.24);
+      }
+
+      .option-card.is-current:hover {
+        background: var(--card-surface);
+        box-shadow: inset 0 0 0 2px var(--action-hover);
+      }
     }
 
     .option-card:active {
@@ -1387,11 +1605,6 @@
 
     .option-card.is-current {
       box-shadow: inset 0 0 0 2px var(--action);
-    }
-
-    .option-card.is-current:hover {
-      background: var(--apple-white);
-      box-shadow: inset 0 0 0 2px var(--action-hover);
     }
 
     .option-card.is-done {
@@ -1446,7 +1659,7 @@
 
     .option-card.is-done .option-badge {
       background: var(--action-tint);
-      color: var(--action);
+      color: var(--action-fg);
     }
 
     .sheet-subfoot {
@@ -1460,13 +1673,15 @@
     }
 
     .sheet-subfoot a {
-      color: var(--action);
+      color: var(--action-fg);
       font-weight: 500;
       text-decoration: none;
     }
 
-    .sheet-subfoot a:hover {
-      text-decoration: underline;
+    @media (hover: hover) and (pointer: fine) {
+      .sheet-subfoot a:hover {
+        text-decoration: underline;
+      }
     }
 
     @media (max-width: 780px) {
@@ -1505,7 +1720,15 @@
 
       .stage-plinth {
         padding: 14px;
+        border-radius: 34px;
+      }
+
+      .stage-plinth:has(.device-frame[data-form="phone"]) {
         border-radius: 42px;
+      }
+
+      .stage-plinth:has(.device-frame[data-os="windows"]) {
+        border-radius: 24px;
       }
 
       .device-frame[data-form="phone"] {
@@ -1526,10 +1749,27 @@
         max-width: 100%;
         max-height: 85dvh;
         overflow-y: auto;
+        overscroll-behavior: contain;
         -webkit-overflow-scrolling: touch;
         border-radius: 24px 24px 0 0;
         padding: 12px 18px calc(24px + env(safe-area-inset-bottom));
         transform: translateY(100%);
+      }
+
+      .sheet-copy {
+        min-height: 44px;
+        padding: 0 16px;
+      }
+
+      .sheet-subfoot a {
+        display: inline-flex;
+        align-items: center;
+        min-height: 44px;
+      }
+
+      html[data-sheet-open] main {
+        transform: scale(0.972);
+        border-radius: 14px;
       }
 
       .sheet-handle {
@@ -1597,18 +1837,48 @@
       .wifi-chip {
         font-size: 0.72rem;
       }
+
+      .device-frame[data-os="windows"] .device-chrome {
+        padding-left: 10px;
+        gap: 6px;
+      }
+
+      .win-brand {
+        gap: 6px;
+        font-size: 0.75rem;
+        min-width: 0;
+      }
+
+      .win-brand span {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .win-btn {
+        width: 32px;
+      }
+    }
+
+    @media (max-width: 430px) {
+      .device-frame[data-os="windows"] .wifi-chip {
+        display: none;
+      }
     }
 
     @media (prefers-reduced-motion: reduce) {
-      .apple-seg-btn, .apple-pill, .btn-dl-ic, .apple-link svg, .device-frame,
-      .mac-dot svg, .win-btn, .mini-seg-btn, .preview-cta, .sheet-backdrop, .sheet-panel, .globalnav,
-      .scroll-progress, .dl-hint {
+      .apple-seg-btn, .apple-pill, .btn-dl-ic, .apple-link, .apple-link svg, .device-frame,
+      .mac-dot svg, .win-btn, .mini-seg-btn, .mini-seg-thumb, .preview-cta, .sheet-backdrop, .sheet-panel, .sheet-close,
+      .option-card, .setup-fill, .globalnav, .scroll-progress, .dl-hint, main, .preview-check-path {
         transition: none;
         animation: none;
       }
+      .preview-pill.just-signed .preview-check-path {
+        stroke-dashoffset: 0 !important;
+      }
       .apple-seg-btn:active, .apple-pill:active, .apple-pill:hover .btn-dl-ic,
-      .mini-seg-btn:active, .preview-cta:active,
-      .parallax-layer {
+      .mini-seg-btn:active, .preview-cta:active, .option-card:active, .sheet-close:active,
+      .parallax-layer, html[data-sheet-open] main {
         transform: none !important;
         opacity: 1 !important;
       }
@@ -1646,7 +1916,7 @@
           </svg>
           <span>Phone</span>
         </button>
-        <span id="version-label">v1.9.15</span>
+        <span id="version-label">v1.9.16</span>
       </nav>
     </div>
     <div class="scroll-progress" id="scroll-progress" aria-hidden="true"></div>
@@ -1662,7 +1932,7 @@
         <span>Opened inside an in-app browser — tap the <strong>Safari</strong> icon at the bottom-right so iPhone setup opens smoothly.</span>
       </div>
       <button class="inapp-banner-close" id="inapp-banner-close" type="button" aria-label="Dismiss Safari tip">
-        <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 3l8 8M11 3l-8 8"/></svg>
+        <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M3 3l8 8M11 3l-8 8"/></svg>
       </button>
     </div>
   </div>
@@ -1745,7 +2015,7 @@
               <div class="dl-hint-actions" id="dl-hint-actions" hidden></div>
             </div>
             <button class="dl-hint-close" id="dl-hint-close" type="button" aria-label="Dismiss tip">
-              <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 3l8 8M11 3l-8 8"/></svg>
+              <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M3 3l8 8M11 3l-8 8"/></svg>
             </button>
           </div>
         </div>
@@ -1786,15 +2056,17 @@
               </div>
             </div>
             <div class="device-body">
-              <div class="mini-seg" role="tablist" aria-label="Schedule day">
-                <button class="mini-seg-btn" type="button" role="tab" data-day="yesterday" aria-selected="false">Yesterday</button>
-                <button class="mini-seg-btn" type="button" role="tab" data-day="today" aria-selected="true">Today</button>
-                <button class="mini-seg-btn" type="button" role="tab" data-day="tomorrow" aria-selected="false">Tomorrow</button>
+              <div class="mini-seg" id="mini-seg" role="tablist" aria-label="Schedule views">
+                <div class="mini-seg-thumb" aria-hidden="true"></div>
+                <button class="mini-seg-btn" type="button" role="tab" data-day="yesterday" aria-selected="false" tabindex="-1">Yesterday</button>
+                <button class="mini-seg-btn" type="button" role="tab" data-day="today" aria-selected="true" tabindex="0">Today</button>
+                <button class="mini-seg-btn" type="button" role="tab" data-day="tomorrow" aria-selected="false" tabindex="-1">Tomorrow</button>
+                <button class="mini-seg-btn" type="button" role="tab" data-day="stats" aria-selected="false" tabindex="-1">Stats</button>
               </div>
               <div class="preview-list" id="preview-list"></div>
               <div class="preview-bar">
-                <span class="preview-status" id="preview-status">Room A1#213 matched</span>
-                <button class="preview-cta" type="button" id="preview-cta">Check In</button>
+                <span class="preview-status" id="preview-status" role="status" aria-live="polite">Room A1#213 matched</span>
+                <button class="preview-cta" type="button" id="preview-cta">Check in</button>
               </div>
             </div>
           </div>
@@ -1917,7 +2189,7 @@
       <div class="sheet-head">
         <h3 id="sheet-title">First-run notes</h3>
         <button class="sheet-close" id="sheet-close" type="button" aria-label="Close">
-          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 3l8 8M11 3l-8 8"/></svg>
+          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M3 3l8 8M11 3l-8 8"/></svg>
         </button>
       </div>
       <div class="sheet-body" id="sheet-body"></div>
@@ -1968,7 +2240,10 @@
       var actionGroups = document.querySelectorAll("[data-actions]");
       var stepPanels = document.querySelectorAll("[data-steps]");
       var deviceFrame = document.getElementById("device-frame");
-      var reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      var rmQuery = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+      var mobileSheetQuery = window.matchMedia ? window.matchMedia("(max-width: 780px)") : null;
+      function isReducedMotion() { return Boolean(rmQuery && rmQuery.matches); }
+      function isMobileSheet() { return Boolean(mobileSheetQuery && mobileSheetQuery.matches); }
 
       var spring = { x: 0, vx: 0, w: 0, vw: 0, tx: 0, tw: 0, raf: 0, last: 0, ready: false };
       function drawThumb(x, w) {
@@ -2001,7 +2276,7 @@
         var x = btn.offsetLeft - 4;
         var w = btn.offsetWidth;
         spring.tx = x; spring.tw = w;
-        if (instant || reducedMotion || !spring.ready) {
+        if (instant || isReducedMotion() || !spring.ready) {
           if (spring.raf) cancelAnimationFrame(spring.raf);
           spring.raf = 0; spring.last = 0; spring.x = x; spring.w = w; spring.vx = 0; spring.vw = 0; spring.ready = true;
           drawThumb(x, w);
@@ -2147,44 +2422,83 @@
       }
       document.querySelectorAll("[data-copy]").forEach(bindCopy);
 
-      // Interactive live preview
+      // Interactive live preview (4 tabs + 80% safe-skips preview + checkmark draw)
       var schedules = {
         yesterday: [
-          { code: "MAT203 · Linear Algebra", meta: "10:00 - 12:00 · A4#G10", signed: true, badge: "Signed In" },
-          { code: "CST309 · Computer Networks", meta: "14:00 - 16:00 · A2#G11", signed: true, badge: "Signed In" }
+          { code: "MAT203 · Linear Algebra", meta: "10:00 – 12:00 · A4#G10", signed: true, badge: "Signed in" },
+          { code: "CST309 · Computer Networks", meta: "14:00 – 16:00 · A2#G11", signed: true, badge: "Signed in" }
         ],
         today: [
-          { code: "CST401 · Software Engineering", meta: "10:00 - 12:00 · A1#213", signed: false, badge: "Open" },
-          { code: "AIT103 · AI Foundations", meta: "14:00 - 16:00 · A1#G08", signed: false, badge: "Upcoming" }
+          { code: "CST401 · Software Engineering", meta: "10:00 – 12:00 · A1#213", signed: false, badge: "Open" },
+          { code: "AIT103 · AI Foundations", meta: "14:00 – 16:00 · A1#G08", signed: false, badge: "Upcoming" }
         ],
         tomorrow: [
-          { code: "MAT315 · Time Series", meta: "09:00 - 11:00 · A2#205", signed: false, badge: "Upcoming" },
-          { code: "CST401 · Software Engineering", meta: "13:00 - 15:00 · A1#213", signed: false, badge: "Upcoming" }
+          { code: "MAT315 · Time Series", meta: "09:00 – 11:00 · A2#205", signed: false, badge: "Upcoming" },
+          { code: "CST401 · Software Engineering", meta: "13:00 – 15:00 · A1#213", signed: false, badge: "Upcoming" }
         ]
       };
+      var previewStats = [
+        { code: "CST401 · Software Engineering", rate: 92, skip: "3 skips left", meta: "11/12 attended · 80% min", tone: "signed" },
+        { code: "AIT103 · AI Foundations", rate: 84, skip: "1 skip left", meta: "10/12 attended · 80% min", tone: "open" }
+      ];
 
       var day = "today";
       var checkedIn = false;
+      var justSignedIn = false;
+      var miniSeg = document.getElementById("mini-seg");
       var listEl = document.getElementById("preview-list");
       var statusEl = document.getElementById("preview-status");
       var ctaEl = document.getElementById("preview-cta");
-      var dayBtns = document.querySelectorAll(".mini-seg-btn");
+      var dayBtns = Array.prototype.slice.call(document.querySelectorAll(".mini-seg-btn"));
+      var dayOrder = { yesterday: 0, today: 1, tomorrow: 2, stats: 3 };
+      var checkSvg = '<svg class="preview-check-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="preview-check-path" d="M3.2 8.4 6.6 11.8 12.8 4.6"/></svg>';
+
+      function syncMiniSeg() {
+        if (miniSeg) miniSeg.style.setProperty("--mini-idx", String(dayOrder[day] != null ? dayOrder[day] : 1));
+        dayBtns.forEach(function (b) {
+          var on = b.getAttribute("data-day") === day;
+          b.setAttribute("aria-selected", on ? "true" : "false");
+          b.tabIndex = on ? 0 : -1;
+        });
+      }
 
       function renderPreview() {
+        syncMiniSeg();
         listEl.innerHTML = "";
+        if (day === "stats") {
+          previewStats.forEach(function (item) {
+            var row = document.createElement("div");
+            row.className = "preview-stat-row";
+            var fillCls = item.tone === "open" ? " warn" : "";
+            row.innerHTML =
+              '<div class="preview-stat-top">' +
+                '<div class="preview-course">' + item.code + '</div>' +
+                '<span class="preview-pill ' + item.tone + '">' + item.skip + '</span>' +
+              '</div>' +
+              '<div class="preview-stat-track" aria-hidden="true"><div class="preview-stat-fill' + fillCls + '" style="width:' + item.rate + '%"></div><div class="preview-stat-mark"></div></div>' +
+              '<div class="preview-meta">' + item.rate + '% · ' + item.meta + '</div>';
+            listEl.appendChild(row);
+          });
+          statusEl.textContent = "88% overall · 80% threshold";
+          ctaEl.textContent = "Today";
+          ctaEl.disabled = false;
+          return;
+        }
         schedules[day].forEach(function (item, idx) {
           var isDone = item.signed || (day === "today" && idx === 0 && checkedIn);
-          var pillClass = isDone ? " signed" : (item.badge === "Open" ? " open" : (item.badge === "Upcoming" ? " upcoming" : ""));
+          var animateCheck = isDone && day === "today" && idx === 0 && justSignedIn;
+          var pillClass = isDone ? (" signed" + (animateCheck ? " just-signed" : "")) : (item.badge === "Open" ? " open" : (item.badge === "Upcoming" ? " upcoming" : ""));
           var row = document.createElement("div");
           row.className = "preview-row";
           row.innerHTML =
             '<div><div class="preview-course">' + item.code + '</div><div class="preview-meta">' + item.meta + '</div></div>' +
-            '<span class="preview-pill' + pillClass + '">' + (isDone ? "Signed In" : item.badge) + '</span>';
+            '<span class="preview-pill' + pillClass + '">' + (isDone ? (checkSvg + "Signed in") : item.badge) + '</span>';
           listEl.appendChild(row);
         });
+        justSignedIn = false;
         if (day === "today") {
           statusEl.textContent = checkedIn ? "Verified · A1#213" : "Room A1#213 matched";
-          ctaEl.textContent = checkedIn ? "Signed In" : "Check In";
+          ctaEl.textContent = checkedIn ? "Signed in" : "Check in";
           ctaEl.disabled = checkedIn;
         } else {
           statusEl.textContent = day === "yesterday" ? "2 classes signed in" : "2 classes scheduled";
@@ -2193,25 +2507,35 @@
         }
       }
 
-      dayBtns.forEach(function (btn) {
+      dayBtns.forEach(function (btn, idx) {
         btn.addEventListener("click", function () {
           day = btn.getAttribute("data-day");
-          dayBtns.forEach(function (b) { b.setAttribute("aria-selected", b === btn ? "true" : "false"); });
           renderPreview();
+        });
+        btn.addEventListener("keydown", function (e) {
+          var next = -1;
+          if (e.key === "ArrowRight") next = (idx + 1) % dayBtns.length;
+          else if (e.key === "ArrowLeft") next = (idx - 1 + dayBtns.length) % dayBtns.length;
+          else if (e.key === "Home") next = 0;
+          else if (e.key === "End") next = dayBtns.length - 1;
+          if (next < 0) return;
+          e.preventDefault();
+          day = dayBtns[next].getAttribute("data-day");
+          renderPreview();
+          dayBtns[next].focus();
         });
       });
 
       ctaEl.addEventListener("click", function () {
         if (day !== "today") {
           day = "today";
-          dayBtns.forEach(function (b) { b.setAttribute("aria-selected", b.getAttribute("data-day") === "today" ? "true" : "false"); });
           renderPreview();
           return;
         }
         if (checkedIn) return;
         ctaEl.disabled = true;
-        ctaEl.textContent = "Checking...";
-        setTimeout(function () { checkedIn = true; renderPreview(); }, reducedMotion ? 10 : 420);
+        ctaEl.textContent = "Checking…";
+        setTimeout(function () { checkedIn = true; justSignedIn = true; renderPreview(); }, isReducedMotion() ? 10 : 420);
       });
       renderPreview();
 
@@ -2392,6 +2716,16 @@
 
       var sheetCloseTimer = 0;
       var activeSheetKey = "";
+      var mainEl = document.getElementById("main");
+      var footerEl = document.querySelector("footer");
+      var inappEl = document.getElementById("inapp-banner");
+      var bgRegions = [nav, inappEl, mainEl, footerEl];
+
+      function setBackgroundInert(on) {
+        bgRegions.forEach(function (el) {
+          if (el) el.inert = Boolean(on);
+        });
+      }
 
       function openSheet(kind) {
         clearTimeout(sheetCloseTimer);
@@ -2407,6 +2741,7 @@
           sheetBody.querySelectorAll("[data-copy]").forEach(bindCopy);
         }
         sheet.hidden = false;
+        setBackgroundInert(true);
         document.documentElement.setAttribute("data-sheet-open", "");
         requestAnimationFrame(function () {
           sheet.classList.add("open");
@@ -2419,13 +2754,19 @@
         activeSheetKey = "";
         drag = null;
         sheetPanel.style.transition = "";
+        sheetPanel.style.transform = "";
+        if (mainEl) {
+          mainEl.style.transition = "";
+          mainEl.style.transform = "";
+          mainEl.style.borderRadius = "";
+        }
         sheet.classList.remove("open");
         document.documentElement.removeAttribute("data-sheet-open");
-        sheetPanel.style.transform = "";
+        setBackgroundInert(false);
         sheetCloseTimer = setTimeout(function () {
           sheet.hidden = true;
           if (prevFocus && prevFocus.focus) prevFocus.focus();
-        }, reducedMotion ? 0 : 240);
+        }, isReducedMotion() ? 0 : 240);
       }
 
       document.querySelectorAll("[data-open-sheet]").forEach(function (btn) {
@@ -2459,17 +2800,18 @@
         }
       });
 
-      // Swipe-to-dismiss on mobile bottom sheet (handle + header strip)
+      // Swipe-to-dismiss on mobile bottom sheet (1:1 backdrop scaling, mobile only)
       var drag = null;
       var sheetHead = sheetPanel.querySelector(".sheet-head");
       function bindSwipeTarget(el) {
         if (!el) return;
         el.addEventListener("pointerdown", function (e) {
-          if (reducedMotion || e.button !== 0) return;
+          if (!isMobileSheet() || isReducedMotion() || e.button !== 0) return;
           if (e.target && e.target.closest && e.target.closest("button, a, input")) return;
           el.setPointerCapture(e.pointerId);
           drag = { id: e.pointerId, y: e.clientY, t: performance.now(), dy: 0 };
           sheetPanel.style.transition = "none";
+          if (mainEl) mainEl.style.transition = "none";
         });
         el.addEventListener("pointermove", function (e) {
           if (!drag || drag.id !== e.pointerId) return;
@@ -2477,6 +2819,14 @@
           drag.dy = raw;
           var vis = raw < 0 ? -((Math.abs(raw) * 40) / (40 + Math.abs(raw))) : raw;
           sheetPanel.style.transform = "translate3d(0," + vis.toFixed(1) + "px,0)";
+          if (mainEl) {
+            var h = Math.max(240, sheetPanel.offsetHeight || 360);
+            var prog = Math.max(0, Math.min(1, vis / h));
+            var sc = 0.972 + prog * 0.028;
+            var rad = (1 - prog) * 14;
+            mainEl.style.transform = "scale(" + sc.toFixed(4) + ")";
+            mainEl.style.borderRadius = rad.toFixed(1) + "px";
+          }
         });
         function endDrag(e) {
           if (!drag || drag.id !== e.pointerId) return;
@@ -2484,6 +2834,11 @@
           var vel = dy / Math.max(1, performance.now() - drag.t);
           drag = null;
           sheetPanel.style.transition = "";
+          if (mainEl) {
+            mainEl.style.transition = "";
+            mainEl.style.transform = "";
+            mainEl.style.borderRadius = "";
+          }
           if (dy > 84 || (dy > 28 && vel > 0.14)) closeSheet();
           else sheetPanel.style.transform = "";
         }
@@ -2514,7 +2869,6 @@
         var bentoBand = document.getElementById("privacy");
         var bentoTiles = Array.prototype.slice.call(document.querySelectorAll("[data-px-tile]"));
         var bentoInners = Array.prototype.slice.call(document.querySelectorAll("[data-px-inner]"));
-        var rmQuery = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
 
         var pxState = {
           curY: Math.max(0, window.scrollY || 0),
@@ -2614,9 +2968,10 @@
             }
           }
 
-          // 4. Bento tiles counter-plane depth + floating foreground chips
+          // 4. Bento tiles counter-plane depth + floating foreground chips (settles level at page bottom)
           if (bentoBand) {
-            var bentoDelta = clamp((m.bentoCenter - (sy + vh * 0.56)) / (vh * 0.82), -1, 1);
+            var bottomT = clamp((m.docH - sy) / Math.max(140, vh * 0.28), 0, 1);
+            var bentoDelta = clamp((m.bentoCenter - (sy + vh * 0.56)) / (vh * 0.82), -1, 1) * bottomT;
             for (var t = 0; t < bentoTiles.length; t++) {
               var tDepth = (t === 0 ? 18 : 30) * amp;
               var ty = bentoDelta * tDepth;

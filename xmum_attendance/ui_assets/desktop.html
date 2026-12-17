@@ -6,7 +6,7 @@
   <title>XMUM Attendance</title>
   <style>
     :root {
-      color-scheme: light;
+      color-scheme: light dark;
       --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", system-ui, sans-serif;
       --font-body: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
       --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
@@ -18,17 +18,19 @@
       --platter: #ececf0;
       --hairline: rgba(0, 0, 0, 0.08);
       --divider: rgba(0, 0, 0, 0.065);
-      --input-border: #d2d2d7;
+      --input-border: #8e8e93;
+      --switch-off: #8e8e93;
 
       --ink: #1d1d1f;
       --muted: #5a5a5f;
       --subtle: #6e6e73;
-      --placeholder: #7c7c82;
+      --placeholder: #6e6e73;
 
       --action: #0f5c3a;
       --action-hover: #0b472d;
       --action-active: #083823;
-      --action-ring: rgba(15, 92, 58, 0.16);
+      --accent-text: #0f5c3a;
+      --action-ring: rgba(15, 92, 58, 0.18);
 
       --sec-bg: #ececf0;
       --sec-hover: #e2e2e8;
@@ -38,6 +40,7 @@
       --success-border: #c3e4d1;
       --success-fg: #0f5c3a;
       --dot-online: #16a34a;
+      --today-hover: #d8efe2;
 
       --warn-bg: #fef4e5;
       --warn-border: #f3d296;
@@ -53,6 +56,14 @@
 
       --neutral-bg: #f1f1f5;
       --neutral-fg: #545459;
+
+      --upd-disc-bg: rgba(255, 255, 255, 0.92);
+      --upd-track-bg: rgba(15, 92, 58, 0.13);
+      --upd-ring-track: rgba(15, 92, 58, 0.14);
+      --progress-track-bg: #e3ece7;
+      --stat-mark: rgba(29, 29, 31, 0.36);
+      --scroll-thumb: rgba(0, 0, 0, 0.18);
+      --ghost-hover: rgba(0, 0, 0, 0.045);
 
       /* Apple verified cubic curves (mirrors TezDori motion-tokens.ts) */
       --ease-apple-out: cubic-bezier(0.33, 1, 0.68, 1);
@@ -78,7 +89,95 @@
         0 24px 56px -12px rgba(0, 0, 0, 0.24);
     }
 
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --ground: #000000;
+        --surface: #1c1c1e;
+        --surface-alt: #2c2c2e;
+        --platter: #2c2c2e;
+        --hairline: rgba(255, 255, 255, 0.12);
+        --divider: rgba(255, 255, 255, 0.09);
+        --input-border: #636366;
+        --switch-off: #636366;
+
+        --ink: #f5f5f7;
+        --muted: #a1a1a6;
+        --subtle: #98989d;
+        --placeholder: #8e8e93;
+
+        --action: #15803d;
+        --action-hover: #166534;
+        --action-active: #14532d;
+        --accent-text: #34d399;
+        --action-ring: rgba(52, 211, 153, 0.24);
+
+        --sec-bg: #2c2c2e;
+        --sec-hover: #3a3a3c;
+        --sec-active: #48484a;
+
+        --success-bg: #0f291c;
+        --success-border: #1e5638;
+        --success-fg: #34d399;
+        --dot-online: #34d399;
+        --today-hover: #163b28;
+
+        --warn-bg: #2b1e08;
+        --warn-border: #6b4710;
+        --warn-fg: #fbbf24;
+
+        --danger-bg: #2d1215;
+        --danger-border: #6e242a;
+        --danger-fg: #f87171;
+
+        --info-bg: #0d223d;
+        --info-border: #1d4a80;
+        --info-fg: #60a5fa;
+
+        --neutral-bg: #2c2c2e;
+        --neutral-fg: #b4b4ba;
+
+        --upd-disc-bg: rgba(28, 28, 30, 0.94);
+        --upd-track-bg: rgba(52, 211, 153, 0.18);
+        --upd-ring-track: rgba(52, 211, 153, 0.20);
+        --progress-track-bg: #24382c;
+        --stat-mark: rgba(245, 245, 247, 0.44);
+        --scroll-thumb: rgba(255, 255, 255, 0.22);
+        --ghost-hover: rgba(255, 255, 255, 0.08);
+
+        --shadow-card:
+          0 0 0 1px rgba(255, 255, 255, 0.10),
+          0 12px 28px -12px rgba(0, 0, 0, 0.65);
+        --shadow-thumb:
+          0 1px 2px rgba(0, 0, 0, 0.45),
+          0 0 0 1px rgba(255, 255, 255, 0.08);
+        --shadow-btn-primary:
+          0 1px 2px rgba(0, 0, 0, 0.35),
+          inset 0 1px 0 rgba(255, 255, 255, 0.14);
+        --shadow-icon:
+          0 0 0 1px rgba(255, 255, 255, 0.14),
+          0 4px 12px -4px rgba(0, 0, 0, 0.55);
+        --shadow-modal:
+          0 0 0 1px rgba(255, 255, 255, 0.12),
+          0 24px 56px -12px rgba(0, 0, 0, 0.72);
+      }
+
+      ::selection {
+        background: #14532d;
+        color: #ecfdf5;
+      }
+
+      .modal-scrim {
+        background: rgba(0, 0, 0, 0.56);
+      }
+
+      .copy-toast {
+        background: rgba(44, 44, 46, 0.96);
+        box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12), 0 8px 20px -6px rgba(0, 0, 0, 0.6);
+      }
+    }
+
     *, *::before, *::after { box-sizing: border-box; }
+    [hidden] { display: none !important; }
 
     html, body {
       margin: 0;
@@ -104,7 +203,7 @@
     }
 
     :focus-visible {
-      outline: 2px solid var(--action);
+      outline: 2px solid var(--accent-text);
       outline-offset: 2px;
     }
 
@@ -227,7 +326,7 @@
 
     .wifi-chip[data-state="campus"] {
       border-color: var(--success-border);
-      color: var(--action);
+      color: var(--accent-text);
     }
 
     .wifi-chip-label {
@@ -345,11 +444,11 @@
       width: 34px;
       height: 34px;
       border-radius: 999px;
-      background: rgba(255, 255, 255, 0.92);
+      background: var(--upd-disc-bg);
       color: var(--success-fg);
       box-shadow:
         0 1px 2px rgba(15, 92, 58, 0.10),
-        0 0 0 1px rgba(15, 92, 58, 0.08);
+        0 0 0 1px var(--success-border);
       flex-shrink: 0;
       display: grid;
       place-items: center;
@@ -408,11 +507,11 @@
     }
 
     .upd-ring-track {
-      stroke: rgba(15, 92, 58, 0.14);
+      stroke: var(--upd-ring-track);
     }
 
     .upd-ring-arc {
-      stroke: var(--action);
+      stroke: var(--accent-text);
       stroke-dasharray: 87.9646;
       stroke-dashoffset: 87.9646;
     }
@@ -583,8 +682,8 @@
       height: 26px;
       padding: 0 9px;
       border-radius: 999px;
-      background: rgba(255, 255, 255, 0.86);
-      border: 1px solid rgba(15, 92, 58, 0.14);
+      background: var(--upd-disc-bg);
+      border: 1px solid var(--success-border);
       color: var(--success-fg);
       font-size: 12px;
       font-weight: 700;
@@ -621,7 +720,7 @@
       position: relative;
       height: 6px;
       border-radius: 999px;
-      background: rgba(15, 92, 58, 0.13);
+      background: var(--upd-track-bg);
       overflow: hidden;
     }
 
@@ -629,7 +728,7 @@
       position: absolute;
       inset: 0;
       border-radius: 999px;
-      background: var(--action);
+      background: var(--accent-text);
       transform: translate3d(-100%, 0, 0);
       opacity: 1;
       overflow: hidden;
@@ -693,7 +792,6 @@
       font-size: 11px;
       font-weight: 500;
       color: var(--muted);
-      opacity: 0.72;
       transition: color 200ms var(--ease-apple-out), opacity 200ms var(--ease-apple-out);
     }
 
@@ -701,7 +799,7 @@
       width: 5px;
       height: 5px;
       border-radius: 999px;
-      background: rgba(15, 92, 58, 0.25);
+      background: var(--success-border);
       flex-shrink: 0;
       transition: background-color 200ms var(--ease-apple-out), transform 200ms var(--ease-apple-out);
     }
@@ -709,17 +807,15 @@
     .upd-step[data-status="active"] {
       color: var(--success-fg);
       font-weight: 600;
-      opacity: 1;
     }
 
     .upd-step[data-status="active"] .upd-step-dot {
-      background: var(--action);
+      background: var(--accent-text);
       animation: updDotBreathe 1.4s var(--ease-apple-curtain) infinite;
     }
 
     .upd-step[data-status="done"] {
       color: var(--success-fg);
-      opacity: 0.92;
     }
 
     .upd-step[data-status="done"] .upd-step-dot {
@@ -836,13 +932,13 @@
 
     .main-card {
       flex: 1;
-      min-height: 0;
+      min-height: 220px;
       display: flex;
       flex-direction: column;
       background: var(--surface);
-      border-radius: 18px;
+      border-radius: 22px;
       box-shadow: var(--shadow-card);
-      padding: 14px 16px;
+      padding: 12px 14px;
       overflow: hidden;
     }
 
@@ -909,14 +1005,16 @@
     .card-body {
       flex: 1;
       min-height: 0;
+      padding: 4px 6px;
+      margin: -4px -6px;
       overflow-y: auto;
       scrollbar-width: thin;
-      scrollbar-color: rgba(0, 0, 0, 0.16) transparent;
+      scrollbar-color: var(--scroll-thumb) transparent;
     }
 
     .card-body::-webkit-scrollbar { width: 5px; }
     .card-body::-webkit-scrollbar-thumb {
-      background: rgba(0, 0, 0, 0.16);
+      background: var(--scroll-thumb);
       border-radius: 999px;
     }
 
@@ -925,6 +1023,18 @@
       display: flex;
       flex-direction: column;
       animation: viewReveal 200ms var(--ease-apple-out) both;
+    }
+
+    .view-stage.no-enter,
+    .view-stage.no-enter .class-row,
+    .view-stage.no-enter .stat-row,
+    .view-stage.no-enter .status-banner {
+      animation: none !important;
+    }
+
+    .view-stage.no-enter .check-path {
+      animation: none !important;
+      stroke-dashoffset: 0 !important;
     }
 
     @keyframes viewReveal {
@@ -1003,7 +1113,7 @@
     @media (hover: hover) and (pointer: fine) {
       .btn-ghost:hover:not(:disabled) {
         color: var(--ink);
-        background: rgba(0, 0, 0, 0.045);
+        background: var(--ghost-hover);
       }
     }
 
@@ -1022,6 +1132,7 @@
     .btn-lg { height: 40px; padding: 0 18px; width: 100%; font-size: 13.5px; }
     .btn-md { height: 36px; padding: 0 15px; font-size: 13px; }
     .btn-sm { height: 32px; padding: 0 13px; font-size: 12px; }
+    #btn-portal { padding: 0 14px 0 11px; }
 
     /* Compact week date stepper strip */
     .date-strip {
@@ -1057,8 +1168,13 @@
       }
     }
 
-    .step-btn:active {
-      transform: scale(0.92);
+    .step-btn:active:not(:disabled) {
+      transform: scale(0.96);
+    }
+
+    .step-btn:disabled {
+      opacity: 0.45;
+      cursor: default;
     }
 
     .date-label {
@@ -1129,7 +1245,7 @@
 
     @media (hover: hover) and (pointer: fine) {
       .today-jump-btn:hover {
-        background: #d8efe2;
+        background: var(--today-hover);
       }
     }
 
@@ -1161,7 +1277,7 @@
       align-items: center;
       gap: 11px;
       padding: 10px 12px;
-      border-radius: 13px;
+      border-radius: 10px;
       background: var(--success-bg);
       border: 1px solid var(--success-border);
       margin-bottom: 10px;
@@ -1443,15 +1559,19 @@
     }
 
     .stat-bar-fill {
+      width: 100%;
       height: 100%;
       border-radius: 999px;
-      background: var(--action);
-      transition: width 320ms var(--ease-apple-out);
+      background: var(--accent-text);
+      transform-origin: left center;
+      transform: scaleX(var(--pct, 0));
+      transition: transform 360ms var(--ease-apple-out);
+      will-change: transform;
     }
 
-    .stat-bar-fill[data-tone="warn"] { background: #c27803; }
+    .stat-bar-fill[data-tone="warn"] { background: #d97706; }
     .stat-bar-fill[data-tone="danger"] { background: #dc2626; }
-    .stat-bar-fill[data-tone="neutral"] { background: #a1a1a6; }
+    .stat-bar-fill[data-tone="neutral"] { background: #8e8e93; }
 
     .stat-bar-mark {
       position: absolute;
@@ -1459,7 +1579,7 @@
       width: 1.5px;
       height: 9px;
       border-radius: 1px;
-      background: rgba(29, 29, 31, 0.34);
+      background: var(--stat-mark);
       pointer-events: none;
     }
 
@@ -1519,7 +1639,7 @@
       width: 280px;
       height: 6px;
       border-radius: 999px;
-      background: #e3ece7;
+      background: var(--progress-track-bg);
       overflow: hidden;
     }
 
@@ -1528,7 +1648,7 @@
       inset-block: 0;
       width: 38%;
       border-radius: 999px;
-      background: var(--action);
+      background: var(--accent-text);
       animation: progressSweep 1.35s var(--ease-apple-curtain) infinite;
       will-change: transform;
     }
@@ -1548,7 +1668,7 @@
     .open-course-card {
       text-align: left;
       padding: 14px 16px;
-      border-radius: 14px;
+      border-radius: 10px;
       background: var(--surface-alt);
       border: 1px solid var(--hairline);
       margin: 14px 0 16px;
@@ -1667,7 +1787,7 @@
     .reveal-btn {
       font-size: 12px;
       font-weight: 600;
-      color: var(--action);
+      color: var(--accent-text);
       padding: 4px 6px;
       border-radius: 6px;
       transition: background-color 140ms var(--ease-apple-out);
@@ -1700,12 +1820,12 @@
       align-items: center;
       gap: 4px;
       height: 30px;
-      padding: 0 10px 0 6px;
-      margin-left: -6px;
+      padding: 0 10px 0 5px;
+      margin-left: -5px;
       border-radius: 999px;
       font-size: 13px;
       font-weight: 600;
-      color: var(--action);
+      color: var(--accent-text);
       transition: background-color 140ms var(--ease-apple-out), transform 110ms var(--ease-apple-out);
     }
 
@@ -1741,8 +1861,8 @@
       display: flex;
       align-items: center;
       gap: 6px;
-      padding: 6px 6px 6px 8px;
-      border-radius: 14px;
+      padding: 5px 5px 5px 7px;
+      border-radius: 12px;
       background: var(--surface-alt);
       border: 1px solid var(--hairline);
       transition: border-color 150ms var(--ease-apple-out), background-color 150ms var(--ease-apple-out);
@@ -1762,7 +1882,7 @@
       gap: 8px;
       height: 34px;
       padding: 0 6px;
-      border-radius: 10px;
+      border-radius: 7px;
       font-size: 13.5px;
       font-weight: 600;
       color: var(--ink);
@@ -1847,7 +1967,7 @@
       width: 36px;
       height: 22px;
       border-radius: 999px;
-      background: #d1d1d6;
+      background: var(--switch-off);
       transition: background-color 200ms var(--ease-apple-out);
       flex-shrink: 0;
     }
@@ -1912,13 +2032,24 @@
       backdrop-filter: blur(6px);
       -webkit-backdrop-filter: blur(6px);
       opacity: 0;
+      visibility: hidden;
       pointer-events: none;
-      transition: opacity 180ms var(--ease-apple-out);
+      transition: opacity 180ms var(--ease-apple-out), visibility 0s linear 180ms;
     }
 
     .modal-scrim.open {
       opacity: 1;
+      visibility: visible;
       pointer-events: auto;
+      transition: opacity 180ms var(--ease-apple-out), visibility 0s linear 0s;
+    }
+
+    @media (prefers-reduced-transparency: reduce) {
+      .modal-scrim {
+        backdrop-filter: none;
+        -webkit-backdrop-filter: none;
+        background: rgba(0, 0, 0, 0.56);
+      }
     }
 
     .modal-dialog {
@@ -1981,7 +2112,7 @@
       transform: translate(-50%, 0) scale(1);
     }
 
-    @media (max-width: 480px) {
+    @media (pointer: coarse) {
       .seg-btn { min-height: 44px; }
       .btn-sm, .btn-md, .update-actions .btn-ghost { min-height: 44px; }
       .step-btn { width: 44px; height: 44px; }
@@ -1994,10 +2125,10 @@
         animation-iteration-count: 1 !important;
       }
       .seg-thumb, .switch-knob, .btn, .modal-dialog, .copy-toast,
-      .update-wrap, .update-progress-drawer, .upd-glyph {
+      .update-wrap, .update-progress-drawer, .upd-glyph, .stat-bar-fill {
         transition-duration: 120ms !important;
       }
-      .btn:active:not(:disabled), .seg-btn:active {
+      .btn:active:not(:disabled), .seg-btn:active, .step-btn:active:not(:disabled) {
         transform: none !important;
       }
       .upd-glyph {
@@ -2010,7 +2141,8 @@
       .check-path, .upd-check-path {
         stroke-dashoffset: 0 !important;
       }
-      .progress-fill, .upd-indet {
+      .progress-fill,
+      .update-banner[data-track-mode="indeterminate"] .upd-indet {
         width: 100%;
         opacity: 0.45;
         transform: none;
@@ -2027,7 +2159,7 @@
         </div>
         <div class="brand-text">
           <h1 class="brand-title">XMUM Attendance</h1>
-          <p class="brand-meta" id="brand-meta">v1.9.15</p>
+          <p class="brand-meta" id="brand-meta">v1.9.16</p>
         </div>
       </div>
       <div class="wifi-chip" id="wifi-chip" data-state="checking" role="status" aria-live="polite">
@@ -2041,10 +2173,10 @@
     <section class="main-card" aria-label="Attendance">
       <div class="seg-control" id="seg-control" role="tablist" aria-label="Views" hidden>
         <div class="seg-thumb" aria-hidden="true"></div>
-        <button type="button" class="seg-btn" role="tab" data-day="yesterday" aria-selected="false">Yesterday</button>
-        <button type="button" class="seg-btn" role="tab" data-day="today" aria-selected="true">Today</button>
-        <button type="button" class="seg-btn" role="tab" data-day="tomorrow" aria-selected="false">Tomorrow</button>
-        <button type="button" class="seg-btn" role="tab" data-day="stats" aria-selected="false">Stats</button>
+        <button type="button" class="seg-btn" role="tab" data-day="yesterday" aria-selected="false" tabindex="-1">Yesterday</button>
+        <button type="button" class="seg-btn" role="tab" data-day="today" aria-selected="true" tabindex="0">Today</button>
+        <button type="button" class="seg-btn" role="tab" data-day="tomorrow" aria-selected="false" tabindex="-1">Tomorrow</button>
+        <button type="button" class="seg-btn" role="tab" data-day="stats" aria-selected="false" tabindex="-1">Stats</button>
       </div>
       <div class="card-body" id="card-body"></div>
     </section>
@@ -2071,7 +2203,7 @@
     </footer>
   </main>
 
-  <div class="modal-scrim" id="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" aria-hidden="true">
+  <div class="modal-scrim" id="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" aria-hidden="true" inert>
     <div class="modal-dialog">
       <h2 class="modal-title" id="modal-title"></h2>
       <p class="modal-body" id="modal-body"></p>
@@ -2155,6 +2287,7 @@
         elModalTitle.textContent = title;
         elModalBody.textContent = body;
         elModalConfirm.textContent = confirmLabel || "Continue";
+        elModal.inert = false;
         elModal.setAttribute("aria-hidden", "false");
         elModal.classList.add("open");
         setTimeout(() => {
@@ -2169,6 +2302,7 @@
         if (!elModal.classList.contains("open")) return;
         elModal.classList.remove("open");
         elModal.setAttribute("aria-hidden", "true");
+        elModal.inert = true;
         const restoreEl = modalPrevFocus;
         modalPrevFocus = null;
         const fn = modalResolve;
@@ -2196,16 +2330,34 @@
         }
       });
 
-      /* Persistent segmented tab interactions */
-      elSegBtns.forEach((btn) => {
+      /* Persistent segmented tab interactions (WAI-ARIA roving tabindex + arrow keys) */
+      function activateSegTab(key, moveFocus) {
+        const prevDay = (state.view && state.view.activeDay) || "today";
+        updateSegmented(key);
+        if (moveFocus) {
+          const target = elSegBtns.find((b) => b.getAttribute("data-day") === key);
+          if (target) target.focus();
+        }
+        if (key === "stats") {
+          sendAction("load_stats", { forceRefresh: false });
+        } else {
+          sendAction("load_day", { dayKey: key, forceRefresh: key === "today" && prevDay !== "today" && prevDay !== "stats" });
+        }
+      }
+
+      elSegBtns.forEach((btn, idx) => {
         btn.addEventListener("click", () => {
-          const key = btn.getAttribute("data-day") || "today";
-          const prevDay = (state.view && state.view.activeDay) || "today";
-          updateSegmented(key);
-          if (key === "stats") {
-            sendAction("load_stats", { forceRefresh: false });
-          } else {
-            sendAction("load_day", { dayKey: key, forceRefresh: key === "today" && prevDay !== "today" && prevDay !== "stats" });
+          activateSegTab(btn.getAttribute("data-day") || "today", false);
+        });
+        btn.addEventListener("keydown", (e) => {
+          let nextIdx = -1;
+          if (e.key === "ArrowRight") nextIdx = (idx + 1) % elSegBtns.length;
+          else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + elSegBtns.length) % elSegBtns.length;
+          else if (e.key === "Home") nextIdx = 0;
+          else if (e.key === "End") nextIdx = elSegBtns.length - 1;
+          if (nextIdx >= 0) {
+            e.preventDefault();
+            activateSegTab(elSegBtns[nextIdx].getAttribute("data-day") || "today", true);
           }
         });
       });
@@ -2216,8 +2368,10 @@
         if (isPreset) {
           elSeg.style.setProperty("--tab-idx", String(DAY_INDEX[activeDay]));
         }
-        elSegBtns.forEach((btn) => {
-          btn.setAttribute("aria-selected", isPreset && btn.getAttribute("data-day") === activeDay ? "true" : "false");
+        elSegBtns.forEach((btn, idx) => {
+          const selected = isPreset && btn.getAttribute("data-day") === activeDay;
+          btn.setAttribute("aria-selected", selected ? "true" : "false");
+          btn.tabIndex = selected || (!isPreset && idx === 1) ? 0 : -1;
         });
       }
 
@@ -2252,7 +2406,7 @@
 
       /* Right-click copy on selectable text */
       document.addEventListener("contextmenu", (e) => {
-        const target = e.target.closest(".class-title, .class-meta, .banner-sub, .error-msg, .hud-detail");
+        const target = e.target.closest(".class-title, .class-meta, .stat-title, .stat-meta, .banner-sub, .error-msg, .hud-detail");
         if (!target) return;
         const txt = (target.textContent || "").trim();
         if (!txt) return;
@@ -2296,10 +2450,10 @@
         if (curScr === "login" || curScr === "loading") return;
         if (e.target && e.target.closest && e.target.closest("input, textarea")) return;
         if (k === "r") { e.preventDefault(); sendAction("checkin"); }
-        else if (k === "1") { e.preventDefault(); sendAction("load_day", { dayKey: "yesterday" }); }
-        else if (k === "2") { e.preventDefault(); sendAction("load_day", { dayKey: "today" }); }
-        else if (k === "3") { e.preventDefault(); sendAction("load_day", { dayKey: "tomorrow" }); }
-        else if (k === "4") { e.preventDefault(); sendAction("load_stats", { forceRefresh: false }); }
+        else if (k === "1") { e.preventDefault(); activateSegTab("yesterday", false); }
+        else if (k === "2") { e.preventDefault(); activateSegTab("today", false); }
+        else if (k === "3") { e.preventDefault(); activateSegTab("tomorrow", false); }
+        else if (k === "4") { e.preventDefault(); activateSegTab("stats", false); }
         else if (k === "[") { e.preventDefault(); sendAction("step_day", { delta: -1 }); }
         else if (k === "]") { e.preventDefault(); sendAction("step_day", { delta: 1 }); }
         else if (k === ",") { e.preventDefault(); elSwitchAcct.click(); }
@@ -2640,8 +2794,8 @@
                   </span>
                 </div>
                 <div class="update-copy">
-                  <div class="update-title" id="upd-title"></div>
-                  <div class="update-note" id="upd-note" aria-live="polite"></div>
+                  <div class="update-title" id="upd-title" aria-live="polite"></div>
+                  <div class="update-note" id="upd-note"></div>
                 </div>
                 <div class="update-right">
                   <div class="update-actions" id="upd-actions">
@@ -2988,7 +3142,7 @@
           updCtrl.dismissPending = false;
           patchUpdateBanner(upd);
         }
-        renderInstallPrompt(nextState.installPrompt);
+        renderInstallPrompt(nextState.update ? null : nextState.installPrompt);
         renderHudNode(Boolean(nextState.hudEnabled), nextState.hud);
       }
 
@@ -3091,17 +3245,23 @@
         lastDayOffset = Number(v.dayOffset || 0);
         if (navChanged) elCardBody.scrollTop = 0;
 
+        const stageCls = navChanged ? "view-stage" : "view-stage no-enter";
+
         function wireRowCheckins(container) {
           container.querySelectorAll("[data-row-checkin]").forEach((btn) => {
             btn.addEventListener("click", () => {
-              sendAction("checkin", { targetSettingId: btn.getAttribute("data-row-checkin") || "" });
+              if (btn.disabled) return;
+              btn.disabled = true;
+              btn.setAttribute("aria-busy", "true");
+              sendAction("checkin", { targetSettingId: btn.getAttribute("data-row-checkin") || "" })
+                .catch(() => { btn.disabled = false; btn.removeAttribute("aria-busy"); });
             });
           });
         }
 
         if (screen === "loading") {
           elCardBody.innerHTML = `
-            <div class="view-stage loading-center">
+            <div class="${stageCls} loading-center">
               <h2 class="loading-title" id="loading-title">${esc(v.headline || "Checking in…")}</h2>
               <p class="loading-detail" id="loading-detail">${esc(v.detail || "")}</p>
               <div class="progress-track" role="progressbar" aria-label="Check-in in progress">
@@ -3116,7 +3276,7 @@
           const c = v.course || {};
           const statusTxt = isOk ? "" : (v.headline != null ? v.headline : "No open attendance");
           const statusTone = statusTxt === "All signed in" ? "success" : (v.offline ? "warn" : "neutral");
-          let body = `<div class="view-stage">`;
+          let body = `<div class="${stageCls}">`;
           body += renderDateStrip(v.dateLabel || v.dateIso || "", statusTxt, statusTone, v.weekLabel || "", v.holiday || "");
           if (isOk) {
             body += `
@@ -3140,7 +3300,7 @@
           const showTodayJump = Math.abs(Number(v.dayOffset) || 0) >= 2;
           if (v.loading) {
             elCardBody.innerHTML = `
-              <div class="view-stage">
+              <div class="${stageCls}">
                 ${renderDateStrip(dateLabel, "Loading…", "neutral", v.weekLabel || "", v.holiday || "", showTodayJump)}
                 <div class="loading-center" style="min-height:190px">
                   <div class="progress-track" role="progressbar" aria-label="Loading schedule"><div class="progress-fill"></div></div>
@@ -3152,7 +3312,7 @@
           const list = v.classes || [];
           const countLbl = list.length ? `${list.length} ${list.length === 1 ? "class" : "classes"}` : "";
           elCardBody.innerHTML = `
-            <div class="view-stage">
+            <div class="${stageCls}">
               ${renderDateStrip(dateLabel, countLbl, "neutral", v.weekLabel || "", v.holiday || "", showTodayJump)}
               ${renderClassesHtml(list, v.dayOffset === 0)}
             </div>`;
@@ -3176,12 +3336,12 @@
               </div>
               <div class="stats-head-right">
                 ${avg != null ? `<span class="pill" data-tone="${avgTone}">${esc(avg)}% avg</span>` : ""}
-                <button type="button" class="step-btn" id="btn-refresh-stats" aria-label="Refresh attendance stats" title="Refresh stats">${svgRefresh()}</button>
+                <button type="button" class="step-btn" id="btn-refresh-stats" aria-label="Refresh attendance stats" title="Refresh stats"${v.loading ? ' disabled aria-busy="true"' : ""}>${svgRefresh()}</button>
               </div>
             </div>`;
           if (v.loading) {
             elCardBody.innerHTML = `
-              <div class="view-stage">
+              <div class="${stageCls}">
                 ${headHtml}
                 <div class="loading-center">
                   <div class="progress-track" role="progressbar" aria-label="Loading attendance rates"><div class="progress-fill"></div></div>
@@ -3190,10 +3350,12 @@
             return;
           }
           const courses = Array.isArray(v.courses) ? v.courses : [];
+          const animateBars = navChanged && !prefersReducedMotion();
           let listHtml = `<div class="empty-state">No attendance records yet</div>`;
           if (courses.length > 0) {
             listHtml = `<div class="stat-list">${courses.map((c, i) => {
               const pct = c.ratePercent != null ? Math.max(0, Math.min(100, Number(c.ratePercent))) : 0;
+              const ratio = (pct / 100).toFixed(4);
               const fillTone = c.rateTone || "neutral";
               return `
                 <div class="stat-row" style="--row-i:${Math.min(i, 5)}">
@@ -3205,14 +3367,23 @@
                     </div>
                   </div>
                   <div class="stat-bar-track" aria-hidden="true">
-                    <div class="stat-bar-fill" data-tone="${esc(fillTone)}" style="width:${pct}%"></div>
+                    <div class="stat-bar-fill" data-tone="${esc(fillTone)}" data-target-pct="${ratio}" style="--pct:${animateBars ? "0" : ratio}"></div>
                     <div class="stat-bar-mark" style="left:${thresh}%"></div>
                   </div>
                   <div class="stat-meta" title="${esc(c.meta || "")}">${esc(c.meta || "")}</div>
                 </div>`;
             }).join("")}</div>`;
           }
-          elCardBody.innerHTML = `<div class="view-stage">${headHtml}${listHtml}</div>`;
+          elCardBody.innerHTML = `<div class="${stageCls}">${headHtml}${listHtml}</div>`;
+          if (animateBars) {
+            requestAnimationFrame(() => {
+              requestAnimationFrame(() => {
+                elCardBody.querySelectorAll(".stat-bar-fill[data-target-pct]").forEach((bar) => {
+                  bar.style.setProperty("--pct", bar.getAttribute("data-target-pct") || "0");
+                });
+              });
+            });
+          }
           const btnRef = document.getElementById("btn-refresh-stats");
           if (btnRef) btnRef.addEventListener("click", () => sendAction("load_stats", { forceRefresh: true }));
           return;
@@ -3221,7 +3392,7 @@
         if (screen === "open_alert") {
           const c = v.course || {};
           elCardBody.innerHTML = `
-            <div class="view-stage center-hero">
+            <div class="${stageCls} center-hero">
               <div class="badge-disc-lg" data-kind="warn">${svgWarn()}</div>
               <h2 class="section-head" style="color:var(--warn-fg)">Attendance open</h2>
               <div class="open-course-card">
@@ -3235,7 +3406,13 @@
               <button type="button" class="btn btn-primary btn-lg" id="btn-open-checkin">${esc(v.ctaLabel || "Check in")}</button>
             </div>`;
           const btn = document.getElementById("btn-open-checkin");
-          if (btn) btn.addEventListener("click", () => sendAction("checkin", { targetSettingId: c.settingId || "" }));
+          if (btn) btn.addEventListener("click", () => {
+            if (btn.disabled) return;
+            btn.disabled = true;
+            btn.setAttribute("aria-busy", "true");
+            sendAction("checkin", { targetSettingId: c.settingId || "" })
+              .catch(() => { btn.disabled = false; btn.removeAttribute("aria-busy"); });
+          });
           return;
         }
 
@@ -3245,10 +3422,11 @@
             extra += `
               <form class="pin-row" id="pin-form">
                 <div class="input-shell" style="flex:1;height:38px">
-                  <input id="pin-input" type="text" placeholder="Enter PIN" autocomplete="off" />
+                  <input id="pin-input" type="text" aria-label="Attendance PIN" placeholder="Enter PIN" autocomplete="off" />
                 </div>
                 <button type="submit" class="btn btn-primary btn-md">Submit</button>
-              </form>`;
+              </form>
+              <div class="form-error" id="pin-err" style="max-width:320px;margin:0 auto 6px"></div>`;
           }
           if (v.isAuthError) {
             if (v.canInlinePw) {
@@ -3270,7 +3448,7 @@
             }
           }
           elCardBody.innerHTML = `
-            <div class="view-stage center-hero">
+            <div class="${stageCls} center-hero">
               <div class="badge-disc-lg" data-kind="danger">${svgError()}</div>
               <h2 class="error-heading">${esc(v.headline || "Sign-in failed")}</h2>
               ${v.isAuthError && v.authUser ? `<p class="error-account">${esc(v.authUser)}</p>` : ""}
@@ -3281,11 +3459,18 @@
           const pinForm = document.getElementById("pin-form");
           if (pinForm) {
             const pinInp = document.getElementById("pin-input");
+            const pinErr = document.getElementById("pin-err");
             if (pinInp) setTimeout(() => pinInp.focus(), 40);
             pinForm.addEventListener("submit", (e) => {
               e.preventDefault();
               const val = (pinInp.value || "").trim();
-              if (val) sendAction("checkin", { pinCode: val, targetSettingId: v.targetSettingId || "" });
+              if (!val) {
+                if (pinErr) pinErr.textContent = "Enter the attendance PIN from your lecturer.";
+                if (pinInp) pinInp.focus();
+                return;
+              }
+              if (pinErr) pinErr.textContent = "";
+              sendAction("checkin", { pinCode: val, targetSettingId: v.targetSettingId || "" });
             });
           }
           const pwForm = document.getElementById("inline-pw-form");
@@ -3362,7 +3547,7 @@
             </div>`;
 
           elCardBody.innerHTML = `
-            <div class="view-stage">
+            <div class="${stageCls}">
               ${topBarHtml}
               <h2 class="section-head" id="login-head" style="font-size:17px">${esc(v.heading || "Sign in")}</h2>
               <p class="section-sub" id="login-sub">${esc(v.subtitle || "Login credentials · Saved locally")}</p>
@@ -3398,7 +3583,7 @@
             }
             setTimeout(() => {
               if (formWrap && formWrap.scrollIntoView) {
-                formWrap.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                formWrap.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "nearest" });
               }
               (focusPw ? pInp : uInp).focus();
             }, 30);
@@ -3432,7 +3617,14 @@
               return;
             }
             errEl.textContent = "";
-            await sendAction("login_save", { username: u, password: p });
+            const submitBtn = e.target.querySelector('button[type="submit"]');
+            if (submitBtn) { submitBtn.disabled = true; submitBtn.setAttribute("aria-busy", "true"); }
+            try {
+              const r = await sendAction("login_save", { username: u, password: p });
+              if ((!r || !r.ok) && submitBtn) { submitBtn.disabled = false; submitBtn.removeAttribute("aria-busy"); }
+            } catch {
+              if (submitBtn) { submitBtn.disabled = false; submitBtn.removeAttribute("aria-busy"); }
+            }
           });
 
           elCardBody.querySelectorAll("[data-use-acct]").forEach((b) => {

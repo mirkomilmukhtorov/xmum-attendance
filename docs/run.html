@@ -7,92 +7,276 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="Attendance" />
-  <meta name="theme-color" content="#ffffff" />
+  <meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)" />
   <link rel="icon" type="image/png" href="icon.png" />
   <link rel="apple-touch-icon" href="apple-touch-icon.png" />
   <style>
-    :root { color-scheme: light; }
-    * { box-sizing: border-box; }
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f5f7;
+      --surface: #ffffff;
+      --ink: #1d1d1f;
+      --muted: #5a5a5f;
+      --accent: #0f5c3a;
+      --accent-hover: #0b472d;
+      --accent-active: #083823;
+      --accent-fg: #0f5c3a;
+      --tonal-bg: #e8f5ee;
+      --tonal-hover: #d8efe2;
+      --tonal-border: #c3e4d1;
+      --ring-track: rgba(15, 92, 58, 0.14);
+      --icon-outline: rgba(0, 0, 0, 0.08);
+      --icon-shadow:
+        0 16px 32px -12px rgba(0, 0, 0, 0.22),
+        0 4px 10px -2px rgba(0, 0, 0, 0.09);
+      --ease-apple-out: cubic-bezier(0.33, 1, 0.68, 1);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #000000;
+        --surface: #1c1c1e;
+        --ink: #f5f5f7;
+        --muted: #a1a1a6;
+        --accent: #15803d;
+        --accent-hover: #166534;
+        --accent-active: #14532d;
+        --accent-fg: #34d399;
+        --tonal-bg: #0f291c;
+        --tonal-hover: #163b28;
+        --tonal-border: #1e5638;
+        --ring-track: rgba(52, 211, 153, 0.2);
+        --icon-outline: rgba(255, 255, 255, 0.14);
+        --icon-shadow:
+          0 16px 36px -10px rgba(0, 0, 0, 0.72),
+          0 4px 12px -2px rgba(0, 0, 0, 0.45);
+      }
+
+      ::selection {
+        background: #14532d;
+        color: #ecfdf5;
+      }
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
     html, body {
       margin: 0;
-      height: 100%;
-      background: #ffffff;
-      color: #1d1d1f;
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
-      -webkit-font-smoothing: antialiased;
-    }
-    main {
       min-height: 100%;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      text-rendering: optimizeLegibility;
+    }
+
+    ::selection {
+      background: #d1f0e1;
+      color: #083823;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--accent-fg);
+      outline-offset: 3px;
+    }
+
+    main {
+      min-height: 100svh;
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      padding: 24px;
+      padding:
+        calc(28px + env(safe-area-inset-top, 0px))
+        calc(24px + env(safe-area-inset-right, 0px))
+        calc(28px + env(safe-area-inset-bottom, 0px))
+        calc(24px + env(safe-area-inset-left, 0px));
       text-align: center;
-      gap: 16px;
+      gap: 14px;
     }
+
+    .icon-stage {
+      position: relative;
+      width: 112px;
+      height: 112px;
+      display: grid;
+      place-items: center;
+    }
+
+    .launch-ring {
+      position: absolute;
+      inset: 0;
+      transform: rotate(-90deg);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 220ms var(--ease-apple-out);
+    }
+
+    .icon-stage[data-launching="true"] .launch-ring {
+      opacity: 1;
+    }
+
+    .launch-ring-track {
+      stroke: var(--ring-track);
+    }
+
+    .launch-ring-arc {
+      stroke: var(--accent-fg);
+      stroke-dasharray: 96 236;
+      stroke-linecap: round;
+      transform-origin: 56px 56px;
+    }
+
+    .icon-stage[data-launching="true"] .launch-ring-arc {
+      animation: ringSweep 1.15s linear infinite;
+    }
+
+    @keyframes ringSweep {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+
     img {
       width: 92px;
       height: 92px;
       border-radius: 22px;
-      outline: 1px solid oklch(0 0 0 / 0.08);
+      background: var(--surface);
+      outline: 1px solid var(--icon-outline);
       outline-offset: -1px;
-      box-shadow: 0 16px 32px -12px oklch(0 0 0 / 0.22), 0 4px 10px -2px oklch(0 0 0 / 0.09);
+      box-shadow: var(--icon-shadow);
+      display: block;
     }
+
     h1 {
-      margin: 4px 0 0;
+      margin: 2px 0 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", system-ui, sans-serif;
       font-size: 1.5rem;
       font-weight: 700;
       letter-spacing: -0.025em;
+      text-wrap: balance;
     }
+
     p {
       margin: 0;
+      max-width: 300px;
       font-size: 0.9375rem;
-      color: #59595e;
+      line-height: 1.48;
+      color: var(--muted);
+      text-wrap: pretty;
     }
-    a.cta {
+
+    .actions {
       margin-top: 8px;
+      width: 100%;
+      max-width: 280px;
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 10px;
+    }
+
+    a.cta,
+    a.secondary,
+    a.back {
       display: inline-flex;
       align-items: center;
       justify-content: center;
       min-height: 46px;
-      padding: 0 28px;
+      padding: 0 22px;
       border-radius: 999px;
-      background: #0f5c3a;
-      color: #ffffff;
       font-size: 0.95rem;
       font-weight: 600;
       text-decoration: none;
+      touch-action: manipulation;
       -webkit-tap-highlight-color: transparent;
+      transition:
+        transform 130ms var(--ease-apple-out),
+        background-color 160ms var(--ease-apple-out),
+        color 160ms var(--ease-apple-out);
     }
-    a.cta:active { transform: scale(0.97); }
+
+    a.cta {
+      background: var(--accent);
+      color: #ffffff;
+      box-shadow: 0 2px 8px -2px rgba(15, 92, 58, 0.34);
+    }
+
+    a.secondary {
+      background: var(--tonal-bg);
+      color: var(--accent-fg);
+      border: 1px solid var(--tonal-border);
+      font-size: 0.9rem;
+    }
+
     a.back {
-      margin-top: 8px;
-      font-size: 0.85rem;
-      color: #0f5c3a;
-      text-decoration: none;
+      min-height: 44px;
+      font-size: 0.875rem;
+      font-weight: 500;
+      color: var(--accent-fg);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      a.cta:hover { background: var(--accent-hover); }
+      a.secondary:hover { background: var(--tonal-hover); }
+      a.back:hover { text-decoration: underline; text-underline-offset: 3px; }
+    }
+
+    a.cta:active {
+      background: var(--accent-active);
+      transform: scale(0.97);
+    }
+
+    a.secondary:active,
+    a.back:active {
+      transform: scale(0.97);
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+      }
+      a.cta, a.secondary, a.back, .launch-ring {
+        transition-duration: 120ms !important;
+      }
+      a.cta:active, a.secondary:active, a.back:active {
+        transform: none !important;
+      }
     }
   </style>
 </head>
 <body>
   <main>
-    <img src="icon.png" alt="XMUM Attendance" width="92" height="92" />
+    <div class="icon-stage" id="icon-stage" data-launching="false">
+      <svg class="launch-ring" width="112" height="112" viewBox="0 0 112 112" fill="none" aria-hidden="true">
+        <circle class="launch-ring-track" cx="56" cy="56" r="53" stroke-width="2.5"></circle>
+        <circle class="launch-ring-arc" cx="56" cy="56" r="53" stroke-width="2.5"></circle>
+      </svg>
+      <img src="icon.png" alt="XMUM Attendance" width="92" height="92" />
+    </div>
     <h1>XMUM Attendance</h1>
-    <p id="msg">Opening check-in shortcut…</p>
-    <a class="cta" id="launch" href="shortcuts://run-shortcut?name=XMUM%20Attendance&amp;input=text&amp;text=home">Check In Now</a>
-    <a class="back" href="https://xmum-att.vercel.app/dl/XMUM%20Attendance.shortcut">Add Shortcut if missing ›</a>
-    <a class="back" href="/">Setup &amp; Downloads</a>
+    <p id="msg" role="status" aria-live="polite">Opening check-in shortcut…</p>
+    <div class="actions">
+      <a class="cta" id="launch" href="shortcuts://run-shortcut?name=XMUM%20Attendance&amp;input=text&amp;text=home">Check in now</a>
+      <a class="secondary" href="https://xmum-att.vercel.app/dl/XMUM%20Attendance.shortcut">Add Shortcut if missing ›</a>
+      <a class="back" href="/">Setup &amp; Downloads</a>
+    </div>
   </main>
   <script>
     (function () {
       var target = "shortcuts://run-shortcut?name=XMUM%20Attendance&input=text&text=home";
       var msg = document.getElementById("msg");
+      var stage = document.getElementById("icon-stage");
       var isStandalone = Boolean(window.navigator.standalone) ||
         (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches);
       function setReady() {
+        if (stage) stage.setAttribute("data-launching", "false");
         if (msg) msg.textContent = "Tap below to run check-in.";
       }
       if (isStandalone) {
+        if (stage) stage.setAttribute("data-launching", "true");
         setTimeout(function () {
           window.location.href = target;
         }, 120);

@@ -1118,11 +1118,16 @@ def run_cli(args: argparse.Namespace) -> int:
         sync_on = not args.no_ap_sync
         for r in outcome["results"]:
             title = " ".join(p for p in (r.get("courseCode"), r.get("courseName")) if p)
-            _safe_print(f"Signed in & verified: {title} ({r.get('roomName') or 'Campus'})")
-            try:
-                report_verified_room_ap(r.get("roomName") or "", get_current_wifi_info(), sync_enabled=sync_on)
-            except Exception:
-                pass
+            ok_row = bool(r.get("submitted") or r.get("verified") or ("submitted" not in r and "verified" not in r))
+            if ok_row:
+                _safe_print(f"Signed in & verified: {title} ({r.get('roomName') or 'Campus'})")
+                try:
+                    report_verified_room_ap(r.get("roomName") or "", get_current_wifi_info(), sync_enabled=sync_on)
+                except Exception:
+                    pass
+            else:
+                reason = r.get("message") or "Sign-in did not complete"
+                _safe_print(f"Not signed in: {title} ({reason})", err=True)
         return 0
 
     _safe_print(f"Attendance sign-in failed: {outcome.get('message') or 'Unknown error'}", err=True)
@@ -2185,6 +2190,16 @@ def run_gui(args: argparse.Namespace) -> int:
         except Exception:
             pass
 
+    current_screen = [""]
+
+    def _safe_after(fn: Callable[[], Any]) -> None:
+        if hud_closed[0]:
+            return
+        try:
+            root.after(0, lambda cb=fn: cb() if (not hud_closed[0] and root.winfo_exists()) else None)
+        except Exception:
+            pass
+
     def clear_content() -> None:
         for p in active_progress:
             p.stop()
@@ -2311,8 +2326,8 @@ def run_gui(args: argparse.Namespace) -> int:
             return
 
         def on_open(newly_opened: List[Dict[str, Any]], all_classes: List[Dict[str, Any]]) -> None:
-            if newly_opened and root.winfo_exists():
-                root.after(0, lambda c=newly_opened[0], a=all_classes: (restore_window(), show_open_alert(c, a)))
+            if newly_opened and not hud_closed[0]:
+                _safe_after(lambda c=newly_opened[0], a=all_classes: (restore_window(), show_open_alert(c, a)))
 
         w = AttendanceWatcher(u, p, on_open_classes=on_open, notify_fn=send_notification)
         watcher_ref[0] = w
@@ -2402,6 +2417,7 @@ def run_gui(args: argparse.Namespace) -> int:
         ).pack(side="right")
 
     def render_today_outcome(outcome_data: Dict[str, Any]) -> None:
+        current_screen[0] = "today"
         auth_error_user_ref[0] = ""
         clear_content()
         render_day_tabs("today")
@@ -2494,6 +2510,7 @@ def run_gui(args: argparse.Namespace) -> int:
             and last_today_result
             and last_today_result.get("fetched_day", last_today_result.get("date_iso")) == today_iso
         ):
+            active_req_id[0] += 1
             render_today_outcome(last_today_result)
             return
 
@@ -2506,6 +2523,8 @@ def run_gui(args: argparse.Namespace) -> int:
         target_iso = offset_date_iso(today_iso, delta)
 
         if not force_refresh and target_iso in schedule_cache:
+            active_req_id[0] += 1
+            current_screen[0] = "schedule"
             auth_error_user_ref[0] = ""
             cached = schedule_cache[target_iso]
             clear_content()
@@ -2526,6 +2545,7 @@ def run_gui(args: argparse.Namespace) -> int:
 
         active_req_id[0] += 1
         req_id = active_req_id[0]
+        current_screen[0] = "loading"
         clear_content()
         render_day_tabs(day_key)
         center = tk.Frame(card, bg=C["SURFACE"])
@@ -2574,20 +2594,21 @@ def run_gui(args: argparse.Namespace) -> int:
                             "classes": res["classes"],
                             "username": username,
                         })
-                root.after(0, lambda r_id=req_id: (
+                _safe_after(lambda r_id=req_id: (
                     show_schedule_date(day_key, force_refresh=False)
-                    if r_id == active_req_id[0] and root.winfo_exists() else None
+                    if r_id == active_req_id[0] else None
                 ))
             except AuthError as exc:
-                session_ref[0] = None
-                root.after(0, lambda r_id=req_id, ex=exc, u=username: (
+                if req_id == active_req_id[0]:
+                    session_ref[0] = None
+                _safe_after(lambda r_id=req_id, ex=exc, u=username: (
                     show_auth_error(ex, u)
-                    if r_id == active_req_id[0] and root.winfo_exists() else None
+                    if r_id == active_req_id[0] else None
                 ))
             except Exception as exc:
-                root.after(0, lambda r_id=req_id, e=str(exc): (
+                _safe_after(lambda r_id=req_id, e=str(exc): (
                     show_error_card("Schedule Error", e)
-                    if r_id == active_req_id[0] and root.winfo_exists() else None
+                    if r_id == active_req_id[0] else None
                 ))
 
         threading.Thread(target=worker, daemon=True).start()
@@ -2602,12 +2623,14 @@ def run_gui(args: argparse.Namespace) -> int:
         cas_code: str = "",
         target_setting_id: str = "",
     ) -> None:
+        current_screen[0] = "error"
         clear_content()
         render_day_tabs("today")
         clean_user = str(auth_user or "").strip().upper()
         clean_code = str(cas_code or "").strip().upper()
         auth_error_user_ref[0] = clean_user if is_auth_error else ""
         if is_auth_error:
+            schedule_cache.clear()
             last_today_result.clear()
 
         compact = ask_pin or is_auth_error
@@ -2788,6 +2811,7 @@ def run_gui(args: argparse.Namespace) -> int:
             tray_ref[0].set_status(f"OPEN: {code_lbl} ({room})", symbol="exclamationmark.circle.fill")
 
     def show_status_screen(pin_code: str = "", target_setting_id: str = "") -> None:
+        current_screen[0] = "loading"
         auth_error_user_ref[0] = ""
         active_req_id[0] += 1
         req_id = active_req_id[0]
@@ -2837,16 +2861,16 @@ def run_gui(args: argparse.Namespace) -> int:
                     session=session_ref[0],
                     semester_id=sem_ref[0],
                     target_setting_id=target_setting_id or None,
-                    is_cancelled=lambda r_id=req_id: (r_id != active_req_id[0]) or (not root.winfo_exists()),
-                    on_detail=lambda msg: root.after(0, lambda r_id=req_id, m=msg: (
-                        detail_var.set(m) if r_id == active_req_id[0] and root.winfo_exists() else None
+                    is_cancelled=lambda r_id=req_id: (r_id != active_req_id[0]) or bool(hud_closed[0]),
+                    on_detail=lambda msg: _safe_after(lambda r_id=req_id, m=msg: (
+                        detail_var.set(m) if r_id == active_req_id[0] else None
                     )),
-                    on_status=lambda msg: root.after(0, lambda r_id=req_id, m=msg: (
-                        status_var.set(m) if r_id == active_req_id[0] and root.winfo_exists() else None
+                    on_status=lambda msg: _safe_after(lambda r_id=req_id, m=msg: (
+                        status_var.set(m) if r_id == active_req_id[0] else None
                     )),
-                    on_retry=lambda n: root.after(0, lambda r_id=req_id, n=n: (
+                    on_retry=lambda n: _safe_after(lambda r_id=req_id, n=n: (
                         status_var.set(f"Waiting for network (retry {n})...")
-                        if r_id == active_req_id[0] and root.winfo_exists() else None
+                        if r_id == active_req_id[0] else None
                     )),
                 )
                 if outcome is None or req_id != active_req_id[0]:
@@ -2932,20 +2956,22 @@ def run_gui(args: argparse.Namespace) -> int:
                         if r_id == active_req_id[0] and root.winfo_exists() else None
                     ))
             except AuthError as exc:
-                session_ref[0] = None
-                root.after(0, lambda r_id=req_id, ex=exc, u=username: (
+                if req_id == active_req_id[0]:
+                    session_ref[0] = None
+                _safe_after(lambda r_id=req_id, ex=exc, u=username: (
                     show_auth_error(ex, u)
-                    if r_id == active_req_id[0] and root.winfo_exists() else None
+                    if r_id == active_req_id[0] else None
                 ))
             except Exception as exc:
-                session_ref[0] = None
+                if req_id == active_req_id[0]:
+                    session_ref[0] = None
                 err_msg = str(exc)
                 if wifi and not wifi.get("skipped") and not wifi.get("on_campus"):
                     reason = wifi.get("error") or "Wi-Fi not connected to Student / Student-5G"
                     err_msg = f"{reason}.\n\n{err_msg}"
-                root.after(0, lambda r_id=req_id, e=err_msg: (
+                _safe_after(lambda r_id=req_id, e=err_msg: (
                     show_error_card("Connection Error", e)
-                    if r_id == active_req_id[0] and root.winfo_exists() else None
+                    if r_id == active_req_id[0] else None
                 ))
 
         threading.Thread(target=worker, daemon=True).start()
@@ -2957,6 +2983,7 @@ def run_gui(args: argparse.Namespace) -> int:
         focus_password: bool = False,
         allow_back: bool = False,
     ) -> None:
+        current_screen[0] = "login"
         active_req_id[0] += 1
         auth_error_user_ref[0] = ""
         clear_content()
@@ -3046,7 +3073,19 @@ def run_gui(args: argparse.Namespace) -> int:
             ).pack(fill="x", pady=(sc(2), sc(6)))
 
             def use_saved(acct: str) -> None:
-                switch_saved_account(acct)
+                res = switch_saved_account(acct)
+                if isinstance(res, tuple) and len(res) == 2:
+                    ok_switch = bool(res[0] and res[1])
+                else:
+                    su, sp = load_credentials()
+                    ok_switch = bool(str(su or "").strip().upper() == acct.strip().upper() and sp)
+                if not ok_switch:
+                    ent_user.set_value(acct)
+                    ent_pass.set_value("")
+                    err_var.set("Saved credentials could not be unlocked — re-enter password.")
+                    subtitle_var.set(f"Re-enter the password for {acct} and click Save & Check In.")
+                    ent_pass.entry.focus_set()
+                    return
                 session_ref[0] = None
                 sem_ref[0] = None
                 schedule_cache.clear()
@@ -3123,15 +3162,26 @@ def run_gui(args: argparse.Namespace) -> int:
             ent_user.entry.focus_set()
 
     # Native macOS & Windows keyboard shortcuts (Apple Craft desktop ergonomics)
+    def _nav_shortcut_allowed() -> bool:
+        if current_screen[0] in ("login", "loading"):
+            return False
+        try:
+            focused = root.focus_get()
+            if isinstance(focused, (tk.Entry, tk.Text)):
+                return False
+        except Exception:
+            pass
+        return True
+
     try:
         mod = "Command" if sys.platform == "darwin" else "Control"
-        root.bind(f"<{mod}-r>", lambda _e: show_status_screen())
-        root.bind(f"<{mod}-1>", lambda _e: show_schedule_date("yesterday"))
-        root.bind(f"<{mod}-2>", lambda _e: show_schedule_date("today"))
-        root.bind(f"<{mod}-3>", lambda _e: show_schedule_date("tomorrow"))
+        root.bind(f"<{mod}-r>", lambda _e: show_status_screen() if _nav_shortcut_allowed() else None)
+        root.bind(f"<{mod}-1>", lambda _e: show_schedule_date("yesterday") if _nav_shortcut_allowed() else None)
+        root.bind(f"<{mod}-2>", lambda _e: show_schedule_date("today") if _nav_shortcut_allowed() else None)
+        root.bind(f"<{mod}-3>", lambda _e: show_schedule_date("tomorrow") if _nav_shortcut_allowed() else None)
         root.bind(f"<{mod}-w>", lambda _e: on_quit())
         if sys.platform == "darwin":
-            root.bind("<Command-comma>", lambda _e: request_switch_account())
+            root.bind("<Command-comma>", lambda _e: request_switch_account() if current_screen[0] != "login" else None)
             root.bind("<Command-q>", lambda _e: on_quit())
     except Exception:
         pass

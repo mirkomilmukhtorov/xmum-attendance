@@ -2100,6 +2100,8 @@ def ensure_campus_wifi(
             # SSID via CoreWLAN so power-cycling Wi-Fi never lets Auto-Join jump between Student and Student-5G.
             if pinned_ssid and force_refresh and (not forget_and_reauth) and has_creds and run_fn is _default_run:
                 e_pin = _run_mac_enterprise(forget_first=False)
+                if isinstance(e_pin, dict) and e_pin.get("auth_failed"):
+                    return dict(e_pin)
                 if isinstance(e_pin, dict) and e_pin.get("on_campus"):
                     out_pin = dict(e_pin)
                     out_pin.setdefault("switched", True)
@@ -2152,6 +2154,8 @@ def ensure_campus_wifi(
                 if was_on_campus_iface and not wrong_net:
                     if has_creds:
                         e_fb = _run_mac_enterprise(forget_first=forget_and_reauth)
+                        if isinstance(e_fb, dict) and e_fb.get("auth_failed"):
+                            return dict(e_fb)
                         if isinstance(e_fb, dict) and e_fb.get("on_campus"):
                             out_fb = dict(e_fb)
                             out_fb.setdefault("switched", True)
@@ -2175,6 +2179,8 @@ def ensure_campus_wifi(
                 connect_err = err.strip() or "Switch failed"
                 if has_creds and not forget_and_reauth:
                     e_fb = _run_mac_enterprise(forget_first=False)
+                    if isinstance(e_fb, dict) and e_fb.get("auth_failed"):
+                        return dict(e_fb)
                     if isinstance(e_fb, dict) and e_fb.get("on_campus"):
                         out_fb = dict(e_fb)
                         out_fb.setdefault("switched", True)
@@ -2443,6 +2449,8 @@ def ensure_campus_wifi(
         # Final fallback if existing saved profile timed out (e.g. missing/stale 802.1X credentials)
         if plat == "darwin" and has_creds and not forget_and_reauth:
             e_fb = _run_mac_enterprise(forget_first=False)
+            if isinstance(e_fb, dict) and e_fb.get("auth_failed"):
+                return dict(e_fb)
             if isinstance(e_fb, dict) and e_fb.get("on_campus"):
                 out_fb = dict(e_fb)
                 out_fb.setdefault("switched", True)

@@ -48,6 +48,8 @@ def run_macos_webview(args: Any) -> int:
 
     msg_void = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
     msg_none = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+    msg_ret_bool = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+    msg_ret_cstr = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
     msg_cstr = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p)(("objc_msgSend", objc))
     msg_obj = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
     msg_obj2 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
@@ -164,11 +166,48 @@ def run_macos_webview(args: Any) -> int:
         except Exception:
             pass
 
+    def apply_window_appearance_bg(win_obj: Any = None) -> None:
+        w = win_obj or window_ref[0]
+        if not w:
+            return
+        is_dark = False
+        try:
+            app_appearance = msg_void(nsapp, sel(b"effectiveAppearance"))
+            if app_appearance:
+                name_obj = msg_void(app_appearance, sel(b"name"))
+                if name_obj:
+                    raw_name = msg_ret_cstr(name_obj, sel(b"UTF8String"))
+                    if raw_name and b"Dark" in raw_name:
+                        is_dark = True
+        except Exception:
+            is_dark = False
+        if is_dark:
+            bg_c = msg_rgba(cls(b"NSColor"), sel(b"colorWithSRGBRed:green:blue:alpha:"), 0.0, 0.0, 0.0, 1.0)
+        else:
+            bg_c = msg_rgba(
+                cls(b"NSColor"),
+                sel(b"colorWithSRGBRed:green:blue:alpha:"),
+                0xF5 / 255.0,
+                0xF5 / 255.0,
+                0xF7 / 255.0,
+                1.0,
+            )
+        msg_obj(w, sel(b"setBackgroundColor:"), bg_c)
+
     def restore_window_main() -> None:
         w = window_ref[0]
         if w:
+            try:
+                if msg_ret_bool(w, sel(b"isMiniaturized")):
+                    msg_obj(w, sel(b"deminiaturize:"), None)
+            except Exception:
+                pass
+            apply_window_appearance_bg(w)
             msg_obj(w, sel(b"makeKeyAndOrderFront:"), None)
             msg_bool(nsapp, sel(b"activateIgnoringOtherApps:"), True)
+            ctrl = controller_ref[0]
+            if ctrl is not None:
+                ctrl.set_window_visible(True)
 
     def apply_tray_status_main(text: str, symbol: str) -> None:
         si = status_item_ref[0]
@@ -220,6 +259,31 @@ def run_macos_webview(args: Any) -> int:
     def _window_will_close(_self: Any, _cmd: Any, _notif: Any) -> None:
         stop_runloop()
 
+    def _window_did_miniaturize(_self: Any, _cmd: Any, _notif: Any) -> None:
+        ctrl = controller_ref[0]
+        if ctrl is not None:
+            ctrl.set_window_visible(False)
+
+    def _window_did_deminiaturize(_self: Any, _cmd: Any, _notif: Any) -> None:
+        apply_window_appearance_bg()
+        ctrl = controller_ref[0]
+        if ctrl is not None:
+            ctrl.set_window_visible(True)
+
+    def _window_did_become_key(_self: Any, _cmd: Any, _notif: Any) -> None:
+        apply_window_appearance_bg()
+
+    def _app_did_hide(_self: Any, _cmd: Any, _notif: Any) -> None:
+        ctrl = controller_ref[0]
+        if ctrl is not None:
+            ctrl.set_window_visible(False)
+
+    def _app_did_unhide(_self: Any, _cmd: Any, _notif: Any) -> None:
+        apply_window_appearance_bg()
+        ctrl = controller_ref[0]
+        if ctrl is not None:
+            ctrl.set_window_visible(True)
+
     def _app_will_terminate(_self: Any, _cmd: Any, _notif: Any) -> None:
         cleanup_once()
 
@@ -259,6 +323,11 @@ def run_macos_webview(args: Any) -> int:
     methods = [
         (b"drainQueue:", cb_v_obj(_drain_queue), b"v@:@"),
         (b"windowWillClose:", cb_v_obj(_window_will_close), b"v@:@"),
+        (b"windowDidMiniaturize:", cb_v_obj(_window_did_miniaturize), b"v@:@"),
+        (b"windowDidDeminiaturize:", cb_v_obj(_window_did_deminiaturize), b"v@:@"),
+        (b"windowDidBecomeKey:", cb_v_obj(_window_did_become_key), b"v@:@"),
+        (b"applicationDidHide:", cb_v_obj(_app_did_hide), b"v@:@"),
+        (b"applicationDidUnhide:", cb_v_obj(_app_did_unhide), b"v@:@"),
         (b"applicationWillTerminate:", cb_v_obj(_app_will_terminate), b"v@:@"),
         (b"applicationShouldTerminateAfterLastWindowClosed:", cb_b_obj(_app_should_terminate_after_last), b"B@:@"),
         (b"applicationShouldHandleReopen:hasVisibleWindows:", cb_b_obj_b(_app_reopen), b"B@:@B"),
@@ -380,18 +449,10 @@ def run_macos_webview(args: Any) -> int:
     refs.append(win)
     window_ref[0] = win
 
-    bg_color = msg_rgba(
-        cls(b"NSColor"),
-        sel(b"colorWithSRGBRed:green:blue:alpha:"),
-        0xF5 / 255.0,
-        0xF5 / 255.0,
-        0xF7 / 255.0,
-        1.0,
-    )
     msg_obj(win, sel(b"setTitle:"), nsstr("XMUM Attendance"))
     msg_bool(win, sel(b"setTitlebarAppearsTransparent:"), True)
     msg_long(win, sel(b"setTitleVisibility:"), 1)  # NSWindowTitleHidden
-    msg_obj(win, sel(b"setBackgroundColor:"), bg_color)
+    apply_window_appearance_bg(win)
     msg_bool(win, sel(b"setReleasedWhenClosed:"), False)
     msg_obj(win, sel(b"setDelegate:"), delegate)
     msg_none(win, sel(b"center"))

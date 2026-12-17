@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -24,6 +25,51 @@ DEFAULT_REGISTRY_URL = "https://xmum-ap.149-118-48-80.sslip.io"
 _ROOM_RE = re.compile(r"^[A-Z0-9#._/\- ]{2,40}$")
 _HEX_MAC_RE = re.compile(r"^[0-9a-f]{12}$")
 _FORBIDDEN_MACS = {"00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"}
+_WIN_BAND_RE = re.compile(r"^(?:(?:2\.4|5|6)\s*ghz|802\.11[a-z0-9/]+)$", re.I)
+_WIN_META_KEYS = frozenset({
+    "description",
+    "name",
+    "profile",
+    "guid",
+    "physical address",
+    "state",
+    "authentication",
+    "cipher",
+    "connection mode",
+    "hosted network status",
+    "network type",
+})
+_AP_CACHE_LOCK = threading.RLock()
+_INSTALL_STATE_LOCK = threading.RLock()
+
+
+def _is_campus_ssid_str(ssid: str) -> bool:
+    low = str(ssid or "").strip().lower()
+    return low in ("student", "student-5g", "student 5g") or low.startswith(("student-", "student "))
+
+
+def _atomic_write_json(target: Path, data: Any, *, platform: Optional[str] = None) -> Path:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, indent=2)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+        if (platform or sys.platform) != "win32":
+            try:
+                os.chmod(tmp_path, 0o600)
+            except Exception:
+                pass
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+    return target
 
 
 def get_registry_url(override: Optional[str] = None, env: Optional[Dict[str, str]] = None) -> str:
@@ -78,6 +124,7 @@ def parse_windows_wifi_interface(stdout: str) -> Dict[str, Any]:
     bssid = ""
     band = ""
     signal_pct: Optional[int] = None
+    band_explicit = False
 
     for line in str(stdout or "").splitlines():
         if ":" not in line:
@@ -91,21 +138,22 @@ def parse_windows_wifi_interface(stdout: str) -> Dict[str, Any]:
             bssid = normalize_bssid(v)
         elif k == "ssid" and not ssid:
             ssid = v
-        elif k == "band" and not band:
+        elif k == "band":
             band = v
-        elif k == "radio type" and not band:
+            band_explicit = True
+        elif k == "radio type" and not band_explicit:
             band = v
         elif k == "signal" and signal_pct is None:
             m = re.search(r"(\d+)\s*%", v)
             if m:
                 signal_pct = max(0, min(100, int(m.group(1))))
-        else:
+        elif k not in _WIN_META_KEYS:
             # Locale-agnostic fallback for non-English Windows netsh output (e.g. zh-CN)
             if signal_pct is None:
                 m_pct = re.fullmatch(r"(\d{1,3})\s*%", v)
                 if m_pct:
                     signal_pct = max(0, min(100, int(m_pct.group(1))))
-            if not band and ("ghz" in v.lower() or "802.11" in v.lower()):
+            if not band and _WIN_BAND_RE.match(v):
                 band = v
 
     return {
@@ -598,14 +646,8 @@ def save_local_ap_cache(
     platform: Optional[str] = None,
 ) -> Path:
     target = cache_path or default_ap_cache_path(platform=platform)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    if (platform or sys.platform) != "win32":
-        try:
-            os.chmod(target, 0o600)
-        except Exception:
-            pass
-    return target
+    with _AP_CACHE_LOCK:
+        return _atomic_write_json(target, data, platform=platform)
 
 
 def record_local_room_ap(
@@ -623,33 +665,34 @@ def record_local_room_ap(
     if not norm_room or not norm_bssid:
         return False
 
-    cache = load_local_ap_cache(cache_path=cache_path, platform=platform)
-    entries = cache.setdefault(norm_room, [])
-    for entry in entries:
-        if normalize_bssid(entry.get("bssid")) == norm_bssid:
-            if ssid:
-                entry["ssid"] = ssid
-            if band:
-                entry["band"] = band
-            if signal_pct is not None:
-                prev = entry.get("maxSignalPct")
-                entry["maxSignalPct"] = max(prev, signal_pct) if isinstance(prev, int) else signal_pct
-            entry["seenCount"] = int(entry.get("seenCount") or 1) + 1
-            save_local_ap_cache(cache, cache_path=cache_path, platform=platform)
-            return True
+    with _AP_CACHE_LOCK:
+        cache = load_local_ap_cache(cache_path=cache_path, platform=platform)
+        entries = cache.setdefault(norm_room, [])
+        for entry in entries:
+            if normalize_bssid(entry.get("bssid")) == norm_bssid:
+                if ssid:
+                    entry["ssid"] = ssid
+                if band:
+                    entry["band"] = band
+                if signal_pct is not None:
+                    prev = entry.get("maxSignalPct")
+                    entry["maxSignalPct"] = max(prev, signal_pct) if isinstance(prev, int) else signal_pct
+                entry["seenCount"] = int(entry.get("seenCount") or 1) + 1
+                save_local_ap_cache(cache, cache_path=cache_path, platform=platform)
+                return True
 
-    entries.append(
-        {
-            "roomName": norm_room,
-            "bssid": norm_bssid,
-            "ssid": ssid,
-            "band": band,
-            "maxSignalPct": signal_pct,
-            "seenCount": 1,
-        }
-    )
-    save_local_ap_cache(cache, cache_path=cache_path, platform=platform)
-    return True
+        entries.append(
+            {
+                "roomName": norm_room,
+                "bssid": norm_bssid,
+                "ssid": ssid,
+                "band": band,
+                "maxSignalPct": signal_pct,
+                "seenCount": 1,
+            }
+        )
+        save_local_ap_cache(cache, cache_path=cache_path, platform=platform)
+        return True
 
 
 def _default_http_get(url: str, timeout: float) -> tuple[int, bytes]:
@@ -734,6 +777,8 @@ def report_verified_room_ap(
         return {"recorded_local": False, "synced": False, "reason": "weak_signal"}
 
     ssid = str(wifi_info.get("ssid") or "").strip()
+    if ssid and not _is_campus_ssid_str(ssid):
+        return {"recorded_local": False, "synced": False, "reason": "off_campus_ssid"}
     band = str(wifi_info.get("band") or "").strip()
     record_local_room_ap(
         norm_room,
@@ -847,20 +892,30 @@ def _remote_room_for_bssid(
     if hit and now - hit[0] < ttl:
         return hit[1]
     room = ""
+    succeeded = False
     try:
         url = f"{get_registry_url(registry_url)}/api/v1/lookup?bssid={urllib.parse.quote(mac, safe='')}"
         res = (fetch_fn or _default_http_get)(url, 3.5)
         if isinstance(res, tuple):
             status, raw = res
-            data = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)) if int(status) == 200 else {}
+            if int(status) == 200:
+                data = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw))
+                succeeded = True
+            else:
+                data = {}
+        elif isinstance(res, dict):
+            data = res
+            succeeded = True
         else:
-            data = res if isinstance(res, dict) else {}
+            data = {}
         matches = data.get("matches") or []
         if matches:
             room = str(matches[0].get("roomName") or "")
     except Exception:
         room = ""
-    _REMOTE_ROOM_CACHE[mac] = (now, room)
+        succeeded = False
+    if succeeded:
+        _REMOTE_ROOM_CACHE[mac] = (now, room)
     return room
 
 
@@ -884,34 +939,38 @@ def get_known_room_bssids(
 
     if sync_enabled and (force_remote or not entries):
         remote_aps = fetch_room_aps(norm_room, registry_url=registry_url, fetch_fn=fetch_fn)
-        cache_dirty = False
-        existing_by_mac = {
-            normalize_bssid(e.get("bssid")): e
-            for e in entries
-            if normalize_bssid(e.get("bssid"))
-        }
-        for item in remote_aps:
-            mac = normalize_bssid(item.get("bssid"))
-            if not mac:
-                continue
-            if mac not in existing_by_mac:
-                new_entry = {
-                    "roomName": norm_room,
-                    "bssid": mac,
-                    "ssid": str(item.get("ssid") or "").strip(),
-                    "band": str(item.get("band") or "").strip(),
-                    "maxSignalPct": item.get("maxSignalPct"),
-                    "seenCount": int(item.get("seenCount") or 1),
+        if remote_aps:
+            with _AP_CACHE_LOCK:
+                fresh_cache = load_local_ap_cache(cache_path=cache_path, platform=platform)
+                entries = list(fresh_cache.get(norm_room, []))
+                cache_dirty = False
+                existing_by_mac = {
+                    normalize_bssid(e.get("bssid")): e
+                    for e in entries
+                    if normalize_bssid(e.get("bssid"))
                 }
-                entries.append(new_entry)
-                existing_by_mac[mac] = new_entry
-                cache_dirty = True
-        if cache_dirty:
-            local_cache[norm_room] = entries
-            try:
-                save_local_ap_cache(local_cache, cache_path=cache_path, platform=platform)
-            except Exception:
-                pass
+                for item in remote_aps:
+                    mac = normalize_bssid(item.get("bssid"))
+                    if not mac:
+                        continue
+                    if mac not in existing_by_mac:
+                        new_entry = {
+                            "roomName": norm_room,
+                            "bssid": mac,
+                            "ssid": str(item.get("ssid") or "").strip(),
+                            "band": str(item.get("band") or "").strip(),
+                            "maxSignalPct": item.get("maxSignalPct"),
+                            "seenCount": int(item.get("seenCount") or 1),
+                        }
+                        entries.append(new_entry)
+                        existing_by_mac[mac] = new_entry
+                        cache_dirty = True
+                if cache_dirty:
+                    fresh_cache[norm_room] = entries
+                    try:
+                        save_local_ap_cache(fresh_cache, cache_path=cache_path, platform=platform)
+                    except Exception:
+                        pass
 
     return _sort_room_ap_entries(entries)
 
@@ -975,38 +1034,42 @@ def check_room_ap_match(
 
     if sync_enabled and norm_room:
         remote_aps = fetch_room_aps(norm_room, registry_url=registry_url, fetch_fn=fetch_fn)
-        cache_dirty = False
-        entries = local_cache.setdefault(norm_room, [])
-        existing_by_mac = {
-            normalize_bssid(e.get("bssid")): e
-            for e in entries
-            if normalize_bssid(e.get("bssid"))
-        }
-        for item in remote_aps:
-            mac = normalize_bssid(item.get("bssid"))
-            if not mac:
-                continue
-            known.add(mac)
-            blk = bssid_physical_ap_base(mac)
-            if blk:
-                known_blocks.add(blk)
-            if mac not in existing_by_mac:
-                new_entry = {
-                    "roomName": norm_room,
-                    "bssid": mac,
-                    "ssid": str(item.get("ssid") or "").strip(),
-                    "band": str(item.get("band") or "").strip(),
-                    "maxSignalPct": item.get("maxSignalPct"),
-                    "seenCount": int(item.get("seenCount") or 1),
+        if remote_aps:
+            with _AP_CACHE_LOCK:
+                fresh_cache = load_local_ap_cache(cache_path=cache_path, platform=platform)
+                cache_dirty = False
+                entries = fresh_cache.setdefault(norm_room, [])
+                existing_by_mac = {
+                    normalize_bssid(e.get("bssid")): e
+                    for e in entries
+                    if normalize_bssid(e.get("bssid"))
                 }
-                entries.append(new_entry)
-                existing_by_mac[mac] = new_entry
-                cache_dirty = True
-        if cache_dirty:
-            try:
-                save_local_ap_cache(local_cache, cache_path=cache_path, platform=platform)
-            except Exception:
-                pass
+                for item in remote_aps:
+                    mac = normalize_bssid(item.get("bssid"))
+                    if not mac:
+                        continue
+                    known.add(mac)
+                    blk = bssid_physical_ap_base(mac)
+                    if blk:
+                        known_blocks.add(blk)
+                    if mac not in existing_by_mac:
+                        new_entry = {
+                            "roomName": norm_room,
+                            "bssid": mac,
+                            "ssid": str(item.get("ssid") or "").strip(),
+                            "band": str(item.get("band") or "").strip(),
+                            "maxSignalPct": item.get("maxSignalPct"),
+                            "seenCount": int(item.get("seenCount") or 1),
+                        }
+                        entries.append(new_entry)
+                        existing_by_mac[mac] = new_entry
+                        cache_dirty = True
+                if cache_dirty:
+                    try:
+                        save_local_ap_cache(fresh_cache, cache_path=cache_path, platform=platform)
+                    except Exception:
+                        pass
+                local_cache = fresh_cache
 
     known_sorted = _sort_room_ap_entries(local_cache.get(norm_room, []))
     if not known:
@@ -1213,14 +1276,8 @@ def _save_install_state(
     platform: Optional[str] = None,
 ) -> Path:
     target = state_path or default_install_state_path(platform=platform)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    if (platform or sys.platform) != "win32":
-        try:
-            os.chmod(target, 0o600)
-        except Exception:
-            pass
-    return target
+    with _INSTALL_STATE_LOCK:
+        return _atomic_write_json(target, data, platform=platform)
 
 
 def get_or_create_install_id(
@@ -1229,17 +1286,18 @@ def get_or_create_install_id(
     platform: Optional[str] = None,
 ) -> str:
     """Return a persistent random anonymous UUID for this installation (never linked to Student ID)."""
-    state = _load_install_state(state_path=state_path, platform=platform)
-    existing = str(state.get("installId") or "").strip().lower()
-    if re.match(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", existing):
-        return existing
-    new_id = str(uuid.uuid4())
-    state["installId"] = new_id
-    try:
-        _save_install_state(state, state_path=state_path, platform=platform)
-    except Exception:
-        pass
-    return new_id
+    with _INSTALL_STATE_LOCK:
+        state = _load_install_state(state_path=state_path, platform=platform)
+        existing = str(state.get("installId") or "").strip().lower()
+        if re.match(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", existing):
+            return existing
+        new_id = str(uuid.uuid4())
+        state["installId"] = new_id
+        try:
+            _save_install_state(state, state_path=state_path, platform=platform)
+        except Exception:
+            pass
+        return new_id
 
 
 def _platform_label(platform: Optional[str] = None) -> str:

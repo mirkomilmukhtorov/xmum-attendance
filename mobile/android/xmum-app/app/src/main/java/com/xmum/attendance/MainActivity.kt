@@ -7,6 +7,8 @@ import android.appwidget.AppWidgetManager
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -15,7 +17,11 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.InputType
+import android.text.SpannableStringBuilder
+import android.text.Spanned
 import android.text.TextUtils
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -23,6 +29,8 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.animation.PathInterpolator
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -66,6 +74,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var segContainer: FrameLayout
     private lateinit var segThumb: View
     private val segTabs = ArrayList<TextView>()
+    private var segThumbAnimator: ObjectAnimator? = null
+    private lateinit var mainScroll: ScrollView
     private lateinit var cardShell: LinearLayout
     private lateinit var cardContainer: LinearLayout
     private lateinit var footerContainer: LinearLayout
@@ -102,30 +112,137 @@ class MainActivity : AppCompatActivity() {
     private var loginPrevDayOffset: Long = 0L
     private lateinit var backCallback: OnBackPressedCallback
 
-    private val cBg = Color.parseColor("#F5F5F7")
-    private val cSurface = Color.parseColor("#FFFFFF")
-    private val cPlatter = Color.parseColor("#ECECF0")
-    private val cBorder = Color.parseColor("#E5E5EA")
-    private val cInputBorder = Color.parseColor("#D2D2D7")
-    private val cDivider = Color.parseColor("#EBEBF0")
-    private val cPrimary = Color.parseColor("#0F5C3A")
-    private val cSecBg = Color.parseColor("#ECECF0")
-    private val cText = Color.parseColor("#1D1D1F")
-    private val cMuted = Color.parseColor("#5A5A5F")
-    private val cSubtle = Color.parseColor("#6E6E73")
-    private val cSuccessBg = Color.parseColor("#E8F5EE")
-    private val cSuccessBorder = Color.parseColor("#C3E4D1")
-    private val cSuccessFg = Color.parseColor("#0F5C3A")
-    private val cDotOnline = Color.parseColor("#16A34A")
-    private val cWarnBg = Color.parseColor("#FEF4E5")
-    private val cWarnFg = Color.parseColor("#9A5700")
-    private val cDangerBg = Color.parseColor("#FDECEC")
-    private val cDangerBorder = Color.parseColor("#F5BFBF")
-    private val cDangerFg = Color.parseColor("#B91C1C")
-    private val cInfoBg = Color.parseColor("#EAF3FF")
-    private val cInfoFg = Color.parseColor("#0057B8")
-    private val cNeutralBg = Color.parseColor("#F2F2F5")
-    private val cNeutralFg = Color.parseColor("#5A5A5F")
+    private var isDarkMode = false
+    private var cBg = Color.parseColor("#F5F5F7")
+    private var cSurface = Color.parseColor("#FFFFFF")
+    private var cPlatter = Color.parseColor("#ECECF0")
+    private var cThumbBg = Color.parseColor("#FFFFFF")
+    private var cThumbBorder = Color.parseColor("#DFDFE5")
+    private var cBorder = Color.parseColor("#E5E5EA")
+    private var cInputBorder = Color.parseColor("#8E8E93")
+    private var cDivider = Color.parseColor("#EBEBF0")
+    private var cPrimary = Color.parseColor("#0F5C3A")
+    private var cAccentText = Color.parseColor("#0F5C3A")
+    private var cSecBg = Color.parseColor("#ECECF0")
+    private var cText = Color.parseColor("#1D1D1F")
+    private var cMuted = Color.parseColor("#5A5A5F")
+    private var cSubtle = Color.parseColor("#6E6E73")
+    private var cSuccessBg = Color.parseColor("#E8F5EE")
+    private var cSuccessBorder = Color.parseColor("#C3E4D1")
+    private var cSuccessFg = Color.parseColor("#0F5C3A")
+    private var cDotOnline = Color.parseColor("#16A34A")
+    private var cWarnBg = Color.parseColor("#FEF4E5")
+    private var cWarnFg = Color.parseColor("#945200")
+    private var cWarnFill = Color.parseColor("#D97706")
+    private var cDangerBg = Color.parseColor("#FDECEC")
+    private var cDangerBorder = Color.parseColor("#F5BFBF")
+    private var cDangerFg = Color.parseColor("#B91C1C")
+    private var cInfoBg = Color.parseColor("#EAF3FF")
+    private var cInfoBorder = Color.parseColor("#C6DDFB")
+    private var cInfoFg = Color.parseColor("#0057B8")
+    private var cNeutralBg = Color.parseColor("#F2F2F5")
+    private var cNeutralFg = Color.parseColor("#5A5A5F")
+    private var cTrackBg = Color.parseColor("#CFE6D8")
+    private var cTickColor = Color.parseColor("#551D1D1F")
+
+    private fun applyThemePalette() {
+        isDarkMode = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        if (isDarkMode) {
+            cBg = Color.parseColor("#000000")
+            cSurface = Color.parseColor("#1C1C1E")
+            cPlatter = Color.parseColor("#2C2C2E")
+            cThumbBg = Color.parseColor("#3A3A3C")
+            cThumbBorder = Color.parseColor("#48484A")
+            cBorder = Color.parseColor("#38383A")
+            cInputBorder = Color.parseColor("#636366")
+            cDivider = Color.parseColor("#2C2C2E")
+            cPrimary = Color.parseColor("#15803D")
+            cAccentText = Color.parseColor("#34D399")
+            cSecBg = Color.parseColor("#2C2C2E")
+            cText = Color.parseColor("#F5F5F7")
+            cMuted = Color.parseColor("#A1A1A6")
+            cSubtle = Color.parseColor("#98989D")
+            cSuccessBg = Color.parseColor("#0F291C")
+            cSuccessBorder = Color.parseColor("#1E5638")
+            cSuccessFg = Color.parseColor("#34D399")
+            cDotOnline = Color.parseColor("#34D399")
+            cWarnBg = Color.parseColor("#2B1E08")
+            cWarnFg = Color.parseColor("#FBBF24")
+            cWarnFill = Color.parseColor("#F59E0B")
+            cDangerBg = Color.parseColor("#2D1215")
+            cDangerBorder = Color.parseColor("#6E242A")
+            cDangerFg = Color.parseColor("#F87171")
+            cInfoBg = Color.parseColor("#0D223D")
+            cInfoBorder = Color.parseColor("#1D4A80")
+            cInfoFg = Color.parseColor("#60A5FA")
+            cNeutralBg = Color.parseColor("#2C2C2E")
+            cNeutralFg = Color.parseColor("#B4B4BA")
+            cTrackBg = Color.parseColor("#24382C")
+            cTickColor = Color.parseColor("#77F5F5F7")
+        } else {
+            cBg = Color.parseColor("#F5F5F7")
+            cSurface = Color.parseColor("#FFFFFF")
+            cPlatter = Color.parseColor("#ECECF0")
+            cThumbBg = Color.parseColor("#FFFFFF")
+            cThumbBorder = Color.parseColor("#DFDFE5")
+            cBorder = Color.parseColor("#E5E5EA")
+            cInputBorder = Color.parseColor("#8E8E93")
+            cDivider = Color.parseColor("#EBEBF0")
+            cPrimary = Color.parseColor("#0F5C3A")
+            cAccentText = Color.parseColor("#0F5C3A")
+            cSecBg = Color.parseColor("#ECECF0")
+            cText = Color.parseColor("#1D1D1F")
+            cMuted = Color.parseColor("#5A5A5F")
+            cSubtle = Color.parseColor("#6E6E73")
+            cSuccessBg = Color.parseColor("#E8F5EE")
+            cSuccessBorder = Color.parseColor("#C3E4D1")
+            cSuccessFg = Color.parseColor("#0F5C3A")
+            cDotOnline = Color.parseColor("#16A34A")
+            cWarnBg = Color.parseColor("#FEF4E5")
+            cWarnFg = Color.parseColor("#945200")
+            cWarnFill = Color.parseColor("#D97706")
+            cDangerBg = Color.parseColor("#FDECEC")
+            cDangerBorder = Color.parseColor("#F5BFBF")
+            cDangerFg = Color.parseColor("#B91C1C")
+            cInfoBg = Color.parseColor("#EAF3FF")
+            cInfoBorder = Color.parseColor("#C6DDFB")
+            cInfoFg = Color.parseColor("#0057B8")
+            cNeutralBg = Color.parseColor("#F2F2F5")
+            cNeutralFg = Color.parseColor("#5A5A5F")
+            cTrackBg = Color.parseColor("#CFE6D8")
+            cTickColor = Color.parseColor("#551D1D1F")
+        }
+    }
+
+    private fun performOutcomeHaptic(success: Boolean) {
+        val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (success) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.REJECT
+        } else {
+            if (success) HapticFeedbackConstants.KEYBOARD_TAP else HapticFeedbackConstants.LONG_PRESS
+        }
+        window.decorView.performHapticFeedback(code)
+    }
+
+    private fun makeIconButton(iconRes: Int, description: String, onClick: () -> Unit): FrameLayout {
+        return FrameLayout(this).apply {
+            contentDescription = description
+            isClickable = true
+            isFocusable = true
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            val disc = FrameLayout(this@MainActivity).apply {
+                background = roundedBg(cPlatter, 999)
+                layoutParams = FrameLayout.LayoutParams(dp(34), dp(34), Gravity.CENTER)
+                addView(ImageView(this@MainActivity).apply {
+                    setImageResource(iconRes)
+                    setColorFilter(cMuted)
+                    layoutParams = FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER)
+                })
+            }
+            addView(disc)
+            attachApplePressScale(this)
+            setOnClickListener { onClick() }
+        }
+    }
 
     private fun dp(v: Int): Int = TypedValue.applyDimension(
         TypedValue.COMPLEX_UNIT_DIP,
@@ -152,6 +269,7 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("ClickableViewAccessibility")
     private fun attachApplePressScale(view: View) {
         view.setOnTouchListener { v, event ->
+            if (!v.isEnabled) return@setOnTouchListener false
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
@@ -183,18 +301,21 @@ class MainActivity : AppCompatActivity() {
 
     private fun currentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.9.15"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.9.16"
         } catch (_: Exception) {
-            "1.9.15"
+            "1.9.16"
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        applyThemePalette()
         reducedMotion = readReducedMotion()
+        window.statusBarColor = cBg
+        window.navigationBarColor = cBg
         WindowInsetsControllerCompat(window, window.decorView).apply {
-            isAppearanceLightStatusBars = true
-            isAppearanceLightNavigationBars = true
+            isAppearanceLightStatusBars = !isDarkMode
+            isAppearanceLightNavigationBars = !isDarkMode
         }
 
         credStore = CredentialStore(this)
@@ -256,6 +377,7 @@ class MainActivity : AppCompatActivity() {
         }
         headerMeta = TextView(this).apply {
             text = "v${currentVersionName()}"
+            fontFeatureSettings = "tnum"
             setTextColor(cSubtle)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             maxLines = 1
@@ -291,7 +413,7 @@ class MainActivity : AppCompatActivity() {
         header.addView(wifiChipWrap)
         root.addView(header)
 
-        val scroll = ScrollView(this).apply {
+        mainScroll = ScrollView(this).apply {
             isFillViewport = true
             overScrollMode = View.OVER_SCROLL_ALWAYS
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
@@ -307,12 +429,12 @@ class MainActivity : AppCompatActivity() {
         }
         body.addView(updateBannerSlot)
 
-        // Elevated Apple White Sheet containing concentric Segmented Control + Schedule Content
+        // Elevated Apple Sheet with concentric 24dp shell wrapping 12dp inner cards
         cardShell = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundedBg(cSurface, 20, cBorder, 1)
-            elevation = dp(2).toFloat()
-            setPadding(dp(16), dp(14), dp(16), dp(16))
+            background = roundedBg(cSurface, 24, cBorder, 1)
+            elevation = if (isDarkMode) 0f else dp(2).toFloat()
+            setPadding(dp(14), dp(14), dp(14), dp(16))
         }
 
         segContainer = buildAppleSegmentedControl()
@@ -344,8 +466,8 @@ class MainActivity : AppCompatActivity() {
         }
         body.addView(widgetPromptSlot)
 
-        scroll.addView(body)
-        root.addView(scroll)
+        mainScroll.addView(body)
+        root.addView(mainScroll)
         setContentView(root)
         ViewCompat.requestApplyInsets(root)
 
@@ -381,16 +503,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun buildAppleSegmentedControl(): FrameLayout {
         val platter = FrameLayout(this).apply {
-            background = roundedBg(cPlatter, 22)
+            background = roundedBg(cPlatter, 24)
             setPadding(dp(4), dp(4), dp(4), dp(4))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(44)
+                dp(48)
             ).apply { bottomMargin = dp(14) }
         }
 
         segThumb = View(this).apply {
-            background = roundedBg(cSurface, 18, Color.parseColor("#DFDFE5"), 1)
+            background = roundedBg(cThumbBg, 20, cThumbBorder, 1)
             elevation = dp(1).toFloat()
             layoutParams = FrameLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT)
         }
@@ -398,7 +520,7 @@ class MainActivity : AppCompatActivity() {
 
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            // Must sit above segThumb (elevation 1dp) so Android Z-order never draws the white pill over the selected tab text.
+            // Must sit above segThumb (elevation 1dp) so Android Z-order never draws the pill over the selected tab text.
             elevation = dp(2).toFloat()
             outlineProvider = null
             layoutParams = FrameLayout.LayoutParams(
@@ -409,9 +531,11 @@ class MainActivity : AppCompatActivity() {
 
         val items = listOf("yesterday" to "Yesterday", "today" to "Today", "tomorrow" to "Tomorrow", "stats" to "Stats")
         segTabs.clear()
-        items.forEachIndexed { idx, (key, label) ->
+        items.forEachIndexed { _, (key, label) ->
             val tab = TextView(this).apply {
                 text = label
+                contentDescription = "$label tab"
+                isSelected = key == activeDayKey
                 gravity = Gravity.CENTER
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
@@ -421,8 +545,8 @@ class MainActivity : AppCompatActivity() {
                 setTextColor(if (key == activeDayKey) cText else cMuted)
                 setTypeface(null, if (key == activeDayKey) Typeface.BOLD else Typeface.NORMAL)
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+                attachApplePressScale(this)
                 setOnClickListener {
-                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                     if (key == "stats") {
                         loadStatsTab(forceRefresh = false)
                     } else {
@@ -461,6 +585,7 @@ class MainActivity : AppCompatActivity() {
         val targetIdx = keys.indexOf(key)
         segTabs.forEachIndexed { i, tv ->
             val selected = targetIdx >= 0 && i == targetIdx
+            tv.isSelected = selected
             tv.setTextColor(if (selected) cText else cMuted)
             tv.setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
         }
@@ -478,6 +603,9 @@ class MainActivity : AppCompatActivity() {
             lp.width = tabW
             segThumb.layoutParams = lp
         }
+        segThumbAnimator?.cancel()
+        segThumbAnimator = null
+        segThumb.animate().cancel()
         if (targetIdx < 0) {
             if (!animate || reducedMotion) {
                 segThumb.alpha = 0f
@@ -492,7 +620,7 @@ class MainActivity : AppCompatActivity() {
             segThumb.translationX = targetX
         } else {
             segThumb.animate().alpha(1f).setDuration(160L).setInterpolator(appleEaseOut).start()
-            ObjectAnimator.ofFloat(segThumb, View.TRANSLATION_X, segThumb.translationX, targetX).apply {
+            segThumbAnimator = ObjectAnimator.ofFloat(segThumb, View.TRANSLATION_X, segThumb.translationX, targetX).apply {
                 duration = 280L
                 interpolator = appleEaseOut
                 start()
@@ -516,6 +644,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        reducedMotion = readReducedMotion()
         refreshWifiChipAsync()
         val apk = pendingInstallApk
         if (!updateBannerDismissed && apk != null && apk.isFile && packageManager.canRequestPackageInstalls()) {
@@ -600,7 +729,7 @@ class MainActivity : AppCompatActivity() {
             onCampus -> {
                 wifiDotView.background = roundedBg(cDotOnline, 999)
                 wifiChipText.text = ssid
-                wifiChipText.setTextColor(cPrimary)
+                wifiChipText.setTextColor(cAccentText)
                 wifiChipWrap.background = roundedBg(cSurface, 999, cSuccessBorder, 1)
             }
             ssid.isNotEmpty() -> {
@@ -715,17 +844,19 @@ class MainActivity : AppCompatActivity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             setTypeface(null, Typeface.BOLD)
             maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
         val noteTv = TextView(this).apply {
             text = "Login stays saved"
             setTextColor(cMuted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
         }
         copyCol.addView(titleTv)
         copyCol.addView(noteTv)
 
-        val pctPill = makePill("0%", Color.WHITE, cSuccessFg).apply {
+        val pctPill = makePill("0%", cSurface, cSuccessFg).apply {
             visibility = View.GONE
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(dp(10), dp(4), dp(10), dp(4))
@@ -733,9 +864,12 @@ class MainActivity : AppCompatActivity() {
 
         val laterTv = TextView(this).apply {
             text = "Later"
+            gravity = Gravity.CENTER
+            minHeight = dp(44)
             setTextColor(cMuted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setPadding(dp(10), dp(8), dp(10), dp(8))
+            attachApplePressScale(this)
             setOnClickListener {
                 if (updateInProgress) return@setOnClickListener
                 updateBannerDismissed = true
@@ -761,8 +895,10 @@ class MainActivity : AppCompatActivity() {
             progress = 0
             isIndeterminate = false
             visibility = View.GONE
-            progressTintList = android.content.res.ColorStateList.valueOf(cPrimary)
-            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#CFE6D8"))
+            progressDrawable = ContextCompat.getDrawable(this@MainActivity, R.drawable.update_progress_pill)
+            progressTintList = ColorStateList.valueOf(cAccentText)
+            progressBackgroundTintList = ColorStateList.valueOf(cTrackBg)
+            indeterminateTintList = ColorStateList.valueOf(cAccentText)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 dp(6)
@@ -946,7 +1082,7 @@ class MainActivity : AppCompatActivity() {
         }.apply {
             setPadding(dp(14), 0, dp(14), 0)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40))
         }
 
         topRow.addView(copyCol)
@@ -1049,18 +1185,20 @@ class MainActivity : AppCompatActivity() {
     private fun renderFooter() {
         footerContainer.removeAllViews()
         val checkBtn = makeButton("Check in", primary = true) { runCheckinFlow() }.apply {
+            isEnabled = !checkinInFlight
+            alpha = if (checkinInFlight) 0.55f else 1f
             setPadding(dp(10), 0, dp(10), 0)
-            layoutParams = LinearLayout.LayoutParams(0, dp(46), 1.2f).apply { marginEnd = dp(8) }
+            layoutParams = LinearLayout.LayoutParams(0, dp(48), 1.2f).apply { marginEnd = dp(8) }
         }
         val portalBtn = makeButton("Portal", primary = false) { openPortalInBrowser() }.apply {
             setPadding(dp(10), 0, dp(10), 0)
-            layoutParams = LinearLayout.LayoutParams(0, dp(46), 0.9f).apply { marginEnd = dp(8) }
+            layoutParams = LinearLayout.LayoutParams(0, dp(48), 0.9f).apply { marginEnd = dp(8) }
         }
         val switchBtn = makeButton("Account", primary = false) {
             showLoginScreen(allowBack = true, chooserMode = true)
         }.apply {
             setPadding(dp(10), 0, dp(10), 0)
-            layoutParams = LinearLayout.LayoutParams(0, dp(46), 0.95f)
+            layoutParams = LinearLayout.LayoutParams(0, dp(48), 0.95f)
         }
         footerContainer.addView(checkBtn)
         footerContainer.addView(portalBtn)
@@ -1103,7 +1241,7 @@ class MainActivity : AppCompatActivity() {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = roundedBg(cInfoBg, 16, Color.parseColor("#C6DDFB"), 1)
+            background = roundedBg(cInfoBg, 16, cInfoBorder, 1)
             setPadding(dp(14), dp(10), dp(12), dp(10))
         }
         val copy = LinearLayout(this).apply {
@@ -1117,17 +1255,24 @@ class MainActivity : AppCompatActivity() {
             setTextColor(cInfoFg)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTypeface(null, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         })
         copy.addView(TextView(this).apply {
             text = "Add the XMUM Attendance widget"
             setTextColor(cMuted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         })
         val hideTv = TextView(this).apply {
             text = "Hide"
+            gravity = Gravity.CENTER
+            minHeight = dp(44)
             setTextColor(cMuted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            attachApplePressScale(this)
             setOnClickListener {
                 pref.edit().putBoolean("hide_widget_prompt", true).apply()
                 widgetPromptSlot.removeAllViews()
@@ -1142,7 +1287,7 @@ class MainActivity : AppCompatActivity() {
         }.apply {
             setPadding(dp(12), 0, dp(12), 0)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40))
         }
         row.addView(copy)
         row.addView(hideTv)
@@ -1237,10 +1382,12 @@ class MainActivity : AppCompatActivity() {
             }
             val backBtn = TextView(this).apply {
                 text = "‹ Back"
-                setTextColor(cPrimary)
+                gravity = Gravity.CENTER
+                minHeight = dp(40)
+                setTextColor(cAccentText)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                 setTypeface(null, Typeface.BOLD)
-                setPadding(dp(8), dp(6), dp(12), dp(6))
+                setPadding(dp(12), dp(6), dp(14), dp(6))
                 background = roundedBg(cSuccessBg, 999)
                 attachApplePressScale(this)
                 setOnClickListener { restoreFromLoginScreen() }
@@ -1284,11 +1431,15 @@ class MainActivity : AppCompatActivity() {
         }
         var addAccountBtn: Button? = null
 
+        lateinit var saveBtn: Button
         val userInput = EditText(this).apply {
             hint = "CST2309001"
             setHintTextColor(cSubtle)
             setText(cleanPrefill)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
+            isSingleLine = true
+            typeface = Typeface.DEFAULT
+            imeOptions = EditorInfo.IME_ACTION_NEXT
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             background = roundedBg(cSurface, 12, cInputBorder, 1)
             setPadding(dp(14), dp(12), dp(14), dp(12))
             setTextColor(cText)
@@ -1298,14 +1449,14 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(12) }
             setOnFocusChangeListener { v, hasFocus ->
-                v.background = roundedBg(cSurface, 12, if (hasFocus) cPrimary else cInputBorder, if (hasFocus) 2 else 1)
+                v.background = roundedBg(cSurface, 12, if (hasFocus) cAccentText else cInputBorder, if (hasFocus) 2 else 1)
             }
         }
         val passWrap = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = roundedBg(cSurface, 12, cInputBorder, 1)
-            setPadding(dp(14), dp(2), dp(12), dp(2))
+            setPadding(dp(14), dp(2), dp(8), dp(2))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1315,6 +1466,9 @@ class MainActivity : AppCompatActivity() {
         val passInput = EditText(this).apply {
             hint = "Enter password"
             setHintTextColor(cSubtle)
+            isSingleLine = true
+            typeface = Typeface.DEFAULT
+            imeOptions = EditorInfo.IME_ACTION_DONE
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             background = null
             setPadding(0, dp(10), dp(8), dp(10))
@@ -1322,15 +1476,35 @@ class MainActivity : AppCompatActivity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             setOnFocusChangeListener { _, hasFocus ->
-                passWrap.background = roundedBg(cSurface, 12, if (hasFocus) cPrimary else cInputBorder, if (hasFocus) 2 else 1)
+                passWrap.background = roundedBg(cSurface, 12, if (hasFocus) cAccentText else cInputBorder, if (hasFocus) 2 else 1)
+            }
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_DONE || actionId == EditorInfo.IME_ACTION_GO) {
+                    saveBtn.performClick()
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        userInput.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_NEXT) {
+                passInput.requestFocus()
+                true
+            } else {
+                false
             }
         }
         val togglePass = TextView(this).apply {
             text = "Show"
-            setTextColor(cPrimary)
+            contentDescription = "Show password"
+            gravity = Gravity.CENTER
+            minHeight = dp(44)
+            setTextColor(cAccentText)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTypeface(null, Typeface.BOLD)
-            setPadding(dp(8), dp(10), dp(2), dp(10))
+            setPadding(dp(10), dp(8), dp(6), dp(8))
+            attachApplePressScale(this)
             setOnClickListener {
                 passVisible = !passVisible
                 passInput.inputType = if (passVisible) {
@@ -1338,8 +1512,10 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
                 }
+                passInput.typeface = Typeface.DEFAULT
                 passInput.setSelection(passInput.text?.length ?: 0)
                 text = if (passVisible) "Hide" else "Show"
+                contentDescription = if (passVisible) "Hide password" else "Show password"
             }
         }
         passWrap.addView(passInput)
@@ -1367,7 +1543,17 @@ class MainActivity : AppCompatActivity() {
                 headView.text = "Add account"
                 subView.text = "Login credentials · Saved locally"
             }
-            (if (focusPassword) passInput else userInput).requestFocus()
+            val targetField = if (focusPassword) passInput else userInput
+            targetField.requestFocus()
+            formWrap.post {
+                val targetY = cardShell.top + cardContainer.top + formWrap.top
+                if (reducedMotion) mainScroll.scrollTo(0, targetY) else mainScroll.smoothScrollTo(0, targetY)
+                try {
+                    val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+                    imm?.showSoftInput(targetField, InputMethodManager.SHOW_IMPLICIT)
+                } catch (_: Exception) {
+                }
+            }
         }
 
         val savedSection = LinearLayout(this).apply {
@@ -1457,11 +1643,11 @@ class MainActivity : AppCompatActivity() {
                     revealForm(acct, focusPassword = true)
                 }.apply {
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                    setPadding(dp(10), 0, dp(10), 0)
+                    setPadding(dp(11), 0, dp(11), 0)
                     background = roundedBg(cSurface, 999, cBorder, 1)
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
-                        dp(32)
+                        dp(38)
                     ).apply { marginEnd = dp(6) }
                 }
                 val delBtn = makeButton("Delete", primary = false) {
@@ -1487,11 +1673,11 @@ class MainActivity : AppCompatActivity() {
                 }.apply {
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                     setTextColor(cDangerFg)
-                    setPadding(dp(10), 0, dp(10), 0)
+                    setPadding(dp(11), 0, dp(11), 0)
                     background = roundedBg(cDangerBg, 999, cDangerBorder, 1)
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
-                        dp(32)
+                        dp(38)
                     )
                 }
                 row.addView(leftTap)
@@ -1569,7 +1755,7 @@ class MainActivity : AppCompatActivity() {
                 ).apply { marginEnd = dp(8) }
             })
         }
-        val saveBtn = makeButton("Save & Check In", primary = true) {
+        saveBtn = makeButton("Save & Check In", primary = true) {
             val u = userInput.text.toString().trim().uppercase()
             val p = passInput.text.toString()
             if (u.isEmpty() || p.isEmpty()) {
@@ -1614,6 +1800,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(40), 0, dp(40))
         }
         box.addView(ProgressBar(this).apply {
+            indeterminateTintList = ColorStateList.valueOf(cAccentText)
             layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply { bottomMargin = dp(14) }
         })
         box.addView(TextView(this).apply {
@@ -1690,6 +1877,11 @@ class MainActivity : AppCompatActivity() {
                         lastTodayOutcome = outcome
                         lastTodayApMatch = apMatch
                         checkinInFlight = false
+                        if (outcome.status == "signed_in" || outcome.status == "already_signed_in") {
+                            performOutcomeHaptic(true)
+                        } else if (outcome.status == "failed") {
+                            performOutcomeHaptic(false)
+                        }
                         renderTodayOutcome(outcome, user, wifi, apMatch)
                         ensureCalendarLoadedAsync(outcome.session, outcome.semesterId, epoch)
                         maybePromptStagedApk()
@@ -1802,15 +1994,15 @@ class MainActivity : AppCompatActivity() {
                     if (isLoginScreen || checkinInFlight) return@safeUi
                     val todayIso = AttendanceClient.getMytDateIso(0L)
                     when {
-                        activeDayKey == "stats" -> statsCache?.let { renderStatsScreen(it) }
+                        activeDayKey == "stats" -> statsCache?.let { renderStatsScreen(it, animate = false) }
                         activeDayOffset == 0L && lastTodayOutcome?.dateIso == todayIso -> {
                             val u = credStore.activeUsername()
-                            renderTodayOutcome(lastTodayOutcome!!, u, wifiNow ?: WifiSnapshot(), lastTodayApMatch)
+                            renderTodayOutcome(lastTodayOutcome!!, u, wifiNow ?: WifiSnapshot(), lastTodayApMatch, animate = false)
                         }
                         activeDayOffset != 0L -> {
                             val iso = AttendanceClient.getMytDateIso(activeDayOffset)
                             val cached = scheduleCache[iso]
-                            if (cached != null) renderScheduleOnly(activeDayOffset, iso, cached)
+                            if (cached != null) renderScheduleOnly(activeDayOffset, iso, cached, animate = false)
                         }
                     }
                 }
@@ -1845,36 +2037,21 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
-        val prevBtn = TextView(this).apply {
-            text = "‹"
-            gravity = Gravity.CENTER
-            includeFontPadding = false
-            setTextColor(cMuted)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
-            background = roundedBg(cPlatter, 999)
-            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32))
-            attachApplePressScale(this)
-            setOnClickListener { loadScheduleOffset(activeDayOffset - 1L) }
+        val prevBtn = makeIconButton(R.drawable.ic_chevron_left, "Previous day") {
+            loadScheduleOffset(activeDayOffset - 1L)
         }
         val dateTv = TextView(this).apply {
             text = AttendanceClient.formatCompactDate(dateIso)
+            fontFeatureSettings = "tnum"
             setTextColor(cText)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             setTypeface(null, Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(dp(7), 0, dp(7), 0)
+            setPadding(dp(4), 0, dp(4), 0)
         }
-        val nextBtn = TextView(this).apply {
-            text = "›"
-            gravity = Gravity.CENTER
-            includeFontPadding = false
-            setTextColor(cMuted)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
-            background = roundedBg(cPlatter, 999)
-            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32))
-            attachApplePressScale(this)
-            setOnClickListener { loadScheduleOffset(activeDayOffset + 1L) }
+        val nextBtn = makeIconButton(R.drawable.ic_chevron_right, "Next day") {
+            loadScheduleOffset(activeDayOffset + 1L)
         }
         bar.addView(prevBtn)
         bar.addView(dateTv)
@@ -1891,12 +2068,14 @@ class MainActivity : AppCompatActivity() {
         }
         if (hasTodayJump) {
             bar.addView(makePill("Today", cSuccessBg, cSuccessFg).apply {
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                setPadding(dp(8), dp(3), dp(8), dp(3))
+                contentDescription = "Jump to today"
+                minHeight = dp(34)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(dp(10), dp(4), dp(10), dp(4))
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { marginStart = dp(6) }
+                ).apply { marginStart = dp(4) }
                 attachApplePressScale(this)
                 setOnClickListener { loadScheduleOffset(0L) }
             })
@@ -2025,14 +2204,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun renderScheduleOnly(dayOffset: Long, dateIso: String, classes: List<ClassSession>) {
+    private fun renderScheduleOnly(
+        dayOffset: Long,
+        dateIso: String,
+        classes: List<ClassSession>,
+        animate: Boolean = true
+    ) {
         segContainer.visibility = View.VISIBLE
         cardContainer.removeAllViews()
         val countText = if (classes.isNotEmpty()) "${classes.size} ${if (classes.size == 1) "class" else "classes"}" else ""
         cardContainer.addView(buildDateStepper(dateIso, countText, classes = classes))
         renderClassesList(classes, dayOffset)
         renderFooter()
-        animateContentReveal(cardContainer)
+        if (animate) animateContentReveal(cardContainer)
     }
 
     private fun loadStatsTab(forceRefresh: Boolean) {
@@ -2092,7 +2276,7 @@ class MainActivity : AppCompatActivity() {
         else -> Pair(cNeutralBg, cNeutralFg)
     }
 
-    private fun renderStatsScreen(summary: AttendanceSummary) {
+    private fun renderStatsScreen(summary: AttendanceSummary, animate: Boolean = true) {
         segContainer.visibility = View.VISIBLE
         cardContainer.removeAllViews()
 
@@ -2107,6 +2291,7 @@ class MainActivity : AppCompatActivity() {
         val wkTag = calendarCache?.currentWeek?.let { " · W$it" }.orEmpty()
         val semText = TextView(this).apply {
             text = "${summary.semesterId.ifBlank { "Semester" }}$wkTag · ${summary.thresholdPercent}% min"
+            fontFeatureSettings = "tnum"
             setTextColor(cText)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTypeface(null, Typeface.BOLD)
@@ -2129,19 +2314,11 @@ class MainActivity : AppCompatActivity() {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { marginEnd = dp(6) }
+                ).apply { marginEnd = dp(2) }
             })
         }
-        val refreshBtn = TextView(this).apply {
-            text = "↻"
-            gravity = Gravity.CENTER
-            includeFontPadding = false
-            setTextColor(cMuted)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            background = roundedBg(cPlatter, 999)
-            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32))
-            attachApplePressScale(this)
-            setOnClickListener { loadStatsTab(forceRefresh = true) }
+        val refreshBtn = makeIconButton(R.drawable.ic_refresh, "Refresh attendance stats") {
+            loadStatsTab(forceRefresh = true)
         }
         head.addView(refreshBtn)
         cardContainer.addView(head)
@@ -2220,8 +2397,8 @@ class MainActivity : AppCompatActivity() {
                 val pct = (c.ratePercent ?: 0).coerceIn(0, 100)
                 val fillColor = when (c.rateTone) {
                     "danger" -> cDangerFg
-                    "warn" -> Color.parseColor("#C27803")
-                    "success" -> cPrimary
+                    "warn" -> cWarnFill
+                    "success" -> cAccentText
                     else -> cSubtle
                 }
                 val fill = View(this).apply {
@@ -2231,7 +2408,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 val tick = View(this).apply {
-                    background = roundedBg(Color.parseColor("#551D1D1F"), 2)
+                    background = roundedBg(cTickColor, 2)
                     layoutParams = FrameLayout.LayoutParams(dp(2), dp(9))
                 }
                 barWrap.addView(track)
@@ -2245,7 +2422,7 @@ class MainActivity : AppCompatActivity() {
                         lp.width = targetW
                         fill.layoutParams = lp
                     }
-                    tick.translationX = (w * summary.thresholdPercent / 100f)
+                    tick.translationX = (w * summary.thresholdPercent / 100f) - dp(1)
                 }
                 barWrap.addOnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
                     val w = right - left
@@ -2266,14 +2443,15 @@ class MainActivity : AppCompatActivity() {
             }
         }
         renderFooter()
-        animateContentReveal(cardContainer)
+        if (animate) animateContentReveal(cardContainer)
     }
 
     private fun renderTodayOutcome(
         outcome: CheckinOutcome,
         user: String,
         wifi: WifiSnapshot,
-        apMatch: ApMatchResult?
+        apMatch: ApMatchResult?,
+        animate: Boolean = true
     ) {
         activeDayOffset = 0L
         segContainer.visibility = View.VISIBLE
@@ -2302,21 +2480,21 @@ class MainActivity : AppCompatActivity() {
                 val banner = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    background = roundedBg(cSuccessBg, 14, cSuccessBorder, 1)
+                    background = roundedBg(cSuccessBg, 12, cSuccessBorder, 1)
                     setPadding(dp(12), dp(10), dp(12), dp(10))
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
                     ).apply { bottomMargin = dp(10) }
                 }
-                val checkDisc = TextView(this).apply {
-                    text = "✓"
-                    gravity = Gravity.CENTER
-                    setTextColor(cSuccessFg)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-                    setTypeface(null, Typeface.BOLD)
+                val checkDisc = FrameLayout(this).apply {
                     background = roundedBg(cSurface, 999)
                     layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(10) }
+                    addView(ImageView(this@MainActivity).apply {
+                        setImageResource(R.drawable.ic_check)
+                        setColorFilter(cSuccessFg)
+                        layoutParams = FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER)
+                    })
                 }
                 val bText = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
@@ -2352,7 +2530,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 val banner = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
-                    background = roundedBg(cDangerBg, 14, cDangerBorder, 1)
+                    background = roundedBg(cDangerBg, 12, cDangerBorder, 1)
                     setPadding(dp(14), dp(12), dp(14), dp(12))
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2387,7 +2565,7 @@ class MainActivity : AppCompatActivity() {
 
         renderClassesList(outcome.classes, 0L)
         renderFooter()
-        animateContentReveal(cardContainer)
+        if (animate) animateContentReveal(cardContainer)
     }
 
     private fun renderErrorCard(headline: String, message: String, showWifiButton: Boolean) {
@@ -2454,54 +2632,41 @@ class MainActivity : AppCompatActivity() {
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             })
-            val room = cls.roomName.ifBlank { "Campus" }
+            val roomRaw = cls.roomName.ifBlank { "Campus" }
+            val room = if (roomRaw.length > 20) "${roomRaw.take(19)}…" else roomRaw
             val timeRange = "${cls.startClassTime.ifBlank { "--:--" }} – ${cls.endClassTime.ifBlank { "--:--" }}"
             val cd = if (dayOffset == 0L) AttendanceClient.formatCountdown(cls, nowHHmm) else null
-            val metaRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(2), 0, 0)
+            val metaText = SpannableStringBuilder("$timeRange · $room")
+            if (cd != null) {
+                val (cdLabel, cdKind) = cd
+                val startIdx = metaText.length
+                metaText.append(" · ").append(cdLabel)
+                val cdColor = when (cdKind) {
+                    "live" -> cSuccessFg
+                    "soon" -> cWarnFg
+                    else -> cInfoFg
+                }
+                metaText.setSpan(ForegroundColorSpan(cdColor), startIdx + 3, metaText.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                if (cdKind != "later") {
+                    metaText.setSpan(StyleSpan(Typeface.BOLD), startIdx + 3, metaText.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
             }
-            metaRow.addView(TextView(this).apply {
-                text = "$timeRange · $room"
+            left.addView(TextView(this).apply {
+                text = metaText
                 fontFeatureSettings = "tnum"
                 setTextColor(cMuted)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
-                if (cd != null) {
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                }
+                setPadding(0, dp(2), 0, 0)
             })
-            if (cd != null) {
-                val (cdLabel, cdKind) = cd
-                metaRow.addView(TextView(this).apply {
-                    text = cdLabel
-                    fontFeatureSettings = "tnum"
-                    setTextColor(
-                        when (cdKind) {
-                            "live" -> cSuccessFg
-                            "soon" -> cWarnFg
-                            else -> cInfoFg
-                        }
-                    )
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                    setTypeface(null, if (cdKind == "later") Typeface.NORMAL else Typeface.BOLD)
-                    maxLines = 1
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT
-                    ).apply { marginStart = dp(6) }
-                })
-            }
-            left.addView(metaRow)
             row.addView(left)
 
             if (dayOffset == 0L && cls.isOpenForStudent) {
                 row.addView(makeButton("Check in", primary = true) { runCheckinFlow(targetSettingId = cls.settingId) }.apply {
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                    setPadding(dp(12), 0, dp(12), 0)
-                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34))
+                    setPadding(dp(13), 0, dp(13), 0)
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40))
                 })
             } else {
                 val (badgeTxt, bBg, bFg) = when {
@@ -2522,26 +2687,57 @@ class MainActivity : AppCompatActivity() {
     private fun showPinDialog(courseLabel: String, targetSettingId: String? = null) {
         val input = EditText(this).apply {
             hint = "Attendance PIN"
-            inputType = InputType.TYPE_CLASS_TEXT
-            background = roundedBg(cBg, 12, cBorder, 1)
+            setHintTextColor(cSubtle)
+            setTextColor(cText)
+            isSingleLine = true
+            typeface = Typeface.DEFAULT
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            background = roundedBg(cSurface, 12, cInputBorder, 1)
             setPadding(dp(12), dp(10), dp(12), dp(10))
+            setOnFocusChangeListener { v, hasFocus ->
+                v.background = roundedBg(cSurface, 12, if (hasFocus) cAccentText else cInputBorder, if (hasFocus) 2 else 1)
+            }
         }
-        val wrap = FrameLayout(this).apply {
+        val errTv = TextView(this).apply {
+            setTextColor(cDangerFg)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            visibility = View.GONE
+            setPadding(0, dp(6), 0, 0)
+        }
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(12), dp(20), 0)
             addView(input)
+            addView(errTv)
         }
-        showTrackedDialog(
-            AlertDialog.Builder(this)
-                .setTitle("Attendance PIN")
-                .setMessage(courseLabel)
-                .setView(wrap)
-                .setPositiveButton("Sign In") { _, _ ->
-                    val pin = input.text.toString().trim()
-                    if (pin.isNotEmpty()) runCheckinFlow(pinCode = pin, targetSettingId = targetSettingId)
-                }
-                .setNegativeButton("Cancel", null)
-                .create()
-        )
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Attendance PIN")
+            .setMessage(courseLabel)
+            .setView(wrap)
+            .setPositiveButton("Sign In", null)
+            .setNegativeButton("Cancel", null)
+            .create()
+        val submitPin = {
+            val pin = input.text.toString().trim()
+            if (pin.isEmpty()) {
+                errTv.text = "Enter the attendance PIN."
+                errTv.visibility = View.VISIBLE
+            } else {
+                dialog.dismiss()
+                runCheckinFlow(pinCode = pin, targetSettingId = targetSettingId)
+            }
+        }
+        input.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_DONE || actionId == EditorInfo.IME_ACTION_GO) {
+                submitPin()
+                true
+            } else {
+                false
+            }
+        }
+        showTrackedDialog(dialog)
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener { submitPin() }
     }
 
     private fun openWifiSettings() {

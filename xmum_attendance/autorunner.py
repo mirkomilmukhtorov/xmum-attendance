@@ -141,13 +141,19 @@ class AutoCheckinRunner:
             result, _wifi = self.checkin_fn(self.username, self.password, date_iso=date_now)
             status = (result or {}).get("status")
             if status in SUCCESS_STATUSES:
-                done_targets = list((result or {}).get("results") or [])
+                raw_results = list((result or {}).get("results") or [])
+                done_targets = [
+                    r for r in raw_results
+                    if r.get("submitted") or r.get("verified") or ("submitted" not in r and "verified" not in r)
+                ]
                 if (result or {}).get("course"):
                     done_targets.append((result or {})["course"])
-                for c in (done_targets or open_active):
+                targets_to_mark = done_targets if (done_targets or raw_results) else open_active
+                for c in targets_to_mark:
                     self._done_keys.add(self._key(date_now, c))
-                self.notify_fn("XMUM Attendance", "Signed in successfully.")
-                self.log("Signed in")
+                if targets_to_mark:
+                    self.notify_fn("XMUM Attendance", "Signed in successfully.")
+                    self.log("Signed in")
                 return "active", 0.0
             self.log(f"Check-in not completed ({status}): {(result or {}).get('message') or ''}")
         return "active", self.active_interval
@@ -178,6 +184,10 @@ class AutoCheckinRunner:
                 self.log("No more classes today")
                 return 0
             if state == "wait":
+                if delay <= 120.0:
+                    # Wait briefly in-process so LaunchAgent minute-granularity reloads never miss the wake minute.
+                    self._sleep_until(delay)
+                    continue
                 # Leave the process; the OS scheduler restarts us at the window start.
                 self.next_wake = time.time() + delay
                 self.log(f"Next class window in {int(delay)}s — exiting until then")
