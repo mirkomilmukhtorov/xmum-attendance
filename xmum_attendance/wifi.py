@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 from xml.sax.saxutils import escape as _xml_escape
 
+from .srun import ensure_srun_portal_login, is_enterprise_campus_ssid, is_open_campus_ssid
+
 DEFAULT_STUDENT_SSIDS = ["Student-5G", "student 5g", "Student", "student"]
 CAMPUS_HOST = "acad.xmu.edu.my"
 _FORBIDDEN_MAC_BYTES = (b"\x00" * 6, b"\xff" * 6)
@@ -246,6 +248,38 @@ def select_best_visible_campus_aps(
 
     scored.sort(key=lambda t: (-t[0], t[1], t[2]))
     return [t[3] for t in scored]
+
+
+def build_windows_open_profile_xml(ssid: str) -> str:
+    """Build a Windows WLANProfile XML for XMUM's open captive-portal 'Student' Wi-Fi."""
+    clean_ssid = str(ssid or "").strip()
+    if not clean_ssid:
+        raise ValueError("SSID is required")
+    esc_ssid = _xml_escape(clean_ssid)
+    hex_ssid = clean_ssid.encode("utf-8").hex().upper()
+    return (
+        '<?xml version="1.0"?>\n'
+        '<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">\n'
+        f"  <name>{esc_ssid}</name>\n"
+        "  <SSIDConfig>\n"
+        "    <SSID>\n"
+        f"      <hex>{hex_ssid}</hex>\n"
+        f"      <name>{esc_ssid}</name>\n"
+        "    </SSID>\n"
+        "  </SSIDConfig>\n"
+        "  <connectionType>ESS</connectionType>\n"
+        "  <connectionMode>auto</connectionMode>\n"
+        "  <MSM>\n"
+        "    <security>\n"
+        "      <authEncryption>\n"
+        "        <authentication>open</authentication>\n"
+        "        <encryption>none</encryption>\n"
+        "        <useOneX>false</useOneX>\n"
+        "      </authEncryption>\n"
+        "    </security>\n"
+        "  </MSM>\n"
+        "</WLANProfile>\n"
+    )
 
 
 def build_windows_enterprise_profile_xml(ssid: str) -> str:
@@ -614,8 +648,9 @@ def _wlanapi_provision_profile(
     if not clean_ssid or not clean_user or not clean_pass:
         return False, "invalid_args"
 
-    profile_xml = build_windows_enterprise_profile_xml(clean_ssid)
-    user_xml = build_windows_eap_user_xml(clean_user, clean_pass)
+    is_open = is_open_campus_ssid(clean_ssid)
+    profile_xml = build_windows_open_profile_xml(clean_ssid) if is_open else build_windows_enterprise_profile_xml(clean_ssid)
+    user_xml = "" if is_open else build_windows_eap_user_xml(clean_user, clean_pass)
 
     handle = ctypes.c_void_p(0)
     iface_list_ptr = ctypes.c_void_p(0)
@@ -711,6 +746,9 @@ def _wlanapi_provision_profile(
             )
         if rc != 0:
             return False, f"WlanSetProfile error {rc} (reason {reason_code.value})"
+
+        if is_open:
+            return True, ""
 
         # dwFlags=0 stores EAP credentials for the current logged-in Windows user (no admin needed)
         rc = int(
@@ -1091,14 +1129,16 @@ def _connect_macos_bssid(
     sleep_fn: Callable[[float], None],
     iface_ip_fn: Optional[Callable[[], Optional[str]]],
     run_fn: Callable[[List[str]], tuple[int, str, str]] = _default_run,
+    srun_login_fn: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Scan visible campus APs on macOS CoreWLAN and associate directly to the classroom BSSID."""
+    """Scan visible campus APs on macOS CoreWLAN and associate directly to the classroom BSSID.
+
+    Supports both Open ('Student' + Srun3000 captive portal) and WPA2-Enterprise ('Student-5G').
+    """
     if sys.platform != "darwin" or run_fn is not _default_run:
         return {"targeted": False, "reason": "corewlan_unavailable"}
     user_str = str(wifi_username or "").strip()
     pass_str = str(wifi_password or "")
-    if not user_str or not pass_str:
-        return {"targeted": False, "reason": "missing_credentials"}
 
     target_set = {m for m in (normalize_bssid_str(b) for b in (target_bssids or [])) if m}
     if not target_set:
@@ -1122,7 +1162,21 @@ def _connect_macos_bssid(
         msg_cstr = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
         msg_idx = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong)(("objc_msgSend", objc))
         msg_nsstr = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p)(("objc_msgSend", objc))
+        msg_supports_sec = ctypes.CFUNCTYPE(
+            ctypes.c_bool,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_long,
+        )(("objc_msgSend", objc))
         msg_scan = ctypes.CFUNCTYPE(
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        )(("objc_msgSend", objc))
+        msg_assoc_open = ctypes.CFUNCTYPE(
+            ctypes.c_bool,
             ctypes.c_void_p,
             ctypes.c_void_p,
             ctypes.c_void_p,
@@ -1175,6 +1229,7 @@ def _connect_macos_bssid(
             sel_ssid = objc.sel_registerName(b"ssid")
             sel_bssid = objc.sel_registerName(b"bssid")
             sel_rssi = objc.sel_registerName(b"rssiValue")
+            sel_supports_sec = objc.sel_registerName(b"supportsSecurity:")
 
             visible_aps: List[Dict[str, Any]] = []
             saw_any_bssid = False
@@ -1204,29 +1259,51 @@ def _connect_macos_bssid(
                 return {"targeted": False, "reason": "no_room_ap_visible"}
 
             best = matches[0]
-            cls_nsstring = objc.objc_getClass(b"NSString")
-            sel_from_utf8 = objc.sel_registerName(b"stringWithUTF8String:")
-            ns_user = msg_nsstr(cls_nsstring, sel_from_utf8, user_str.encode("utf-8"))
-            ns_pass = msg_nsstr(cls_nsstring, sel_from_utf8, pass_str.encode("utf-8"))
-            if not ns_user or not ns_pass:
-                return {"targeted": False, "reason": "nsstring_failed"}
+            net_ptr = best["_network_ptr"]
+            supports_none = bool(msg_supports_sec(net_ptr, sel_supports_sec, 0))
+            supports_ent = any(bool(msg_supports_sec(net_ptr, sel_supports_sec, sec)) for sec in (8, 9, 10, 13))
+            is_open_net = (supports_none and not supports_ent) or (not supports_ent and is_open_campus_ssid(best["ssid"]))
+
+            if (not is_open_net) and (not user_str or not pass_str):
+                return {"targeted": False, "reason": "missing_credentials"}
 
             # Disassociate first so airportd does not short-circuit on the current corridor BSSID
             msg_void(iface, objc.sel_registerName(b"disassociate"))
             sleep_fn(0.4)
 
+            sel_assoc_open = objc.sel_registerName(b"associateToNetwork:password:error:")
+            sel_assoc_ent = objc.sel_registerName(b"associateToEnterpriseNetwork:identity:username:password:error:")
             assoc_err = ctypes.c_void_p(0)
-            ok_assoc = bool(
-                msg_assoc(
-                    iface,
-                    objc.sel_registerName(b"associateToEnterpriseNetwork:identity:username:password:error:"),
-                    best["_network_ptr"],
-                    None,
-                    ns_user,
-                    ns_pass,
-                    ctypes.byref(assoc_err),
+            used_open = False
+            if is_open_net:
+                used_open = True
+                ok_assoc = bool(msg_assoc_open(iface, sel_assoc_open, net_ptr, None, ctypes.byref(assoc_err)))
+            else:
+                cls_nsstring = objc.objc_getClass(b"NSString")
+                sel_from_utf8 = objc.sel_registerName(b"stringWithUTF8String:")
+                ns_user = msg_nsstr(cls_nsstring, sel_from_utf8, user_str.encode("utf-8"))
+                ns_pass = msg_nsstr(cls_nsstring, sel_from_utf8, pass_str.encode("utf-8"))
+                if not ns_user or not ns_pass:
+                    return {"targeted": False, "reason": "nsstring_failed"}
+                ok_assoc = bool(
+                    msg_assoc(
+                        iface,
+                        sel_assoc_ent,
+                        net_ptr,
+                        None,
+                        ns_user,
+                        ns_pass,
+                        ctypes.byref(assoc_err),
+                    )
                 )
-            )
+                if not ok_assoc and assoc_err.value:
+                    err_try = _nsstr(msg_obj(assoc_err.value, objc.sel_registerName(b"localizedDescription")))
+                    if "eapol" in err_try.lower():
+                        # Fallback for Open captive-portal network misclassified as Enterprise
+                        assoc_err = ctypes.c_void_p(0)
+                        used_open = True
+                        ok_assoc = bool(msg_assoc_open(iface, sel_assoc_open, net_ptr, None, ctypes.byref(assoc_err)))
+
             if not ok_assoc:
                 err_desc = ""
                 if assoc_err.value:
@@ -1249,6 +1326,10 @@ def _connect_macos_bssid(
             if on_campus:
                 actual_bssid = normalize_bssid_str(_nsstr(msg_obj(iface, sel_bssid)))
                 actual_ssid = _nsstr(msg_obj(iface, sel_ssid)) or best["ssid"]
+                if used_open and user_str and pass_str:
+                    srun_fn = srun_login_fn or ensure_srun_portal_login
+                    cur_ip = (iface_ip_fn() or "") if iface_ip_fn is not None else ""
+                    srun_fn(user_str, pass_str, ip=cur_ip, force_reauth=False)
                 if actual_bssid and actual_bssid not in target_set:
                     # Re-associated to campus Wi-Fi, though macOS roamed to a different AP
                     return {
@@ -1297,8 +1378,9 @@ def _connect_macos_enterprise(
     target_bssids: Optional[Sequence[str]] = None,
     forget_first: bool = False,
     run_fn: Callable[[List[str]], tuple[int, str, str]] = _default_run,
+    srun_login_fn: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Connect macOS directly to campus WPA2-Enterprise Wi-Fi via CoreWLAN using student credentials.
+    """Connect macOS directly to campus Wi-Fi via CoreWLAN (Open 'Student' + Srun or Enterprise 'Student-5G').
 
     Uses directed ``scanForNetworksWithName:error:`` so first-time auto-connect and
     wrong-student recovery work even without Location Services / BSSID visibility, while
@@ -1336,10 +1418,24 @@ def _connect_macos_enterprise(
         msg_nsdata = ctypes.CFUNCTYPE(
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_ulong
         )(("objc_msgSend", objc))
+        msg_supports_sec = ctypes.CFUNCTYPE(
+            ctypes.c_bool,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_long,
+        )(("objc_msgSend", objc))
         msg_set_power = ctypes.CFUNCTYPE(
             ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool, ctypes.POINTER(ctypes.c_void_p)
         )(("objc_msgSend", objc))
         msg_scan = ctypes.CFUNCTYPE(
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        )(("objc_msgSend", objc))
+        msg_assoc_open = ctypes.CFUNCTYPE(
+            ctypes.c_bool,
             ctypes.c_void_p,
             ctypes.c_void_p,
             ctypes.c_void_p,
@@ -1384,6 +1480,8 @@ def _connect_macos_enterprise(
                 fn.argtypes = [ctypes.c_long, ctypes.c_void_p]
                 fn.restype = ctypes.c_int32
                 for s in ssids:
+                    if is_open_campus_ssid(s):
+                        continue
                     ns_d = _make_nsdata(s)
                     if ns_d:
                         try:
@@ -1394,7 +1492,7 @@ def _connect_macos_enterprise(
                 pass
 
         def _set_eap_keychain(ssid: str, ns_user: Any, ns_pass: Any) -> None:
-            if not ssid or not hasattr(cw, "CWKeychainSetWiFiEAPUsernameAndPassword"):
+            if not ssid or is_open_campus_ssid(ssid) or not hasattr(cw, "CWKeychainSetWiFiEAPUsernameAndPassword"):
                 return
             try:
                 fn = cw.CWKeychainSetWiFiEAPUsernameAndPassword
@@ -1429,6 +1527,7 @@ def _connect_macos_enterprise(
             sel_bssid = objc.sel_registerName(b"bssid")
             sel_rssi = objc.sel_registerName(b"rssiValue")
             sel_scan = objc.sel_registerName(b"scanForNetworksWithName:error:")
+            sel_supports_sec = objc.sel_registerName(b"supportsSecurity:")
 
             if forget_first:
                 msg_void(iface, objc.sel_registerName(b"disassociate"))
@@ -1507,27 +1606,49 @@ def _connect_macos_enterprise(
             if best is None:
                 return {"connected": False, "on_campus": False, "reason": "no_campus_network_visible"}
 
-            ns_user = _make_nsstr(user_str)
-            ns_pass = _make_nsstr(pass_str)
-            if not ns_user or not ns_pass:
-                return {"connected": False, "on_campus": False, "reason": "nsstring_failed"}
+            net_ptr = best["_network_ptr"]
+            supports_none = bool(msg_supports_sec(net_ptr, sel_supports_sec, 0))
+            supports_ent = any(bool(msg_supports_sec(net_ptr, sel_supports_sec, sec)) for sec in (8, 9, 10, 13))
+            is_open_net = (supports_none and not supports_ent) or (not supports_ent and is_open_campus_ssid(best["ssid"]))
 
             if not forget_first:
                 msg_void(iface, objc.sel_registerName(b"disassociate"))
                 sleep_fn(0.4)
 
+            sel_assoc_open = objc.sel_registerName(b"associateToNetwork:password:error:")
+            sel_assoc_ent = objc.sel_registerName(b"associateToEnterpriseNetwork:identity:username:password:error:")
             assoc_err = ctypes.c_void_p(0)
-            ok_assoc = bool(
-                msg_assoc(
-                    iface,
-                    objc.sel_registerName(b"associateToEnterpriseNetwork:identity:username:password:error:"),
-                    best["_network_ptr"],
-                    None,
-                    ns_user,
-                    ns_pass,
-                    ctypes.byref(assoc_err),
+            used_open = False
+            ns_user = None
+            ns_pass = None
+
+            if is_open_net:
+                used_open = True
+                ok_assoc = bool(msg_assoc_open(iface, sel_assoc_open, net_ptr, None, ctypes.byref(assoc_err)))
+            else:
+                ns_user = _make_nsstr(user_str)
+                ns_pass = _make_nsstr(pass_str)
+                if not ns_user or not ns_pass:
+                    return {"connected": False, "on_campus": False, "reason": "nsstring_failed"}
+                ok_assoc = bool(
+                    msg_assoc(
+                        iface,
+                        sel_assoc_ent,
+                        net_ptr,
+                        None,
+                        ns_user,
+                        ns_pass,
+                        ctypes.byref(assoc_err),
+                    )
                 )
-            )
+                if not ok_assoc and assoc_err.value:
+                    err_try = _nsstr(msg_obj(assoc_err.value, objc.sel_registerName(b"localizedDescription")))
+                    if "eapol" in err_try.lower():
+                        # Self-heal if network is actually Open captive-portal (no 802.1X EAPOL)
+                        assoc_err = ctypes.c_void_p(0)
+                        used_open = True
+                        ok_assoc = bool(msg_assoc_open(iface, sel_assoc_open, net_ptr, None, ctypes.byref(assoc_err)))
+
             if not ok_assoc:
                 err_desc = ""
                 if assoc_err.value:
@@ -1541,8 +1662,9 @@ def _connect_macos_enterprise(
                     "error": err_desc or f"Could not authenticate to {best['ssid']}",
                 }
 
-            # Best-effort save student's 802.1X credentials into user keychain for future Auto-Join
-            _set_eap_keychain(best["ssid"], ns_user, ns_pass)
+            # Best-effort save student's 802.1X credentials into user keychain for Enterprise SSIDs only
+            if (not used_open) and ns_user and ns_pass:
+                _set_eap_keychain(best["ssid"], ns_user, ns_pass)
 
             max_wait = _WEAK_TARGET_TIMEOUT_SEC if _is_weak_ap_signal(best) else 16.0
             on_campus, last_ip, _ = _wait_for_campus_network(
@@ -1554,6 +1676,22 @@ def _connect_macos_enterprise(
             if on_campus:
                 actual_bssid = normalize_bssid_str(_nsstr(msg_obj(iface, sel_bssid)))
                 actual_ssid = _nsstr(msg_obj(iface, sel_ssid)) or best["ssid"]
+                srun_ok = False
+                if used_open:
+                    srun_fn = srun_login_fn or ensure_srun_portal_login
+                    cur_ip = (iface_ip_fn() or "") if iface_ip_fn is not None else ""
+                    srun_res = srun_fn(user_str, pass_str, ip=cur_ip, force_reauth=bool(forget_first))
+                    if isinstance(srun_res, dict):
+                        if srun_res.get("auth_failed"):
+                            return {
+                                "connected": False,
+                                "on_campus": False,
+                                "auth_failed": True,
+                                "reason": "srun_auth_failed",
+                                "ssid": actual_ssid,
+                                "error": srun_res.get("error") or f"Portal rejected login on {actual_ssid}",
+                            }
+                        srun_ok = bool(srun_res.get("ok"))
                 out: Dict[str, Any] = {
                     "connected": True,
                     "switched": True,
@@ -1563,6 +1701,8 @@ def _connect_macos_enterprise(
                     "on_campus": True,
                     "address": last_ip,
                 }
+                if used_open:
+                    out["srun_authenticated"] = srun_ok
                 if matched_target:
                     out["targeted"] = True
                     out["targeted_bssid"] = actual_bssid or best.get("bssid") or ""
@@ -1582,6 +1722,30 @@ def _connect_macos_enterprise(
         return {"connected": False, "on_campus": False, "reason": "exception", "error": str(exc)}
 
 
+def detect_current_campus_ssid(
+    candidates: Sequence[str] = DEFAULT_STUDENT_SSIDS,
+    *,
+    platform: Optional[str] = None,
+    run_fn: Callable[[List[str]], tuple[int, str, str]] = _default_run,
+) -> str:
+    """Return the currently connected XMUM campus SSID ('Student' or 'Student-5G') if any."""
+    if run_fn is not _default_run:
+        return ""
+    cand_map = {str(s or "").strip().lower(): str(s or "").strip() for s in (candidates or []) if str(s or "").strip()}
+    if not cand_map:
+        return ""
+    try:
+        from .room_ap import get_current_wifi_info
+
+        info = get_current_wifi_info(platform=platform)
+        cur = str((info or {}).get("ssid") or "").strip()
+        if cur and cur.lower() in cand_map:
+            return cur
+    except Exception:
+        pass
+    return ""
+
+
 def ensure_campus_wifi(
     lookup_fn: Callable[[str], str] = _default_lookup,
     run_fn: Callable[[List[str]], tuple[int, str, str]] = _default_run,
@@ -1599,36 +1763,91 @@ def ensure_campus_wifi(
     provision_profile_fn: Optional[Callable[..., tuple[bool, str]]] = None,
     wlan_delete_fn: Optional[Callable[[str], tuple[bool, str]]] = None,
     wlan_scan_fn: Optional[Callable[..., bool]] = None,
+    preferred_ssid: str = "",
+    srun_login_fn: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Ensure Windows 10/11 or macOS is connected to XMUM Student Wi-Fi when in campus range.
 
     Supports:
-    - First-time WPA2-Enterprise (802.1X) auto-connect using ``wifi_username`` / ``wifi_password``
-      when no campus Wi-Fi profile is saved yet (or when existing saved connect fails).
-    - ``forget_and_reauth=True``: forgets saved campus Wi-Fi profiles/EAP credentials (e.g. when
-      the Wi-Fi session belongs to another student) and signs in fresh with the student's own login.
-    - ``force_refresh=True``: forces a fresh Wi-Fi AP re-association to drop sticky corridor APs.
-    - ``target_bssids``: locks directly onto a visible classroom AP BSSID with safe fallback.
+    - Exact same-network SSID pinning: if already on 'Student', reconnects only to 'Student';
+      if already on 'Student-5G', reconnects only to 'Student-5G' (never cross-switching).
+    - Open 'Student' Wi-Fi + Srun3000 captive portal auto-login / wrong-student logout+re-login.
+    - WPA2-Enterprise (802.1X) 'Student-5G' first-time auto-connect and wrong-student recovery.
+    - ``force_refresh=True`` and ``target_bssids`` classroom AP locking with safe fallback.
     """
     plat = platform or sys.platform
     if plat not in ("darwin", "win32"):
         return {"skipped": "unsupported_os"}
 
-    if not force_refresh and not forget_and_reauth:
-        initial_ip = lookup_fn(CAMPUS_HOST)
-        if is_campus_ip(initial_ip):
-            return {"already_on_campus": True, "on_campus": True, "address": initial_ip}
-
-    effective_timeout = timeout_sec if timeout_sec is not None else (18.0 if (force_refresh or forget_and_reauth) else 12.0)
-
     env_map = env if env is not None else os.environ
     env_cands = [s.strip() for s in str(env_map.get("XMUM_WIFI_SSIDS") or "").split(",") if s.strip()]
-    candidates = env_cands or list(DEFAULT_STUDENT_SSIDS)
+    all_candidates = env_cands or list(DEFAULT_STUDENT_SSIDS)
+    all_cand_lower = {c.lower() for c in all_candidates}
+
+    pref_clean = str(preferred_ssid or "").strip()
+    pinned_ssid = ""
+    if pref_clean and pref_clean.lower() in all_cand_lower:
+        pinned_ssid = pref_clean
+    elif run_fn is _default_run:
+        pinned_ssid = detect_current_campus_ssid(all_candidates, platform=plat, run_fn=run_fn)
+
+    candidates = [pinned_ssid] if pinned_ssid else list(all_candidates)
     cand_lower = {c.lower() for c in candidates}
     norm_targets = [m for m in (normalize_bssid_str(b) for b in (target_bssids or [])) if m]
     has_creds = bool(str(wifi_username or "").strip() and str(wifi_password or ""))
+    active_srun_fn = srun_login_fn or (ensure_srun_portal_login if run_fn is _default_run else None)
 
-    target_ssid = select_student_ssid([], candidates)
+    def _maybe_ensure_srun(ssid_now: str, *, force_srun: bool, ip_hint: str = "") -> Optional[Dict[str, Any]]:
+        if not has_creds or active_srun_fn is None or not is_open_campus_ssid(ssid_now):
+            return None
+        try:
+            return active_srun_fn(
+                wifi_username,
+                wifi_password,
+                ip=ip_hint,
+                force_reauth=force_srun,
+                platform=plat,
+            )
+        except TypeError:
+            return active_srun_fn(
+                wifi_username,
+                wifi_password,
+                ip=ip_hint,
+                force_reauth=force_srun,
+            )
+
+    if not force_refresh and not forget_and_reauth:
+        initial_ip = lookup_fn(CAMPUS_HOST)
+        if is_campus_ip(initial_ip):
+            out_already: Dict[str, Any] = {
+                "already_on_campus": True,
+                "on_campus": True,
+                "address": initial_ip,
+            }
+            if pinned_ssid:
+                out_already["ssid"] = pinned_ssid
+            if pinned_ssid and is_open_campus_ssid(pinned_ssid):
+                srun_res = _maybe_ensure_srun(pinned_ssid, force_srun=False)
+                if isinstance(srun_res, dict):
+                    if srun_res.get("auth_failed"):
+                        return {
+                            "switched": False,
+                            "auth_failed": True,
+                            "ssid": pinned_ssid,
+                            "on_campus": False,
+                            "error": srun_res.get("error") or f"Portal rejected login on {pinned_ssid}",
+                        }
+                    if srun_res.get("ok"):
+                        if srun_res.get("srun_authenticated"):
+                            out_already["provisioned"] = True
+                            out_already["srun_authenticated"] = True
+                        if srun_res.get("reauthenticated"):
+                            out_already["reauthenticated"] = True
+            return out_already
+
+    effective_timeout = timeout_sec if timeout_sec is not None else (18.0 if (force_refresh or forget_and_reauth) else 12.0)
+
+    target_ssid = pinned_ssid or select_student_ssid([], candidates)
     connect_err = ""
     forgotten_profiles: List[str] = []
     provisioned = False
@@ -1639,7 +1858,7 @@ def ensure_campus_wifi(
             _, pref_out, _ = run_fn(["networksetup", "-listpreferredwirelessnetworks", dev])
             preferred_nets = parse_macos_preferred(pref_out)
             has_saved_campus = any(p.lower() in cand_lower for p in preferred_nets)
-            target_ssid = select_student_ssid(preferred_nets, candidates)
+            target_ssid = pinned_ssid or select_student_ssid(preferred_nets, candidates)
 
             pre_iface_ip = _macos_iface_ip(dev, run_fn)
             was_on_campus_iface = bool(pre_iface_ip and is_campus_ip(pre_iface_ip))
@@ -1671,9 +1890,80 @@ def ensure_campus_wifi(
                     target_bssids=norm_targets,
                     forget_first=forget_first,
                     run_fn=run_fn,
+                    srun_login_fn=active_srun_fn,
                 )
 
             if forget_and_reauth:
+                # On open 'Student' captive-portal Wi-Fi, re-auth via Srun logout->login while keeping
+                # the pinned 'Student' network intact (never wiping Student-5G or calling 802.1X EAPOL).
+                if pinned_ssid and is_open_campus_ssid(pinned_ssid) and has_creds:
+                    if norm_targets:
+                        t_open = (
+                            targeted_connect_fn(
+                                platform="darwin",
+                                target_bssids=norm_targets,
+                                candidates=candidates,
+                                wifi_username=wifi_username,
+                                wifi_password=wifi_password,
+                                timeout=effective_timeout,
+                                lookup_fn=lookup_fn,
+                                run_fn=run_fn,
+                                sleep_fn=sleep_fn,
+                                iface_ip_fn=iface_fn,
+                            )
+                            if targeted_connect_fn is not None
+                            else _connect_macos_bssid(
+                                target_bssids=norm_targets,
+                                candidates=candidates,
+                                wifi_username=wifi_username,
+                                wifi_password=wifi_password,
+                                timeout=effective_timeout,
+                                lookup_fn=lookup_fn,
+                                sleep_fn=sleep_fn,
+                                iface_ip_fn=iface_fn,
+                                run_fn=run_fn,
+                                srun_login_fn=active_srun_fn,
+                            )
+                        )
+                        if isinstance(t_open, dict) and t_open.get("on_campus"):
+                            s_res = _maybe_ensure_srun(pinned_ssid, force_srun=True, ip_hint=iface_fn() or "")
+                            if isinstance(s_res, dict) and s_res.get("auth_failed"):
+                                return {
+                                    "switched": False,
+                                    "reauthenticated": False,
+                                    "auth_failed": True,
+                                    "ssid": pinned_ssid,
+                                    "on_campus": False,
+                                    "error": s_res.get("error") or f"Portal rejected login on {pinned_ssid}",
+                                }
+                            out_to = dict(t_open)
+                            out_to["ssid"] = pinned_ssid
+                            out_to["reauthenticated"] = True
+                            out_to["srun_authenticated"] = bool(isinstance(s_res, dict) and s_res.get("ok"))
+                            return out_to
+                    s_res = _maybe_ensure_srun(pinned_ssid, force_srun=True, ip_hint=pre_iface_ip or "")
+                    if isinstance(s_res, dict):
+                        if s_res.get("ok"):
+                            return {
+                                "switched": True,
+                                "refreshed": True,
+                                "reauthenticated": True,
+                                "provisioned": True,
+                                "srun_authenticated": True,
+                                "ssid": pinned_ssid,
+                                "on_campus": True,
+                                "address": lookup_fn(CAMPUS_HOST) or s_res.get("ip") or pre_iface_ip or "",
+                            }
+                        if s_res.get("auth_failed"):
+                            return {
+                                "switched": False,
+                                "reauthenticated": False,
+                                "auth_failed": True,
+                                "ssid": pinned_ssid,
+                                "on_campus": False,
+                                "error": s_res.get("error") or f"Portal rejected login on {pinned_ssid}",
+                            }
+
                 forgotten_profiles = _forget_macos_campus_networks(
                     dev=dev,
                     preferred_networks=preferred_nets,
@@ -1710,7 +2000,7 @@ def ensure_campus_wifi(
                             "error": e_res.get("error") or f"Could not sign into {target_ssid} Wi-Fi",
                         }
 
-            # First-time connect on macOS (no saved Student / Student-5G profile yet): authenticate via 802.1X directly
+            # First-time connect on macOS (no saved Student / Student-5G profile yet): connect directly via CoreWLAN
             if (not forget_and_reauth) and (not has_saved_campus) and has_creds:
                 e_res = _run_mac_enterprise(forget_first=False)
                 if isinstance(e_res, dict) and e_res.get("on_campus"):
@@ -1762,6 +2052,7 @@ def ensure_campus_wifi(
                         sleep_fn=sleep_fn,
                         iface_ip_fn=iface_fn,
                         run_fn=run_fn,
+                        srun_login_fn=active_srun_fn,
                     )
                 if isinstance(t_res, dict) and t_res.get("on_campus"):
                     res_t = dict(t_res)
@@ -1770,6 +2061,17 @@ def ensure_campus_wifi(
                     if force_refresh:
                         res_t["refreshed"] = True
                     return res_t
+
+            # When pinned to a specific campus SSID on real macOS, re-associate directly to that exact
+            # SSID via CoreWLAN so power-cycling Wi-Fi never lets Auto-Join jump between Student and Student-5G.
+            if pinned_ssid and force_refresh and (not forget_and_reauth) and has_creds and run_fn is _default_run:
+                e_pin = _run_mac_enterprise(forget_first=False)
+                if isinstance(e_pin, dict) and e_pin.get("on_campus"):
+                    out_pin = dict(e_pin)
+                    out_pin.setdefault("switched", True)
+                    out_pin["ssid"] = out_pin.get("ssid") or pinned_ssid
+                    out_pin["refreshed"] = True
+                    return out_pin
 
             if force_refresh or forget_and_reauth:
                 run_fn(["networksetup", "-setairportpower", dev, "off"])
@@ -1799,6 +2101,10 @@ def ensure_campus_wifi(
                     if forget_and_reauth:
                         res["reauthenticated"] = True
                         res["forgotten"] = forgotten_profiles
+                    if is_open_campus_ssid(target_ssid):
+                        s_res = _maybe_ensure_srun(target_ssid, force_srun=bool(forget_and_reauth), ip_hint=iface_fn() or "")
+                        if isinstance(s_res, dict) and s_res.get("ok"):
+                            res["srun_authenticated"] = True
                     return res
                 if was_on_campus_iface and not wrong_net:
                     if has_creds:
@@ -1840,7 +2146,7 @@ def ensure_campus_wifi(
             _, prof_out, _ = run_fn(["netsh", "wlan", "show", "profiles"])
             saved_profiles = parse_windows_profiles(prof_out)
             has_saved_campus = any(p.lower() in cand_lower for p in saved_profiles)
-            target_ssid = select_student_ssid(saved_profiles, candidates)
+            target_ssid = pinned_ssid or select_student_ssid(saved_profiles, candidates)
 
             def _scan_windows_visible() -> List[Dict[str, Any]]:
                 rc_s, scan_out, _ = run_fn(["netsh", "wlan", "show", "networks", "mode=bssid"])
@@ -1882,6 +2188,72 @@ def ensure_campus_wifi(
                 if not ok_prov:
                     return None, prov_err or f"Could not provision Wi-Fi profile for {chosen}"
                 return chosen, ""
+
+            if forget_and_reauth and pinned_ssid and is_open_campus_ssid(pinned_ssid) and has_creds:
+                # On Windows open 'Student' captive-portal Wi-Fi, re-authenticate directly on Srun
+                # without deleting Student-5G profiles or switching SSIDs.
+                if norm_targets:
+                    t_open_w = (
+                        targeted_connect_fn(
+                            platform="win32",
+                            target_bssids=norm_targets,
+                            saved_profiles=saved_profiles,
+                            candidates=candidates,
+                            timeout=effective_timeout,
+                            lookup_fn=lookup_fn,
+                            run_fn=run_fn,
+                            sleep_fn=sleep_fn,
+                        )
+                        if targeted_connect_fn is not None
+                        else _connect_windows_bssid(
+                            target_bssids=norm_targets,
+                            saved_profiles=saved_profiles,
+                            candidates=candidates,
+                            timeout=effective_timeout,
+                            lookup_fn=lookup_fn,
+                            run_fn=run_fn,
+                            sleep_fn=sleep_fn,
+                            wlan_scan_fn=wlan_scan_fn,
+                        )
+                    )
+                    if isinstance(t_open_w, dict) and t_open_w.get("on_campus"):
+                        s_res = _maybe_ensure_srun(pinned_ssid, force_srun=True)
+                        if isinstance(s_res, dict) and s_res.get("auth_failed"):
+                            return {
+                                "switched": False,
+                                "reauthenticated": False,
+                                "auth_failed": True,
+                                "ssid": pinned_ssid,
+                                "on_campus": False,
+                                "error": s_res.get("error") or f"Portal rejected login on {pinned_ssid}",
+                            }
+                        out_tow = dict(t_open_w)
+                        out_tow["ssid"] = pinned_ssid
+                        out_tow["reauthenticated"] = True
+                        out_tow["srun_authenticated"] = bool(isinstance(s_res, dict) and s_res.get("ok"))
+                        return out_tow
+                s_res = _maybe_ensure_srun(pinned_ssid, force_srun=True)
+                if isinstance(s_res, dict):
+                    if s_res.get("ok"):
+                        return {
+                            "switched": True,
+                            "refreshed": True,
+                            "reauthenticated": True,
+                            "provisioned": True,
+                            "srun_authenticated": True,
+                            "ssid": pinned_ssid,
+                            "on_campus": True,
+                            "address": lookup_fn(CAMPUS_HOST) or s_res.get("ip") or "",
+                        }
+                    if s_res.get("auth_failed"):
+                        return {
+                            "switched": False,
+                            "reauthenticated": False,
+                            "auth_failed": True,
+                            "ssid": pinned_ssid,
+                            "on_campus": False,
+                            "error": s_res.get("error") or f"Portal rejected login on {pinned_ssid}",
+                        }
 
             if forget_and_reauth:
                 forgotten_profiles = _forget_windows_campus_profiles(
@@ -1946,6 +2318,10 @@ def ensure_campus_wifi(
                     if forget_and_reauth:
                         res_t["reauthenticated"] = True
                         res_t["forgotten"] = forgotten_profiles
+                    if is_open_campus_ssid(str(res_t.get("ssid") or target_ssid)):
+                        s_res = _maybe_ensure_srun(str(res_t.get("ssid") or target_ssid), force_srun=bool(forget_and_reauth))
+                        if isinstance(s_res, dict) and s_res.get("ok"):
+                            res_t["srun_authenticated"] = True
                     return res_t
 
             if force_refresh and not forget_and_reauth:
@@ -1995,6 +2371,20 @@ def ensure_campus_wifi(
             if forget_and_reauth:
                 res["reauthenticated"] = True
                 res["forgotten"] = forgotten_profiles
+            if is_open_campus_ssid(target_ssid):
+                ip_now = (poll_iface_fn() or "") if poll_iface_fn is not None else ""
+                s_res = _maybe_ensure_srun(target_ssid, force_srun=bool(forget_and_reauth), ip_hint=ip_now)
+                if isinstance(s_res, dict):
+                    if s_res.get("auth_failed"):
+                        return {
+                            "switched": False,
+                            "auth_failed": True,
+                            "ssid": target_ssid,
+                            "on_campus": False,
+                            "error": s_res.get("error") or f"Portal rejected login on {target_ssid}",
+                        }
+                    if s_res.get("ok"):
+                        res["srun_authenticated"] = True
             return res
 
         # Final fallback if existing saved profile timed out (e.g. missing/stale 802.1X credentials)
@@ -2045,6 +2435,10 @@ def ensure_campus_wifi(
                             if forgotten_profiles:
                                 res_fb["reauthenticated"] = True
                                 res_fb["forgotten"] = forgotten_profiles
+                            if is_open_campus_ssid(target_ssid):
+                                s_res = _maybe_ensure_srun(target_ssid, force_srun=False)
+                                if isinstance(s_res, dict) and s_res.get("ok"):
+                                    res_fb["srun_authenticated"] = True
                             return res_fb
 
         if connect_err:

@@ -214,6 +214,9 @@ _WIFI_ACCOUNT_MISMATCH_KEYWORDS = (
     "proxy",
     "behalf",
     "not your",
+    "use your own",
+    "own campus id",
+    "your own campus",
     "mismatch",
     "bound to",
     "其他学生",
@@ -325,6 +328,7 @@ def _call_ensure_campus_wifi(
     wifi_username: str = "",
     wifi_password: str = "",
     forget_and_reauth: bool = False,
+    preferred_ssid: str = "",
 ) -> Dict[str, Any]:
     if ensure_campus_wifi is _REAL_ENSURE_CAMPUS_WIFI:
         return ensure_campus_wifi(
@@ -333,9 +337,32 @@ def _call_ensure_campus_wifi(
             wifi_username=wifi_username,
             wifi_password=wifi_password,
             forget_and_reauth=forget_and_reauth,
+            preferred_ssid=preferred_ssid,
         )
     # Mocked in tests: try progressively narrower kwargs for compatibility with older test doubles.
     kwargs_candidates: List[Dict[str, Any]] = []
+    if preferred_ssid:
+        if forget_and_reauth:
+            kwargs_candidates.append(
+                {
+                    "force_refresh": force_refresh,
+                    "target_bssids": target_bssids or None,
+                    "wifi_username": wifi_username,
+                    "wifi_password": wifi_password,
+                    "forget_and_reauth": True,
+                    "preferred_ssid": preferred_ssid,
+                }
+            )
+        elif target_bssids:
+            kwargs_candidates.append(
+                {
+                    "force_refresh": force_refresh,
+                    "target_bssids": target_bssids,
+                    "wifi_username": wifi_username,
+                    "wifi_password": wifi_password,
+                    "preferred_ssid": preferred_ssid,
+                }
+            )
     if forget_and_reauth:
         kwargs_candidates.append(
             {
@@ -436,6 +463,7 @@ def _run_checkin_with_ap_refresh(
         wifi_username=username,
         wifi_password=password,
     )
+    pinned_ssid = str(wifi.get("ssid") or "").strip()
     if wifi.get("provisioned") and wifi.get("on_campus"):
         _record_last_wifi_user(clean_user)
         diff_wifi_user = False
@@ -485,6 +513,7 @@ def _run_checkin_with_ap_refresh(
             wifi_username=username,
             wifi_password=password,
             forget_and_reauth=True,
+            preferred_ssid=pinned_ssid,
         )
         wifi = wifi_re
         if is_cancelled and is_cancelled():
@@ -722,7 +751,10 @@ def _run_checkin_with_ap_refresh(
                 target_bssids=target_bssids,
                 wifi_username=username,
                 wifi_password=password,
+                preferred_ssid=pinned_ssid,
             )
+            if not pinned_ssid and wifi.get("ssid") and wifi.get("on_campus"):
+                pinned_ssid = str(wifi.get("ssid") or "").strip()
             if wifi.get("provisioned") and wifi.get("on_campus"):
                 _record_last_wifi_user(clean_user)
                 diff_wifi_user = False

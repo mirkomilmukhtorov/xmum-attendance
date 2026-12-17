@@ -5321,6 +5321,200 @@ console.log("IOS_PARITY_OK");
             real_obs.stop()
             self.assertFalse(real_obs._thread.is_alive())
 
+    def test_srun_captive_portal_and_same_ssid_pinning(self):
+        from unittest import mock
+        import urllib.parse
+        from xmum_attendance.srun import (
+            ensure_srun_portal_login,
+            is_enterprise_campus_ssid,
+            is_open_campus_ssid,
+            srun_chksum,
+            srun_encode_info,
+            srun_hmd5,
+        )
+        from xmum_attendance.wifi import (
+            build_windows_open_profile_xml,
+            ensure_campus_wifi,
+            select_best_visible_room_ap,
+        )
+        import xmum_attendance.app as app_mod
+
+        # 1. Open vs Enterprise SSID classification + Windows Open profile XML
+        self.assertTrue(is_open_campus_ssid("Student"))
+        self.assertTrue(is_open_campus_ssid("student"))
+        self.assertFalse(is_open_campus_ssid("Student-5G"))
+        self.assertTrue(is_enterprise_campus_ssid("Student-5G"))
+        self.assertFalse(is_enterprise_campus_ssid("Student"))
+        open_xml = build_windows_open_profile_xml("Student")
+        self.assertIn("<authentication>open</authentication>", open_xml)
+        self.assertIn("<useOneX>false</useOneX>", open_xml)
+
+        # 2. Exact Srun3000 crypto vectors (verified byte-for-byte against live srun.xmu.edu.my Portal.js)
+        tok = "6a8f12c9e0b74123a4567890bcdef01234567890abcdef1234567890abcdef12"
+        hmd5 = srun_hmd5("Test@Pass123!", tok)
+        info = srun_encode_info(username="DSC2502221", password="Test@Pass123!", ip="10.72.213.103", token=tok, ac_id="2")
+        chk = srun_chksum(token=tok, username="DSC2502221", hmd5=hmd5, ac_id="2", ip="10.72.213.103", info=info)
+        self.assertTrue(info.startswith("{SRBX1}2HJt//x55gBwcT9N2yP0Utb758zZHZPZ6"))
+        self.assertTrue(chk.startswith("7d1d9b30fd4dbf51"))
+
+        # 3. Srun portal auto-login, already-online shortcut, and different-student logout->login
+        srun_calls = []
+        state = {"online": True, "user": "CST2309001", "ip": "10.72.213.103"}
+
+        def fake_srun_get(url: str, _timeout: float) -> str:
+            parsed = urllib.parse.urlsplit(url)
+            q = urllib.parse.parse_qs(parsed.query)
+            cb = q["callback"][0]
+            srun_calls.append((parsed.path, {k: v[0] for k, v in q.items() if k not in ("callback", "_")}))
+            if parsed.path == "/cgi-bin/rad_user_info":
+                if state["online"]:
+                    return f"{cb}({json.dumps({'error': 'ok', 'user_name': state['user'], 'online_ip': state['ip']})})"
+                return f"{cb}({json.dumps({'error': 'not_online_error', 'client_ip': state['ip']})})"
+            if parsed.path == "/cgi-bin/get_challenge":
+                return f"{cb}({json.dumps({'error': 'ok', 'challenge': tok, 'client_ip': state['ip']})})"
+            if parsed.path == "/cgi-bin/srun_portal":
+                act = q.get("action", [""])[0]
+                if act == "logout":
+                    state["online"] = False
+                    state["user"] = ""
+                    return f"{cb}({json.dumps({'error': 'ok', 'res': 'ok'})})"
+                if act == "login":
+                    if q.get("username", [""])[0] == "BADUSER":
+                        return f"{cb}({json.dumps({'error': 'login_error', 'ecode': 'E2553', 'error_msg': 'Password error'})})"
+                    state["online"] = True
+                    state["user"] = q["username"][0]
+                    return f"{cb}({json.dumps({'error': 'ok', 'res': 'ok', 'suc_msg': 'login_ok', 'username': state['user'], 'client_ip': state['ip']})})"
+            return f"{cb}({{}})"
+
+        # Different student currently on Srun -> automatically logs out CST2309001 and logs in DSC2502221
+        res_sw = ensure_srun_portal_login("DSC2502221", "pw", get_fn=fake_srun_get, sleep_fn=lambda _: None)
+        self.assertTrue(res_sw["ok"])
+        self.assertTrue(res_sw["reauthenticated"])
+        self.assertEqual(state["user"], "DSC2502221")
+        paths = [p for p, _ in srun_calls]
+        self.assertEqual(paths, ["/cgi-bin/rad_user_info", "/cgi-bin/srun_portal", "/cgi-bin/get_challenge", "/cgi-bin/srun_portal"])
+        self.assertEqual(srun_calls[1][1]["action"], "logout")
+        self.assertEqual(srun_calls[1][1]["username"], "CST2309001")
+        self.assertEqual(srun_calls[3][1]["action"], "login")
+        self.assertEqual(srun_calls[3][1]["username"], "DSC2502221")
+
+        # Already logged in as same student -> short-circuits with 1 info call
+        srun_calls.clear()
+        res_same = ensure_srun_portal_login("DSC2502221", "pw", get_fn=fake_srun_get, sleep_fn=lambda _: None)
+        self.assertTrue(res_same["ok"])
+        self.assertTrue(res_same["already_online"])
+        self.assertEqual(len(srun_calls), 1)
+
+        # Auth error surfaces auth_failed=True cleanly
+        state["online"] = False
+        res_bad = ensure_srun_portal_login("BADUSER", "wrong", get_fn=fake_srun_get, sleep_fn=lambda _: None)
+        self.assertFalse(res_bad["ok"])
+        self.assertTrue(res_bad["auth_failed"])
+
+        # 4. Strict SSID pinning: Student stays on Student (runs Srun, never touches Student-5G or 802.1X)
+        srun_seen = []
+        targeted_cands = []
+        mac_cmds = []
+
+        def mock_mac_both(cmd):
+            mac_cmds.append(cmd)
+            if cmd == ["networksetup", "-listallhardwareports"]:
+                return 0, "Hardware Port: Wi-Fi\nDevice: en0\n", ""
+            if cmd == ["networksetup", "-listpreferredwirelessnetworks", "en0"]:
+                return 0, "Preferred networks on en0:\n\tStudent-5G\n\tStudent\n", ""
+            if cmd == ["ipconfig", "getifaddr", "en0"]:
+                return 0, "10.72.213.103\n", ""
+            return 0, "", ""
+
+        res_pin_student = ensure_campus_wifi(
+            lookup_fn=lambda _: "10.68.102.2",
+            run_fn=mock_mac_both,
+            sleep_fn=lambda _: None,
+            platform="darwin",
+            force_refresh=True,
+            forget_and_reauth=True,
+            preferred_ssid="Student",
+            target_bssids=["bc:62:0e:09:fe:99"],
+            wifi_username="DSC2502221",
+            wifi_password="pw",
+            targeted_connect_fn=lambda **kw: (
+                targeted_cands.append(list(kw["candidates"]))
+                or {"targeted": True, "switched": True, "refreshed": True, "ssid": "Student", "targeted_bssid": "bc:62:0e:09:fe:99", "on_campus": True, "address": "10.68.102.2"}
+            ),
+            srun_login_fn=lambda u, p, **kw: (srun_seen.append((u, kw.get("force_reauth"))) or {"ok": True, "srun_authenticated": True, "ip": "10.72.213.103"}),
+        )
+        self.assertTrue(res_pin_student["on_campus"])
+        self.assertEqual(res_pin_student["ssid"], "Student")
+        self.assertTrue(res_pin_student["srun_authenticated"])
+        self.assertEqual(targeted_cands, [["Student"]])
+        self.assertEqual(srun_seen, [("DSC2502221", True)])
+        # Must NOT remove Student-5G when pinned to Student
+        self.assertNotIn(["networksetup", "-removepreferredwirelessnetwork", "en0", "Student-5G"], mac_cmds)
+
+        # 5. Strict SSID pinning: Student-5G stays on Student-5G even when Student AP has stronger RSSI
+        visible_mixed = [
+            {"ssid": "Student", "bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -45},
+            {"ssid": "Student-5G", "bssid": "aa:bb:cc:dd:ee:02", "rssi_dbm": -62},
+        ]
+        pinned_5g = select_best_visible_room_ap(visible_mixed, ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"], candidates=["Student-5G"])
+        self.assertEqual([ap["ssid"] for ap in pinned_5g], ["Student-5G"])
+
+        win_cands = []
+        res_pin_5g = ensure_campus_wifi(
+            lookup_fn=lambda _: "10.68.102.2",
+            run_fn=lambda cmd: (0, "All User Profile : Student\nAll User Profile : Student-5G\n", "") if cmd[:3] == ["netsh", "wlan", "show"] else (0, "", ""),
+            sleep_fn=lambda _: None,
+            platform="win32",
+            force_refresh=True,
+            preferred_ssid="Student-5G",
+            target_bssids=["aa:bb:cc:dd:ee:02"],
+            targeted_connect_fn=lambda **kw: (
+                win_cands.append(list(kw["candidates"]))
+                or {"targeted": True, "switched": True, "ssid": "Student-5G", "on_campus": True, "address": "10.68.102.2"}
+            ),
+        )
+        self.assertEqual(res_pin_5g["ssid"], "Student-5G")
+        self.assertEqual(win_cands, [["Student-5G"]])
+
+        # 6. app._run_checkin_with_ap_refresh forwards preferred_ssid="Student" to re-auth and refresh calls
+        app_wifi_calls = []
+
+        def fake_app_wifi(**kw):
+            app_wifi_calls.append(dict(kw))
+            if not kw.get("force_refresh") and not kw.get("forget_and_reauth"):
+                return {"already_on_campus": True, "on_campus": True, "ssid": "Student"}
+            return {"switched": True, "refreshed": True, "reauthenticated": bool(kw.get("forget_and_reauth")), "ssid": kw.get("preferred_ssid") or "Student", "on_campus": True}
+
+        open_cls = {
+            "courseCode": "AIT103",
+            "roomName": "A1#201",
+            "settingId": "s1",
+            "studentCourseSign": "1",
+            "attendanceStatus": "0",
+        }
+        checkin_attempts = [0]
+
+        def fake_app_checkin(**kw):
+            if kw.get("status_only"):
+                return {"status": "status_only", "classes": [open_cls], "session": {"s": 1}, "semester_id": "2026/09"}
+            checkin_attempts[0] += 1
+            if checkin_attempts[0] == 1:
+                return {"status": "failed", "message": "Please ensure that you use your own campus ID to connect to the campus Wi-Fi (Student/Student-5G).", "classes": [open_cls]}
+            return {"status": "signed_in", "results": [open_cls], "classes": [open_cls], "session": {"s": 2}, "semester_id": "2026/09"}
+
+        with (
+            mock.patch.object(app_mod, "ensure_campus_wifi", side_effect=fake_app_wifi),
+            mock.patch.object(app_mod, "run_attendance_checkin", side_effect=fake_app_checkin),
+            mock.patch.object(app_mod, "should_skip_wifi_refresh", return_value=(True, "ok")),
+            mock.patch.object(app_mod, "check_room_ap_match", return_value={"status": "matched", "bssid": "bc:62:0e:09:fe:55"}),
+            mock.patch.object(app_mod, "get_known_room_bssids", return_value=["bc:62:0e:09:fe:55"]),
+        ):
+            out, _ = app_mod._run_checkin_with_ap_refresh("DSC2502221", "pw", do_refresh=True, sleep_fn=lambda _: None)
+        self.assertEqual(out["status"], "signed_in")
+        reauth_calls = [c for c in app_wifi_calls if c.get("forget_and_reauth")]
+        self.assertEqual(len(reauth_calls), 1)
+        self.assertEqual(reauth_calls[0].get("preferred_ssid"), "Student")
+
 
 if __name__ == "__main__":
     unittest.main()
