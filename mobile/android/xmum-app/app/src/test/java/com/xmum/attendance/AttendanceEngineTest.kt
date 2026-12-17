@@ -221,6 +221,7 @@ class AttendanceEngineTest {
         assertEquals("1 skip left", byCode["MAT315"]?.skipLabel)
         assertEquals("warn", byCode["MAT315"]?.skipTone)
         assertEquals("1–2 skips", byCode["AIT103"]?.skipLabel)
+        assertTrue(byCode["AIT103"]?.meta?.contains("3.4h buffer (1×2h or 2×1h)") == true)
         assertEquals(84, summary.overallRatePercent)
     }
 
@@ -243,6 +244,27 @@ class AttendanceEngineTest {
     @Test
     fun updaterSemverAndHostAllowlist() {
         assertTrue(UpdateChecker.isNewerVersion("v1.7.0", "1.6.6"))
+        assertTrue(UpdateChecker.isAllowedDownloadUrl("https://github.com/mirkomilmukhtorov/xmum-attendance/releases/download/v1.9.4/XMUM-Attendance-Android.apk"))
+        assertFalse(UpdateChecker.isAllowedDownloadUrl("https://evil.example.com/app.apk"))
+        assertEquals("2.5 MB", UpdateChecker.formatBytes(2_621_440L))
+        assertEquals(
+            "1.0 MB / 2.0 MB · 512 KB/s",
+            UpdateChecker.formatDownloadDetail(DownloadProgress(1_048_576L, 2_097_152L, 524_288L, 0.5f))
+        )
+        assertTrue(ReleaseUpdate("1.9.4", "v1.9.4", "https://github.com/org/repo/releases/download/v1.9.4/app.apk").isDirectApk)
+        assertFalse(ReleaseUpdate("1.9.4", "v1.9.4", "https://github.com/org/repo/releases/latest").isDirectApk)
+        val tmpApk = File.createTempFile("xmum-test-", ".apk")
+        try {
+            var threw = false
+            try {
+                UpdateChecker.downloadApk("https://evil.example.com/bad.apk", tmpApk)
+            } catch (_: SecurityException) {
+                threw = true
+            }
+            assertTrue(threw)
+        } finally {
+            tmpApk.delete()
+        }
         assertFalse(UpdateChecker.isNewerVersion("v1.6.6", "1.6.6"))
         assertTrue(UpdateChecker.isAllowedDownloadUrl("https://github.com/mirkomilmukhtorov/xmum-attendance/releases/download/v1.7.0/XMUM-Attendance-Android.apk"))
         assertFalse(UpdateChecker.isAllowedDownloadUrl("https://evil.example.com/app.apk"))

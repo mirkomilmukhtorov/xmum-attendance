@@ -4246,6 +4246,7 @@ const expectedRsa = process.argv[2];
         )
 
     def test_desktop_webview_bridge_security_flows_and_assets(self):
+        from xmum_attendance.client import get_kl_now
         from xmum_attendance.desktop_bridge import DesktopBridgeServer, DesktopController
 
         root = Path(__file__).resolve().parent.parent
@@ -4263,8 +4264,9 @@ const expectedRsa = process.argv[2];
         tray_updates = []
         quit_called = []
 
+        today_iso = get_kl_now()[0]
         skipped_morning = {
-            "arrangeDate": "2026-12-16",
+            "arrangeDate": today_iso,
             "courseCode": "CST401*",
             "courseName": "Software Engineering",
             "roomName": "A1#213",
@@ -4276,7 +4278,7 @@ const expectedRsa = process.argv[2];
             "studentCourseSign": "2",
         }
         signed_afternoon = {
-            "arrangeDate": "2026-12-16",
+            "arrangeDate": today_iso,
             "courseCode": "MAT203",
             "courseName": "Statistics",
             "roomName": "A4#G10",
@@ -4294,7 +4296,7 @@ const expectedRsa = process.argv[2];
                 raise AuthError("CAS rejected your password.", cas_code="PASSERROR")
             return {
                 "status": "signed_in",
-                "date_iso": "2026-12-16",
+                "date_iso": today_iso,
                 "semester_id": "2026/09",
                 "results": [signed_afternoon],
                 "classes": [skipped_morning, signed_afternoon],
@@ -4649,11 +4651,30 @@ const expectedRsa = process.argv[2];
         self.assertEqual(by_code["MAT315"]["ratePercent"], 83)
         self.assertEqual(by_code["MAT315"]["skipLabel"], "1 skip left")
         self.assertEqual(by_code["MAT315"]["skipTone"], "warn")
+        self.assertEqual(by_code["MAT315"]["skipBreakdown"], "")
+        self.assertNotIn("(", by_code["MAT315"]["meta"])
         self.assertAlmostEqual(by_code["MAT315"]["safeSkipHours"], 3.2, places=1)
 
         self.assertEqual(by_code["AIT103"]["skipLabel"], "1–2 skips")
         self.assertEqual(by_code["AIT103"]["safeSkipMin"], 1)
         self.assertEqual(by_code["AIT103"]["safeSkipMax"], 2)
+        self.assertEqual(by_code["AIT103"]["skipBreakdown"], "1×2h or 2×1h")
+        self.assertIn("3.4h buffer (1×2h or 2×1h)", by_code["AIT103"]["meta"])
+
+        # Short-session-only case (safeMin == 0, safeMax == 1 -> "1×1h only")
+        short_only = compute_attendance_summary(
+            [{"courseId": "9", "courseCode": "AIT103", "courseName": "Intro AI", "attendedCount": 14, "absentCount": 3, "attendedLearningTime": 26.5, "absenceHours": 5.5, "actualLearningTime": 32.0, "attendanceRatePercent": 83, "noPhysicalClass": False}],
+            [
+                {"courseId": "9", "courseCode": "AIT103", "arrangeDate": "2026-12-20", "startClassTime": "10:00", "endClassTime": "12:00", "studentCourseSign": "0"},
+                {"courseId": "9", "courseCode": "AIT103", "arrangeDate": "2026-12-21", "startClassTime": "10:00", "endClassTime": "11:00", "studentCourseSign": "0"},
+            ],
+            semester_id="2026/09",
+            today_iso="2026-12-16",
+            now_hhmm="16:00",
+        )
+        self.assertEqual(short_only["courses"][0]["skipLabel"], "1.5h left")
+        self.assertEqual(short_only["courses"][0]["skipBreakdown"], "1×1h only")
+        self.assertIn("1.5h buffer (1×1h only)", short_only["courses"][0]["meta"])
 
         self.assertEqual(by_code["CST100"]["skipLabel"], "0 skips left")
         self.assertEqual(by_code["CST100"]["skipTone"], "danger")
@@ -4781,11 +4802,22 @@ if (d16.weekLabel !== "W12" || d17.holiday !== "XMUM Day" || d25.weekLabel !== "
   throw new Error("Calendar mismatch: " + JSON.stringify({ d16, d17, d25 }));
 }
 const sum = mod.computeAttendanceSummary(
-  [{ courseId: "1", courseCode: "MAT315", courseName: "Time Series", attendedCount: 19, absentCount: 4, attendedLearningTime: 38, absenceHours: 8, actualLearningTime: 46, attendanceRatePercent: 83, noPhysicalClass: false }],
-  [0,1,2,3,4].map((i) => ({ courseId: "1", courseCode: "MAT315", arrangeDate: "2026-12-" + (20 + i), startClassTime: "13:00", endClassTime: "15:00", studentCourseSign: "0" })),
+  [
+    { courseId: "1", courseCode: "MAT315", courseName: "Time Series", attendedCount: 19, absentCount: 4, attendedLearningTime: 38, absenceHours: 8, actualLearningTime: 46, attendanceRatePercent: 83, noPhysicalClass: false },
+    { courseId: "2", courseCode: "AIT103", courseName: "Intro AI", attendedCount: 14, absentCount: 3, attendedLearningTime: 29, absenceHours: 5, actualLearningTime: 34, attendanceRatePercent: 85, noPhysicalClass: false }
+  ],
+  [
+    ...[0,1,2,3,4].map((i) => ({ courseId: "1", courseCode: "MAT315", arrangeDate: "2026-12-" + (20 + i), startClassTime: "13:00", endClassTime: "15:00", studentCourseSign: "0" })),
+    { courseId: "2", courseCode: "AIT103", arrangeDate: "2026-12-20", startClassTime: "10:00", endClassTime: "11:00", studentCourseSign: "0" },
+    { courseId: "2", courseCode: "AIT103", arrangeDate: "2026-12-21", startClassTime: "10:00", endClassTime: "12:00", studentCourseSign: "0" },
+    { courseId: "2", courseCode: "AIT103", arrangeDate: "2026-12-22", startClassTime: "10:00", endClassTime: "12:00", studentCourseSign: "0" },
+    { courseId: "2", courseCode: "AIT103", arrangeDate: "2026-12-23", startClassTime: "10:00", endClassTime: "11:00", studentCourseSign: "0" },
+    { courseId: "2", courseCode: "AIT103", arrangeDate: "2026-12-24", startClassTime: "10:00", endClassTime: "12:00", studentCourseSign: "0" }
+  ],
   { semesterId: "2026/09", todayISO: "2026-12-16", nowHHMM: "16:00" }
 );
-if (sum.overallRatePercent !== 83 || sum.courses[0].skipLabel !== "1 skip left") {
+const byCode = Object.fromEntries(sum.courses.map((c) => [c.courseCode, c]));
+if (byCode.MAT315.skipLabel !== "1 skip left" || byCode.AIT103.skipLabel !== "1–2 skips" || byCode.AIT103.skipBreakdown !== "1×2h or 2×1h" || !byCode.AIT103.meta.includes("3.4h buffer (1×2h or 2×1h)")) {
   throw new Error("Stats mismatch: " + JSON.stringify(sum));
 }
 console.log("IOS_PARITY_OK");
@@ -4868,6 +4900,426 @@ console.log("IOS_PARITY_OK");
             ctrl._index_semester_classes_locked(sem_rows, calendar=cal)
         self.assertEqual(len(ctrl._schedule_cache["2026-12-24"]["classes"]), 1)
         self.assertEqual(ctrl._schedule_cache["2026-12-25"]["classes"], [])
+
+    def test_desktop_update_smooth_progress_and_persistent_banner(self):
+        from unittest import mock
+        from xmum_attendance.desktop_bridge import DesktopController
+        from xmum_attendance.updater import _download_file
+
+        # 1. desktop.html uses persistent DOM patching (never wipes top-stack innerHTML) and smooth motion elements
+        root = Path(__file__).resolve().parent.parent
+        html_src = (root / "xmum_attendance" / "ui_assets" / "desktop.html").read_text(encoding="utf-8")
+        self.assertNotIn("elTopStack.innerHTML", html_src)
+        for token in (
+            "patchUpdateBanner",
+            "tickUpdProgress",
+            "upd-ring-arc",
+            "update-progress-drawer",
+            "upd-sheen",
+            "upd-check-path",
+            "dismissUpdateBannerSmooth",
+        ):
+            self.assertIn(token, html_src)
+
+        # 2. _download_file emits deduplicated on_progress strings and structured on_detail telemetry
+        chunks = [b"x" * 65536 for _ in range(8)]
+        total_len = sum(len(c) for c in chunks)
+
+        class _FakeResp:
+            headers = {"Content-Length": str(total_len)}
+
+            def __init__(self):
+                self._idx = 0
+
+            def read(self, _n=65536):
+                if self._idx >= len(chunks):
+                    return b""
+                out = chunks[self._idx]
+                self._idx += 1
+                return out
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        class _FakeOpener:
+            def open(self, _req, timeout=60.0):
+                return _FakeResp()
+
+        prog_msgs = []
+        detail_events = []
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "XMUM-Attendance-macOS.dmg"
+            with mock.patch("xmum_attendance.updater.urllib.request.build_opener", return_value=_FakeOpener()):
+                _download_file(
+                    "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/download/v1.9.4/XMUM-Attendance-macOS.dmg",
+                    dest,
+                    on_progress=prog_msgs.append,
+                    on_detail=detail_events.append,
+                )
+            self.assertEqual(dest.stat().st_size, total_len)
+
+        self.assertEqual(len(prog_msgs), len(set(prog_msgs)))
+        self.assertTrue(prog_msgs[-1].endswith("100%"))
+        self.assertGreaterEqual(len(detail_events), 2)
+        self.assertEqual(detail_events[0]["phase"], "downloading")
+        self.assertEqual(detail_events[-1]["progress"], 1.0)
+        self.assertEqual(detail_events[-1]["downloadedBytes"], total_len)
+        self.assertEqual(detail_events[-1]["totalBytes"], total_len)
+        self.assertFalse(detail_events[-1]["indeterminate"])
+
+        # 3. DesktopController structured on_detail progress, double-click guard, and restarting handoff
+        release_evt = threading.Event()
+        entered_evt = threading.Event()
+        apply_calls = []
+
+        def structured_apply(info, on_progress=None, on_detail=None):
+            apply_calls.append(info["version"])
+            entered_evt.set()
+            if on_detail:
+                on_detail({"phase": "connecting", "progress": 0.0, "indeterminate": True, "message": "Connecting to GitHub…"})
+                on_detail({
+                    "phase": "downloading",
+                    "progress": 0.5,
+                    "downloadedBytes": 12 * 1024 * 1024,
+                    "totalBytes": 24 * 1024 * 1024,
+                    "speedBps": 4 * 1024 * 1024,
+                    "indeterminate": False,
+                })
+            release_evt.wait(timeout=3.0)
+            if on_detail:
+                on_detail({"phase": "installing", "progress": 1.0, "indeterminate": True, "message": "Installing Attendance.app…"})
+            return {"status": "restarting", "message": "Update ready — restarting Attendance…"}
+
+        args = argparse.Namespace(reset=False, no_ap_sync=True, no_wifi_refresh=True, no_wifi_switch=True, status=True, code="", ap_hud=False)
+        ctrl = DesktopController(
+            args,
+            load_creds_fn=lambda: ("CST2309001", "pw"),
+            list_accounts_fn=lambda: ["CST2309001"],
+            load_prefs_fn=lambda: {"refresh_wifi": True, "auto_checkin_ap": False},
+            save_prefs_fn=lambda _p: None,
+            update_check_fn=lambda current_version="": {
+                "version": "1.9.4",
+                "tag": "v1.9.4",
+                "asset_url": "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/download/v1.9.4/XMUM-Attendance-macOS.dmg",
+            },
+            update_apply_fn=structured_apply,
+            enable_background_threads=False,
+        )
+        ctrl._poll_updates_bg()
+        u0 = ctrl.get_state()["update"]
+        self.assertEqual((u0["version"], u0["state"], u0["phase"]), ("1.9.4", "ready", "ready"))
+
+        self.assertTrue(ctrl.handle_action({"action": "apply_update"})["ok"])
+        self.assertTrue(entered_evt.wait(timeout=2.0))
+        # Second click while updating is ignored
+        self.assertTrue(ctrl.handle_action({"action": "apply_update"})["ok"])
+        self.assertEqual(len(apply_calls), 1)
+
+        deadline = time.time() + 2.0
+        u_dl = {}
+        while time.time() < deadline:
+            u_dl = ctrl.get_state()["update"]
+            if u_dl.get("phase") == "downloading":
+                break
+            time.sleep(0.01)
+        self.assertEqual(u_dl["phase"], "downloading")
+        self.assertAlmostEqual(u_dl["progress"], 0.5, places=2)
+        self.assertIn("12.0 MB / 24.0 MB", u_dl["note"])
+        self.assertIn("4.0 MB/s", u_dl["note"])
+
+        release_evt.set()
+        deadline = time.time() + 2.0
+        u_end = {}
+        while time.time() < deadline:
+            u_end = ctrl.get_state()["update"]
+            if u_end.get("state") == "restarting":
+                break
+            time.sleep(0.01)
+        self.assertEqual((u_end["state"], u_end["phase"], u_end["progress"]), ("restarting", "restarting", 1.0))
+
+        # 4. Legacy on_progress-only callable + error + dismiss_update compatibility
+        fail_once = [True]
+
+        def legacy_apply(info, on_progress=None):
+            if on_progress:
+                on_progress("Downloading update... 42%")
+            if fail_once[0]:
+                fail_once[0] = False
+                raise RuntimeError("Network interrupted")
+            if on_progress:
+                on_progress("Installing macOS update...")
+            return {"status": "updated_git", "message": "Updated! Reopen Attendance."}
+
+        ctrl2 = DesktopController(
+            args,
+            load_creds_fn=lambda: ("CST2309001", "pw"),
+            list_accounts_fn=lambda: ["CST2309001"],
+            load_prefs_fn=lambda: {"refresh_wifi": True, "auto_checkin_ap": False},
+            save_prefs_fn=lambda _p: None,
+            update_check_fn=lambda current_version="": {"version": "1.9.4", "tag": "v1.9.4"},
+            update_apply_fn=legacy_apply,
+            enable_background_threads=False,
+        )
+        ctrl2._poll_updates_bg()
+        ctrl2.handle_action({"action": "apply_update"})
+        deadline = time.time() + 2.0
+        u_err = {}
+        while time.time() < deadline:
+            u_err = ctrl2.get_state()["update"]
+            if u_err.get("state") == "error":
+                break
+            time.sleep(0.01)
+        self.assertEqual((u_err["state"], u_err["phase"]), ("error", "error"))
+        self.assertIn("Network interrupted", u_err["note"])
+
+        # Retry succeeds
+        ctrl2.handle_action({"action": "apply_update"})
+        deadline = time.time() + 2.0
+        u_done = {}
+        while time.time() < deadline:
+            u_done = ctrl2.get_state()["update"]
+            if u_done.get("state") == "done":
+                break
+            time.sleep(0.01)
+        self.assertEqual((u_done["state"], u_done["phase"], u_done["progress"]), ("done", "done", 1.0))
+
+        ctrl2.handle_action({"action": "dismiss_update"})
+        self.assertIsNone(ctrl2.get_state()["update"])
+
+    def test_wifi_adaptive_polling_backoff_and_visibility_pause(self):
+        from xmum_attendance.desktop_bridge import DesktopController, _compute_wifi_poll_interval
+
+        # Adaptive intervals: CoreWLAN campus = 10s, redacted/Windows campus = 20s, off-campus/none = 30s
+        self.assertEqual(
+            _compute_wifi_poll_interval({"ssid": "Student-5G", "bssid": "aa:bb:cc:dd:ee:ff", "redacted": False}, platform="darwin"),
+            10.0,
+        )
+        self.assertEqual(
+            _compute_wifi_poll_interval({"ssid": "Student-5G", "bssid": "", "redacted": True}, platform="darwin"),
+            20.0,
+        )
+        self.assertEqual(
+            _compute_wifi_poll_interval({"ssid": "Student-5G", "bssid": "aa:bb:cc:dd:ee:ff"}, platform="win32"),
+            20.0,
+        )
+        self.assertEqual(
+            _compute_wifi_poll_interval({"ssid": "HomeWiFi", "bssid": "11:22:33:44:55:66"}, platform="darwin"),
+            30.0,
+        )
+        self.assertEqual(_compute_wifi_poll_interval({}, platform="darwin"), 30.0)
+
+        # Visibility pause blocks Wi-Fi loop with 0 polls while hidden, then refreshes immediately on restore
+        poll_hits = []
+        hit_evt = threading.Event()
+
+        def fake_wifi():
+            poll_hits.append(time.monotonic())
+            hit_evt.set()
+            return {"ssid": "HomeWiFi", "bssid": ""}
+
+        args = argparse.Namespace(reset=False, no_ap_sync=True, no_wifi_refresh=True, no_wifi_switch=True, status=True, code="", ap_hud=False)
+        ctrl = DesktopController(
+            args,
+            load_creds_fn=lambda: ("CST2309001", "pw"),
+            list_accounts_fn=lambda: ["CST2309001"],
+            load_prefs_fn=lambda: {"refresh_wifi": True, "auto_checkin_ap": False},
+            save_prefs_fn=lambda _p: None,
+            wifi_info_fn=fake_wifi,
+            enable_background_threads=False,
+        )
+        ctrl.handle_action({"action": "set_visibility", "visible": False})
+        t = threading.Thread(target=ctrl._wifi_chip_loop, daemon=True)
+        t.start()
+        try:
+            # Stays completely paused while hidden
+            self.assertFalse(hit_evt.wait(timeout=0.12))
+            self.assertEqual(len(poll_hits), 0)
+
+            # Restoring visibility immediately wakes and polls once
+            ctrl.handle_action({"action": "set_visibility", "visible": True})
+            self.assertTrue(hit_evt.wait(timeout=1.0))
+            self.assertEqual(len(poll_hits), 1)
+        finally:
+            ctrl.shutdown()
+            t.join(timeout=1.0)
+        self.assertFalse(t.is_alive())
+
+    def test_offline_schedule_cache_today_jump_and_zero_poll_wifi_observer(self):
+        from xmum_attendance.client import get_kl_now, offset_date_iso
+        from xmum_attendance.credentials import clear_schedule_cache, load_schedule_cache, save_schedule_cache
+        from xmum_attendance.desktop_bridge import DesktopController
+        from xmum_attendance.room_ap import MacOSWifiObserver
+
+        # 1. desktop.html includes Quick Today jump pill and visibility pause wiring
+        root = Path(__file__).resolve().parent.parent
+        html_src = (root / "xmum_attendance" / "ui_assets" / "desktop.html").read_text(encoding="utf-8")
+        for token in ("today-jump-btn", "data-jump-today", "visibilitychange", "set_visibility"):
+            self.assertIn(token, html_src)
+
+        # 2. Offline schedule cache persists sanitized classes/stats/calendar with zero secrets and respects TTL
+        today_iso = get_kl_now()[0]
+        tomorrow_iso = offset_date_iso(today_iso, 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_file = Path(tmp) / "schedule-cache.json"
+            save_schedule_cache(
+                "CST2309001",
+                {
+                    "semesterId": "2026/09",
+                    "days": {
+                        today_iso: [
+                            {
+                                "arrangeDate": today_iso,
+                                "courseCode": "AIT103",
+                                "courseName": "Intro AI",
+                                "roomName": "A1#205",
+                                "startClassTime": "14:00",
+                                "endClassTime": "16:00",
+                                "settingId": "s_today",
+                                "studentCourseSign": "0",
+                                "secretToken": "MUST_NOT_BE_SAVED",
+                            }
+                        ],
+                        tomorrow_iso: [
+                            {
+                                "arrangeDate": tomorrow_iso,
+                                "courseCode": "MAT203",
+                                "courseName": "Statistics",
+                                "roomName": "A4#G10",
+                                "startClassTime": "10:00",
+                                "endClassTime": "12:00",
+                                "studentCourseSign": "0",
+                            }
+                        ],
+                    },
+                    "calendar": {"currentWeek": 12, "weeksByDate": {today_iso: 12, tomorrow_iso: 12}},
+                    "stats": {
+                        "semesterId": "2026/09",
+                        "thresholdPercent": 80,
+                        "overallRatePercent": 91,
+                        "atRiskCount": 0,
+                        "courses": [],
+                    },
+                },
+                cache_path=cache_file,
+                now_ts=1_700_000_000,
+            )
+            raw_txt = cache_file.read_text(encoding="utf-8")
+            self.assertNotIn("MUST_NOT_BE_SAVED", raw_txt)
+            loaded = load_schedule_cache("CST2309001", cache_path=cache_file, now_ts=1_700_000_100)
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded["days"][today_iso][0]["roomName"], "A1#205")
+            # Expired beyond 21 days returns None
+            self.assertIsNone(load_schedule_cache("CST2309001", cache_path=cache_file, now_ts=1_700_000_000 + 25 * 86400))
+
+            # 3. DesktopController hydrates offline cache and falls back to cached Today + instant Tomorrow/Stats offline
+            def offline_runner(_u, _p, **_kw):
+                raise RuntimeError("No internet connection")
+
+            args = argparse.Namespace(reset=False, no_ap_sync=True, no_wifi_refresh=True, no_wifi_switch=True, status=False, code="", ap_hud=False)
+            ctrl = DesktopController(
+                args,
+                checkin_runner=offline_runner,
+                fetch_date_fn=lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("Offline")),
+                fetch_stats_fn=lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("Offline")),
+                load_creds_fn=lambda: ("CST2309001", "pw"),
+                list_accounts_fn=lambda: ["CST2309001"],
+                load_prefs_fn=lambda: {"refresh_wifi": True, "auto_checkin_ap": False},
+                save_prefs_fn=lambda _p: None,
+                load_schedule_cache_fn=lambda u: load_schedule_cache(u, cache_path=cache_file, now_ts=1_700_000_100),
+                save_schedule_cache_fn=lambda u, s: save_schedule_cache(u, s, cache_path=cache_file, now_ts=1_700_000_200),
+                clear_schedule_cache_fn=lambda u=None: clear_schedule_cache(u, cache_path=cache_file),
+                enable_background_threads=False,
+            )
+            ctrl.start()
+            deadline = time.time() + 2.0
+            st = {}
+            while time.time() < deadline:
+                st = ctrl.get_state()
+                if st["view"].get("screen") == "today":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(st["view"]["screen"], "today")
+            self.assertEqual(st["view"]["kind"], "offline_cached")
+            self.assertTrue(st["view"]["offline"])
+            self.assertEqual(st["view"]["classes"][0]["roomName"], "A1#205")
+            self.assertFalse(st["view"]["classes"][0]["canCheckin"])
+
+            # Switching to Tomorrow and Stats works instantaneously offline
+            ctrl.handle_action({"action": "load_day", "dayKey": "tomorrow"})
+            st_tmr = ctrl.get_state()
+            self.assertEqual(st_tmr["view"]["screen"], "schedule")
+            self.assertEqual(st_tmr["view"]["classes"][0]["courseCode"], "MAT203")
+
+            ctrl.handle_action({"action": "load_stats", "forceRefresh": False})
+            st_stats = ctrl.get_state()
+            self.assertEqual(st_stats["view"]["screen"], "stats")
+            self.assertEqual(st_stats["view"]["overallRatePercent"], 91)
+
+            clear_schedule_cache("CST2309001", cache_path=cache_file)
+            self.assertIsNone(load_schedule_cache("CST2309001", cache_path=cache_file, now_ts=1_700_000_100))
+
+        # 4. Zero-poll event-driven Wi-Fi observer wakes only on OS event, never polls periodically
+        obs_holder = []
+        poll_count = []
+        first_poll = threading.Event()
+        second_poll = threading.Event()
+
+        class _FakeObserver:
+            def __init__(self, on_change):
+                self.on_change = on_change
+                self.stopped = False
+                obs_holder.append(self)
+
+            def start(self):
+                return True
+
+            def stop(self):
+                self.stopped = True
+
+        def counting_wifi():
+            poll_count.append(1)
+            if len(poll_count) == 1:
+                first_poll.set()
+            elif len(poll_count) >= 2:
+                second_poll.set()
+            return {"ssid": "Student-5G", "bssid": "aa:bb:cc:dd:ee:ff"}
+
+        args2 = argparse.Namespace(reset=False, no_ap_sync=True, no_wifi_refresh=True, no_wifi_switch=True, status=True, code="", ap_hud=False)
+        ctrl_ev = DesktopController(
+            args2,
+            load_creds_fn=lambda: ("CST2309001", "pw"),
+            list_accounts_fn=lambda: ["CST2309001"],
+            load_prefs_fn=lambda: {"refresh_wifi": True, "auto_checkin_ap": False},
+            save_prefs_fn=lambda _p: None,
+            wifi_info_fn=counting_wifi,
+            wifi_observer_cls=_FakeObserver,
+            enable_background_threads=False,
+        )
+        t_ev = threading.Thread(target=ctrl_ev._wifi_chip_loop, daemon=True)
+        t_ev.start()
+        try:
+            self.assertTrue(first_poll.wait(timeout=1.5))
+            # Zero periodic polls while idle
+            self.assertFalse(second_poll.wait(timeout=0.2))
+            self.assertEqual(len(poll_count), 1)
+            # Pushing a single OS event wakes it up cleanly after debounce
+            obs_holder[0].on_change()
+            self.assertTrue(second_poll.wait(timeout=1.5))
+            self.assertEqual(len(poll_count), 2)
+        finally:
+            ctrl_ev.shutdown()
+            t_ev.join(timeout=1.5)
+        self.assertTrue(obs_holder[0].stopped)
+
+        # 5. On macOS, verify real SCDynamicStore MacOSWifiObserver starts and stops cleanly
+        if sys.platform == "darwin":
+            real_obs = MacOSWifiObserver(lambda: None)
+            self.assertTrue(real_obs.start())
+            real_obs.stop()
+            self.assertFalse(real_obs._thread.is_alive())
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -173,7 +174,12 @@ def check_for_update(
     }
 
 
-def _download_file(url: str, dest: Path, on_progress: Optional[Callable[[str], None]] = None) -> None:
+def _download_file(
+    url: str,
+    dest: Path,
+    on_progress: Optional[Callable[[str], None]] = None,
+    on_detail: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> None:
     if not is_allowed_download_url(url):
         raise ValueError(f"Refusing untrusted update URL: {url}")
 
@@ -185,6 +191,25 @@ def _download_file(url: str, dest: Path, on_progress: Optional[Callable[[str], N
     with opener.open(req, timeout=60.0) as resp:
         total = int(resp.headers.get("Content-Length") or 0)
         downloaded = 0
+        start_t = time.monotonic()
+        last_emit_t = 0.0
+        last_speed_t = start_t
+        last_speed_bytes = 0
+        ewma_bps = 0.0
+        last_pct = -1
+
+        if on_detail:
+            on_detail(
+                {
+                    "phase": "downloading",
+                    "progress": 0.0 if total > 0 else None,
+                    "downloadedBytes": 0,
+                    "totalBytes": total,
+                    "speedBps": 0,
+                    "indeterminate": total <= 0,
+                }
+            )
+
         with open(dest, "wb") as fh:
             while True:
                 chunk = resp.read(65536)
@@ -192,15 +217,58 @@ def _download_file(url: str, dest: Path, on_progress: Optional[Callable[[str], N
                     break
                 fh.write(chunk)
                 downloaded += len(chunk)
-                if on_progress and total > 0:
-                    pct = min(100, int((downloaded * 100) / total))
-                    on_progress(f"Downloading update... {pct}%")
+                now = time.monotonic()
+
+                dt_speed = now - last_speed_t
+                if dt_speed >= 0.12:
+                    inst_bps = (downloaded - last_speed_bytes) / dt_speed
+                    ewma_bps = inst_bps if ewma_bps <= 0.0 else (0.35 * inst_bps + 0.65 * ewma_bps)
+                    last_speed_t = now
+                    last_speed_bytes = downloaded
+                elif ewma_bps <= 0.0 and (now - start_t) > 0.02:
+                    ewma_bps = downloaded / (now - start_t)
+
+                pct = min(100, int((downloaded * 100) / total)) if total > 0 else -1
+                finished = total > 0 and downloaded >= total
+
+                if on_detail and (finished or last_emit_t == 0.0 or (now - last_emit_t) >= 0.08):
+                    last_emit_t = now
+                    on_detail(
+                        {
+                            "phase": "downloading",
+                            "progress": min(1.0, downloaded / total) if total > 0 else None,
+                            "downloadedBytes": downloaded,
+                            "totalBytes": total,
+                            "speedBps": int(max(0.0, ewma_bps)),
+                            "indeterminate": total <= 0,
+                        }
+                    )
+
+                if on_progress and total > 0 and pct != last_pct:
+                    last_pct = pct
+                    on_progress(f"Downloading update… {pct}%")
+
+        if downloaded > 0:
+            if on_progress and total > 0 and last_pct < 100:
+                on_progress("Downloading update… 100%")
+            if on_detail:
+                on_detail(
+                    {
+                        "phase": "downloading",
+                        "progress": 1.0,
+                        "downloadedBytes": downloaded,
+                        "totalBytes": total if total > 0 else downloaded,
+                        "speedBps": int(max(0.0, ewma_bps)),
+                        "indeterminate": False,
+                    }
+                )
 
 
 def apply_update(
     update_info: Dict[str, Any],
     on_progress: Optional[Callable[[str], None]] = None,
     install_info: Optional[Dict[str, Any]] = None,
+    on_detail: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     """Download and install the new release matching the active installation type."""
     info = install_info or detect_install_mode()
@@ -208,10 +276,28 @@ def apply_update(
     asset_url = str(update_info.get("asset_url") or "")
     release_url = str(update_info.get("release_url") or f"https://github.com/{REPO_SLUG}/releases/latest")
 
+    def emit_phase(
+        phase: str,
+        message: str,
+        *,
+        progress: Optional[float] = None,
+        indeterminate: bool = True,
+    ) -> None:
+        if on_detail:
+            on_detail(
+                {
+                    "phase": phase,
+                    "message": message,
+                    "progress": progress,
+                    "indeterminate": indeterminate,
+                }
+            )
+        if on_progress:
+            on_progress(message)
+
     if mode == "git_checkout":
         repo_dir = Path(info["repo_dir"])
-        if on_progress:
-            on_progress("Pulling latest update...")
+        emit_phase("installing", "Pulling latest update…", progress=None, indeterminate=True)
         res = subprocess.run(["git", "-C", str(repo_dir), "pull", "--ff-only"], capture_output=True, text=True, check=False)
         if res.returncode != 0:
             raise RuntimeError(res.stderr.strip() or res.stdout.strip() or "git pull failed")
@@ -237,19 +323,21 @@ def apply_update(
         staged_app = tmp_dir / "Attendance.app"
         mnt_dir.mkdir(parents=True, exist_ok=True)
 
-        _download_file(asset_url, dmg_path, on_progress=on_progress)
+        emit_phase("connecting", "Connecting to GitHub…", progress=0.0, indeterminate=True)
+        _download_file(asset_url, dmg_path, on_progress=on_progress, on_detail=on_detail)
 
-        if on_progress:
-            on_progress("Installing macOS update...")
+        emit_phase("installing", "Mounting installer…", progress=1.0, indeterminate=True)
         subprocess.run(["hdiutil", "attach", "-nobrowse", "-quiet", "-mountpoint", str(mnt_dir), str(dmg_path)], check=True)
         try:
             src_app = mnt_dir / "Attendance.app"
             if not src_app.exists():
                 raise RuntimeError("Attendance.app not found inside DMG")
+            emit_phase("installing", "Installing Attendance.app…", progress=1.0, indeterminate=True)
             subprocess.run(["ditto", str(src_app), str(staged_app)], check=True)
         finally:
             subprocess.run(["hdiutil", "detach", "-quiet", str(mnt_dir)], check=False)
 
+        emit_phase("installing", "Finalizing update…", progress=1.0, indeterminate=True)
         subprocess.run(["xattr", "-cr", str(staged_app)], check=False)
 
         if os.access(app_path.parent, os.W_OK):
@@ -267,7 +355,7 @@ def apply_update(
             )
             os.chmod(swap_script, 0o700)
             subprocess.Popen(["/bin/sh", str(swap_script)], start_new_session=True)
-            return {"status": "restarting", "message": "Update ready — restarting Attendance..."}
+            return {"status": "restarting", "message": "Update ready — restarting Attendance…"}
 
         subprocess.run(["open", str(dmg_path)], check=False)
         if str(app_path).startswith("/Volumes/"):
@@ -277,13 +365,14 @@ def apply_update(
     if mode == "windows_exe":
         exe_path = Path(info["exe_path"])
         tmp_exe = exe_path.with_suffix(".exe.new")
-        _download_file(asset_url, tmp_exe, on_progress=on_progress)
+        emit_phase("connecting", "Connecting to GitHub…", progress=0.0, indeterminate=True)
+        _download_file(asset_url, tmp_exe, on_progress=on_progress, on_detail=on_detail)
+        emit_phase("installing", "Verifying update…", progress=1.0, indeterminate=True)
         if tmp_exe.stat().st_size < 500_000:
             tmp_exe.unlink(missing_ok=True)
             raise RuntimeError("Downloaded executable appears incomplete.")
 
-        if on_progress:
-            on_progress("Restarting with new version...")
+        emit_phase("restarting", "Restarting with new version…", progress=1.0, indeterminate=False)
         pid = os.getpid()
         bat_path = exe_path.parent / "_xmum_update.bat"
         bat_path.write_text(
@@ -297,7 +386,7 @@ def apply_update(
         )
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         subprocess.Popen(["cmd", "/c", str(bat_path)], creationflags=creationflags)
-        return {"status": "restarting", "message": "Update ready — restarting Attendance..."}
+        return {"status": "restarting", "message": "Update ready — restarting Attendance…"}
 
     webbrowser.open(release_url)
     return {"status": "opened_browser", "message": "Opened download page in browser."}

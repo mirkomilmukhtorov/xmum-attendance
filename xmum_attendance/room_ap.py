@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -294,6 +295,162 @@ def request_macos_location_access() -> bool:
         return True
     except Exception:
         return False
+
+
+class MacOSWifiObserver:
+    """Zero-poll event-driven macOS Wi-Fi change observer backed by SCDynamicStore + CFRunLoop."""
+
+    _PATTERNS = (
+        b"State:/Network/Interface/.*/AirPort",
+        b"State:/Network/Global/IPv4",
+    )
+
+    def __init__(self, on_change: Callable[[], None]) -> None:
+        self._on_change = on_change
+        self._stop_evt = threading.Event()
+        self._ready_evt = threading.Event()
+        self._started_ok = False
+        self._cf: Any = None
+        self._rl: Any = None
+        self._rl_lock = threading.Lock()
+        self._cb: Any = None
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self, timeout: float = 1.5) -> bool:
+        if sys.platform != "darwin":
+            return False
+        if self._thread is not None and self._thread.is_alive():
+            return self._started_ok
+        self._stop_evt.clear()
+        self._ready_evt.clear()
+        self._started_ok = False
+        self._thread = threading.Thread(target=self._run, name="macos-wifi-observer", daemon=True)
+        self._thread.start()
+        self._ready_evt.wait(timeout=timeout)
+        return self._started_ok
+
+    def stop(self, timeout: float = 1.0) -> None:
+        self._stop_evt.set()
+        with self._rl_lock:
+            cf = self._cf
+            rl = self._rl
+        if cf is not None and rl:
+            try:
+                cf.CFRunLoopStop(rl)
+            except Exception:
+                pass
+        t = self._thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=timeout)
+
+    def _run(self) -> None:
+        cf = None
+        sc = None
+        store = None
+        source = None
+        rl = None
+        cf_strings: List[Any] = []
+        patterns_arr = None
+        name_str = None
+        mode_val = None
+        try:
+            cf = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+            sc = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration")
+
+            cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+            cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+            cf.CFArrayCreate.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_long, ctypes.c_void_p]
+            cf.CFArrayCreate.restype = ctypes.c_void_p
+            cf.CFRelease.argtypes = [ctypes.c_void_p]
+            cf.CFRelease.restype = None
+            cf.CFRetain.argtypes = [ctypes.c_void_p]
+            cf.CFRetain.restype = ctypes.c_void_p
+            cf.CFRunLoopGetCurrent.argtypes = []
+            cf.CFRunLoopGetCurrent.restype = ctypes.c_void_p
+            cf.CFRunLoopAddSource.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+            cf.CFRunLoopAddSource.restype = None
+            cf.CFRunLoopRemoveSource.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+            cf.CFRunLoopRemoveSource.restype = None
+            cf.CFRunLoopRun.argtypes = []
+            cf.CFRunLoopRun.restype = None
+            cf.CFRunLoopStop.argtypes = [ctypes.c_void_p]
+            cf.CFRunLoopStop.restype = None
+
+            cb_type = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+            sc.SCDynamicStoreCreate.argtypes = [ctypes.c_void_p, ctypes.c_void_p, cb_type, ctypes.c_void_p]
+            sc.SCDynamicStoreCreate.restype = ctypes.c_void_p
+            sc.SCDynamicStoreSetNotificationKeys.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+            sc.SCDynamicStoreSetNotificationKeys.restype = ctypes.c_bool
+            sc.SCDynamicStoreCreateRunLoopSource.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long]
+            sc.SCDynamicStoreCreateRunLoopSource.restype = ctypes.c_void_p
+
+            def _on_store_event(_store: Any, _keys: Any, _info: Any) -> None:
+                if self._stop_evt.is_set():
+                    return
+                try:
+                    self._on_change()
+                except Exception:
+                    pass
+
+            self._cb = cb_type(_on_store_event)
+            k_utf8 = 0x08000100
+            name_str = cf.CFStringCreateWithCString(None, b"com.xmum.attendance.wifi", k_utf8)
+            store = sc.SCDynamicStoreCreate(None, name_str, self._cb, None)
+            if not store:
+                self._ready_evt.set()
+                return
+
+            for pat in self._PATTERNS:
+                s_ptr = cf.CFStringCreateWithCString(None, pat, k_utf8)
+                if s_ptr:
+                    cf_strings.append(s_ptr)
+            arr_vals = (ctypes.c_void_p * len(cf_strings))(*cf_strings)
+            arr_cbs = ctypes.c_void_p.in_dll(cf, "kCFTypeArrayCallBacks")
+            patterns_arr = cf.CFArrayCreate(None, arr_vals, len(cf_strings), ctypes.byref(arr_cbs))
+            if not patterns_arr or not sc.SCDynamicStoreSetNotificationKeys(store, None, patterns_arr):
+                self._ready_evt.set()
+                return
+
+            source = sc.SCDynamicStoreCreateRunLoopSource(None, store, 0)
+            if not source:
+                self._ready_evt.set()
+                return
+
+            mode_val = ctypes.c_void_p.in_dll(cf, "kCFRunLoopDefaultMode").value
+            rl = cf.CFRunLoopGetCurrent()
+            if not rl or not mode_val:
+                self._ready_evt.set()
+                return
+            cf.CFRetain(rl)
+            cf.CFRunLoopAddSource(rl, source, mode_val)
+
+            with self._rl_lock:
+                self._cf = cf
+                self._rl = rl
+            self._started_ok = True
+            self._ready_evt.set()
+
+            if not self._stop_evt.is_set():
+                cf.CFRunLoopRun()
+        except Exception:
+            self._started_ok = False
+            self._ready_evt.set()
+        finally:
+            with self._rl_lock:
+                self._rl = None
+                self._cf = None
+            if cf is not None:
+                try:
+                    if rl and source and mode_val:
+                        cf.CFRunLoopRemoveSource(rl, source, mode_val)
+                except Exception:
+                    pass
+                for ptr in (source, store, patterns_arr, name_str, rl, *cf_strings):
+                    if ptr:
+                        try:
+                            cf.CFRelease(ptr)
+                        except Exception:
+                            pass
 
 
 def _default_run(cmd: List[str]) -> tuple[int, str, str]:

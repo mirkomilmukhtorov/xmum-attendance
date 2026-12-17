@@ -32,6 +32,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.WindowInsetsControllerCompat
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -73,6 +74,8 @@ class MainActivity : AppCompatActivity() {
     private var prewarmRunning = false
     private var lastTodayOutcome: CheckinOutcome? = null
     private var reducedMotion = false
+    private var pendingInstallApk: File? = null
+    private var updateInProgress = false
 
     private val cBg = Color.parseColor("#F5F5F7")
     private val cSurface = Color.parseColor("#FFFFFF")
@@ -410,6 +413,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        val apk = pendingInstallApk
+        if (apk != null && apk.isFile && packageManager.canRequestPackageInstalls()) {
+            pendingInstallApk = null
+            launchApkInstaller(apk)
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         executor.shutdownNow()
@@ -470,35 +482,236 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun launchApkInstaller(apkFile: File) {
+        val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", apkFile)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(intent)
+    }
+
     private fun showUpdateBanner(upd: ReleaseUpdate) {
         updateBannerSlot.removeAllViews()
         val bar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = roundedBg(cSuccessBg, 16)
-            setPadding(dp(14), dp(10), dp(10), dp(10))
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(cSuccessBg, 16, cSuccessBorder, 1)
+            setPadding(dp(14), dp(10), dp(12), dp(10))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(12) }
         }
-        val txt = TextView(this).apply {
+
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val copyCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+        val titleTv = TextView(this).apply {
             text = "v${upd.version} available"
             setTextColor(cSuccessFg)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             setTypeface(null, Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            maxLines = 1
         }
-        val btn = makeButton("Update", primary = true) {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(upd.downloadUrl)))
+        val noteTv = TextView(this).apply {
+            text = "Login stays saved"
+            setTextColor(cMuted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            maxLines = 2
+        }
+        copyCol.addView(titleTv)
+        copyCol.addView(noteTv)
+
+        val pctPill = makePill("0%", Color.WHITE, cSuccessFg).apply {
+            visibility = View.GONE
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+        }
+
+        val laterTv = TextView(this).apply {
+            text = "Later"
+            setTextColor(cMuted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            setOnClickListener {
+                if (updateInProgress) return@setOnClickListener
+                if (reducedMotion) {
+                    updateBannerSlot.removeAllViews()
+                    updateBannerSlot.visibility = View.GONE
+                } else {
+                    bar.animate().alpha(0f).translationY(-dp(6).toFloat()).setDuration(170)
+                        .setInterpolator(appleEaseOut)
+                        .withEndAction {
+                            updateBannerSlot.removeAllViews()
+                            updateBannerSlot.visibility = View.GONE
+                        }.start()
+                }
+            }
+        }
+
+        val progTrack = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 1000
+            progress = 0
+            isIndeterminate = false
+            visibility = View.GONE
+            progressTintList = android.content.res.ColorStateList.valueOf(cPrimary)
+            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#CFE6D8"))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(6)
+            ).apply { topMargin = dp(9) }
+        }
+
+        var progAnim: ObjectAnimator? = null
+        fun setSmoothProgress(target: Int) {
+            val clamped = target.coerceIn(0, 1000)
+            if (reducedMotion) {
+                progTrack.progress = clamped
+                return
+            }
+            progAnim?.cancel()
+            progAnim = ObjectAnimator.ofInt(progTrack, "progress", progTrack.progress, clamped).apply {
+                duration = 140L
+                interpolator = appleEaseOut
+                start()
+            }
+        }
+
+        lateinit var btn: Button
+        fun startInAppUpdate() {
+            if (updateInProgress) return
+            if (!upd.isDirectApk) {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(upd.downloadUrl)))
+                return
+            }
+            updateInProgress = true
+            bar.background = roundedBg(cSuccessBg, 16, cSuccessBorder, 1)
+            titleTv.setTextColor(cSuccessFg)
+            titleTv.text = "Preparing v${upd.version}…"
+            noteTv.text = "Connecting to GitHub…"
+            btn.visibility = View.GONE
+            laterTv.visibility = View.GONE
+            pctPill.visibility = View.VISIBLE
+            pctPill.text = "…"
+            progTrack.visibility = View.VISIBLE
+            progTrack.isIndeterminate = true
+            progTrack.progress = 0
+
+            val ver = currentVersionName()
+            executor.execute {
+                try {
+                    val updatesDir = File(cacheDir, "updates").apply { mkdirs() }
+                    updatesDir.listFiles()?.forEach { f ->
+                        if (f.name.endsWith(".apk") || f.name.endsWith(".tmp")) f.delete()
+                    }
+                    val destApk = File(updatesDir, "XMUM-Attendance-${upd.version}.apk")
+                    val downloaded = UpdateChecker.downloadApk(
+                        url = upd.downloadUrl,
+                        destFile = destApk,
+                        currentVersion = ver
+                    ) { p ->
+                        safeUi {
+                            titleTv.text = "Downloading v${upd.version}"
+                            noteTv.text = UpdateChecker.formatDownloadDetail(p)
+                            if (p.progress != null) {
+                                progTrack.isIndeterminate = false
+                                val pctInt = kotlin.math.round(p.progress * 100f).toInt().coerceIn(0, 100)
+                                pctPill.text = "$pctInt%"
+                                setSmoothProgress((p.progress * 1000f).toInt())
+                            } else {
+                                progTrack.isIndeterminate = true
+                                pctPill.text = "…"
+                            }
+                        }
+                    }
+                    safeUi {
+                        updateInProgress = false
+                        progTrack.isIndeterminate = false
+                        setSmoothProgress(1000)
+                        if (packageManager.canRequestPackageInstalls()) {
+                            titleTv.text = "Ready to install v${upd.version}"
+                            noteTv.text = "Confirm update in Android installer"
+                            pctPill.text = "Install"
+                            btn.text = "Install"
+                            btn.visibility = View.VISIBLE
+                            pctPill.visibility = View.GONE
+                            btn.setOnClickListener { launchApkInstaller(downloaded) }
+                            launchApkInstaller(downloaded)
+                        } else {
+                            pendingInstallApk = downloaded
+                            titleTv.text = "Allow app installs"
+                            noteTv.text = "Enable XMUM Attendance in Settings, then return here"
+                            pctPill.visibility = View.GONE
+                            btn.text = "Open Settings"
+                            btn.visibility = View.VISIBLE
+                            btn.setOnClickListener {
+                                val settingsIntent = Intent(
+                                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                    Uri.parse("package:$packageName")
+                                )
+                                startActivity(settingsIntent)
+                            }
+                            startActivity(
+                                Intent(
+                                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                    Uri.parse("package:$packageName")
+                                )
+                            )
+                        }
+                    }
+                } catch (exc: Exception) {
+                    safeUi {
+                        updateInProgress = false
+                        bar.background = roundedBg(cDangerBg, 16, cDangerBorder, 1)
+                        titleTv.setTextColor(cDangerFg)
+                        titleTv.text = "Update failed"
+                        noteTv.text = exc.message?.take(120) ?: "Could not download APK."
+                        progTrack.visibility = View.GONE
+                        pctPill.visibility = View.GONE
+                        laterTv.visibility = View.VISIBLE
+                        btn.text = "Retry"
+                        btn.visibility = View.VISIBLE
+                        btn.setOnClickListener { startInAppUpdate() }
+                    }
+                }
+            }
+        }
+
+        btn = makeButton("Update", primary = true) {
+            startInAppUpdate()
         }.apply {
             setPadding(dp(14), dp(6), dp(14), dp(6))
             minHeight = dp(34)
         }
-        bar.addView(txt)
-        bar.addView(btn)
+
+        topRow.addView(copyCol)
+        topRow.addView(laterTv)
+        topRow.addView(btn)
+        topRow.addView(pctPill)
+        bar.addView(topRow)
+        bar.addView(progTrack)
+
         updateBannerSlot.addView(bar)
         updateBannerSlot.visibility = View.VISIBLE
+        if (!reducedMotion) {
+            bar.alpha = 0f
+            bar.translationY = -dp(6).toFloat()
+            bar.animate().alpha(1f).translationY(0f).setDuration(240)
+                .setInterpolator(appleEaseOut).start()
+        }
     }
 
     private fun startInitialFlow() {
@@ -939,6 +1152,18 @@ class MainActivity : AppCompatActivity() {
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { marginStart = dp(6) }
+            })
+        }
+        if (kotlin.math.abs(activeDayOffset) >= 2L) {
+            bar.addView(makePill("Today", cSuccessBg, cSuccessFg).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setPadding(dp(8), dp(3), dp(8), dp(3))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(6) }
+                attachApplePressScale(this)
+                setOnClickListener { loadScheduleOffset(0L) }
             })
         }
         bar.addView(spacer)

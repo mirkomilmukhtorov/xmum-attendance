@@ -764,21 +764,45 @@ object AttendanceClient {
         return if (kotlin.math.abs(r - whole) < 0.05) "${whole.toInt()}h" else String.format(Locale.ENGLISH, "%.1fh", r)
     }
 
-    private fun countSkippable(durations: List<Double>, budget: Double, reverse: Boolean): Int {
-        if (durations.isEmpty() || budget <= 1e-6) return 0
+    private fun pickSkippable(durations: List<Double>, budget: Double, reverse: Boolean): List<Double> {
+        if (durations.isEmpty() || budget <= 1e-6) return emptyList()
         val ordered = if (reverse) durations.sortedDescending() else durations.sorted()
         var used = 0.0
-        var count = 0
+        val picked = ArrayList<Double>()
         for (d in ordered) {
             if (d <= 0.0) continue
             if (used + d <= budget + 1e-6) {
                 used += d
-                count++
+                picked.add(d)
             } else {
                 break
             }
         }
-        return count
+        return picked
+    }
+
+    private fun countSkippable(durations: List<Double>, budget: Double, reverse: Boolean): Int {
+        return pickSkippable(durations, budget, reverse).size
+    }
+
+    private fun formatDurationCombo(picked: List<Double>): String {
+        if (picked.isEmpty()) return ""
+        val grouped = LinkedHashMap<String, Int>()
+        for (d in picked) {
+            val key = formatHours(d)
+            grouped[key] = (grouped[key] ?: 0) + 1
+        }
+        return grouped.entries.joinToString("+") { (lbl, cnt) -> "${cnt}×$lbl" }
+    }
+
+    private fun formatSkipBreakdown(remDurs: List<Double>, safeSkipH: Double, safeMin: Int, safeMax: Int): String {
+        if (safeMax <= 0 || safeMin == safeMax) return ""
+        val shortCombo = formatDurationCombo(pickSkippable(remDurs, safeSkipH, reverse = false))
+        if (shortCombo.isBlank()) return ""
+        if (safeMin == 0) return "$shortCombo only"
+        val longCombo = formatDurationCombo(pickSkippable(remDurs, safeSkipH, reverse = true))
+        if (longCombo.isBlank() || longCombo == shortCombo) return shortCombo
+        return "$longCombo or $shortCombo"
     }
 
     private fun optDoubleSafe(obj: JSONObject, key: String): Double {
@@ -971,11 +995,15 @@ object AttendanceClient {
                 )
             }
 
+            val skipBreakdown = if (remCount > 0) formatSkipBreakdown(remDurs, safeSkipH, safeMin, safeMax) else ""
             val metaParts = ArrayList<String>()
             if (conductedH > 0.0) metaParts.add("${formatHours(attendedH)}/${formatHours(conductedH)}")
             if (absentCnt > 0) metaParts.add("$absentCnt absent") else if (conductedH > 0.0) metaParts.add("0 absent")
             if (remCount > 0) metaParts.add("$remCount left")
-            if (remCount > 0 && safeSkipH > 0.0) metaParts.add("${formatHours(safeSkipH)} buffer")
+            if (remCount > 0 && safeSkipH > 0.0) {
+                val buf = "${formatHours(safeSkipH)} buffer"
+                metaParts.add(if (skipBreakdown.isNotBlank()) "$buf ($skipBreakdown)" else buf)
+            }
 
             val title = listOf(code, name).filter { it.isNotBlank() }.joinToString(" ").ifBlank { "Course" }
             stats.add(

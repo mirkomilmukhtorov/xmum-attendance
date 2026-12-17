@@ -1667,21 +1667,47 @@ function fmtHoursShort(v) {
   return Math.abs(r - Math.round(r)) < 0.05 ? `${Math.round(r)}h` : `${r.toFixed(1)}h`;
 }
 
-function countSkippableSessions(durations, budget, desc) {
-  if (!Array.isArray(durations) || durations.length === 0 || budget <= 1e-6) return 0;
+function pickSkippableSessions(durations, budget, desc) {
+  if (!Array.isArray(durations) || durations.length === 0 || budget <= 1e-6) return [];
   const sorted = durations.slice().sort((a, b) => (desc ? b - a : a - b));
   let used = 0;
-  let count = 0;
+  const picked = [];
   for (const d of sorted) {
     if (d <= 0) continue;
     if (used + d <= budget + 1e-6) {
       used += d;
-      count += 1;
+      picked.push(d);
     } else {
       break;
     }
   }
-  return count;
+  return picked;
+}
+
+function countSkippableSessions(durations, budget, desc) {
+  return pickSkippableSessions(durations, budget, desc).length;
+}
+
+function formatDurationCombo(picked) {
+  if (!picked || picked.length === 0) return "";
+  const counts = new Map();
+  for (const d of picked) {
+    const lbl = fmtHoursShort(d);
+    counts.set(lbl, (counts.get(lbl) || 0) + 1);
+  }
+  return Array.from(counts.entries())
+    .map(([lbl, cnt]) => `${cnt}×${lbl}`)
+    .join("+");
+}
+
+function formatSkipBreakdown(remDurs, safeSkipH, safeMin, safeMax) {
+  if (safeMax <= 0 || safeMin === safeMax) return "";
+  const shortCombo = formatDurationCombo(pickSkippableSessions(remDurs, safeSkipH, false));
+  if (!shortCombo) return "";
+  if (safeMin === 0) return `${shortCombo} only`;
+  const longCombo = formatDurationCombo(pickSkippableSessions(remDurs, safeSkipH, true));
+  if (!longCombo || longCombo === shortCombo) return shortCombo;
+  return `${longCombo} or ${shortCombo}`;
 }
 
 function computeAttendanceSummary(
@@ -1814,12 +1840,16 @@ function computeAttendanceSummary(
       rateTone = ratePct == null || ratePct >= 85 ? "success" : "warn";
     }
 
+    const skipBreakdown = remCount > 0 ? formatSkipBreakdown(remDurs, safeSkipH, safeMin, safeMax) : "";
     const metaParts = [];
     if (conductedH > 0) metaParts.push(`${fmtHoursShort(attendedH)}/${fmtHoursShort(conductedH)}`);
     if (absentCount > 0) metaParts.push(`${absentCount} absent`);
     else if (conductedH > 0) metaParts.push("0 absent");
     if (remCount > 0) metaParts.push(`${remCount} left`);
-    if (remCount > 0 && safeSkipH > 0) metaParts.push(`${fmtHoursShort(safeSkipH)} buffer`);
+    if (remCount > 0 && safeSkipH > 0) {
+      const buf = `${fmtHoursShort(safeSkipH)} buffer`;
+      metaParts.push(skipBreakdown ? `${buf} (${skipBreakdown})` : buf);
+    }
 
     courses.push({
       courseId: cid,
@@ -1834,6 +1864,7 @@ function computeAttendanceSummary(
       safeSkipHours: safeSkipH,
       safeSkipMin: safeMin,
       safeSkipMax: safeMax,
+      skipBreakdown,
       skipLabel,
       skipTone,
       meta: metaParts.join(" · ") || "No records yet",

@@ -251,42 +251,289 @@
     .top-stack {
       display: flex;
       flex-direction: column;
-      gap: 10px;
-      margin-bottom: 10px;
       flex-shrink: 0;
     }
 
-    .top-stack:empty { display: none; margin-bottom: 0; }
+    .top-stack:empty { display: none; }
+
+    .update-wrap {
+      display: grid;
+      grid-template-rows: 0fr;
+      margin-bottom: 0;
+      opacity: 0;
+      transform: translateY(-6px) scale(0.985);
+      transition:
+        grid-template-rows 280ms var(--ease-apple-drawer),
+        margin-bottom 280ms var(--ease-apple-drawer),
+        opacity 220ms var(--ease-apple-out),
+        transform 260ms var(--ease-apple-out);
+      will-change: transform, opacity;
+    }
+
+    .update-wrap.is-open {
+      grid-template-rows: 1fr;
+      margin-bottom: 10px;
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+
+    .update-wrap.is-leaving {
+      grid-template-rows: 0fr;
+      margin-bottom: 0;
+      opacity: 0;
+      transform: translateY(-4px) scale(0.985);
+      pointer-events: none;
+      transition:
+        grid-template-rows 190ms var(--ease-apple-out),
+        margin-bottom 190ms var(--ease-apple-out),
+        opacity 150ms var(--ease-apple-out),
+        transform 180ms var(--ease-apple-out);
+    }
+
+    .update-wrap-clip {
+      overflow: hidden;
+      min-height: 0;
+    }
 
     .update-banner {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      padding: 10px 12px 10px 14px;
+      padding: 10px 12px;
       border-radius: 14px;
       background: var(--success-bg);
       border: 1px solid var(--success-border);
-      animation: bannerIn 240ms var(--ease-apple-out) both;
+      transition:
+        background-color 220ms var(--ease-apple-out),
+        border-color 220ms var(--ease-apple-out);
     }
 
-    @keyframes bannerIn {
-      from { opacity: 0; transform: translateY(-6px) scale(0.985); }
-      to { opacity: 1; transform: translateY(0) scale(1); }
+    .update-banner[data-state="error"] {
+      background: var(--danger-bg);
+      border-color: var(--danger-border);
     }
 
-    .update-copy { min-width: 0; }
+    .update-banner.is-error-shake {
+      animation: updErrorShake 320ms var(--ease-apple-out);
+    }
+
+    @keyframes updErrorShake {
+      0%, 100% { transform: translate3d(0, 0, 0); }
+      22% { transform: translate3d(-3px, 0, 0); }
+      48% { transform: translate3d(3px, 0, 0); }
+      74% { transform: translate3d(-1.5px, 0, 0); }
+    }
+
+    .update-main {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    /* Concentric animated status disc + circular progress ring */
+    .update-disc {
+      position: relative;
+      width: 34px;
+      height: 34px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.92);
+      color: var(--success-fg);
+      box-shadow:
+        0 1px 2px rgba(15, 92, 58, 0.10),
+        0 0 0 1px rgba(15, 92, 58, 0.08);
+      flex-shrink: 0;
+      display: grid;
+      place-items: center;
+      transition:
+        background-color 220ms var(--ease-apple-out),
+        color 220ms var(--ease-apple-out),
+        box-shadow 220ms var(--ease-apple-out);
+    }
+
+    .update-banner[data-phase="connecting"] .update-disc,
+    .update-banner[data-phase="downloading"] .update-disc,
+    .update-banner[data-phase="installing"] .update-disc {
+      box-shadow: 0 1px 2px rgba(15, 92, 58, 0.06);
+    }
+
+    .update-banner[data-state="error"] .update-disc {
+      color: var(--danger-fg);
+      box-shadow:
+        0 1px 2px rgba(185, 28, 28, 0.10),
+        0 0 0 1px rgba(185, 28, 28, 0.12);
+    }
+
+    .upd-ripple {
+      position: absolute;
+      inset: 0;
+      border-radius: 999px;
+      border: 1.5px solid var(--action);
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .update-banner[data-phase="restarting"] .upd-ripple,
+    .update-banner[data-phase="done"] .upd-ripple {
+      animation: updRippleOut 560ms var(--ease-apple-out) 40ms 1 both;
+    }
+
+    @keyframes updRippleOut {
+      0% { transform: scale(0.92); opacity: 0.45; }
+      100% { transform: scale(1.32); opacity: 0; }
+    }
+
+    .upd-ring {
+      position: absolute;
+      inset: 0;
+      transform: rotate(-90deg);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 220ms var(--ease-apple-out);
+    }
+
+    .update-banner[data-phase="connecting"] .upd-ring,
+    .update-banner[data-phase="downloading"] .upd-ring,
+    .update-banner[data-phase="installing"] .upd-ring {
+      opacity: 1;
+    }
+
+    .upd-ring-track {
+      stroke: rgba(15, 92, 58, 0.14);
+    }
+
+    .upd-ring-arc {
+      stroke: var(--action);
+      stroke-dasharray: 87.9646;
+      stroke-dashoffset: 87.9646;
+    }
+
+    .update-banner[data-ring-mode="indeterminate"] .upd-ring {
+      animation: updRingSpin 1.15s linear infinite;
+    }
+
+    .update-banner[data-ring-mode="indeterminate"] .upd-ring-arc {
+      stroke-dasharray: 26 62;
+      stroke-dashoffset: 0;
+    }
+
+    @keyframes updRingSpin {
+      from { transform: rotate(-90deg); }
+      to { transform: rotate(270deg); }
+    }
+
+    /* Apple-Craft contextual icon blur-scale crossfade */
+    .upd-glyph {
+      position: absolute;
+      inset: 0;
+      display: grid;
+      place-items: center;
+      opacity: 0;
+      transform: scale(0.35);
+      filter: blur(3px);
+      pointer-events: none;
+      transition:
+        opacity 240ms var(--ease-apple-out),
+        transform 280ms var(--ease-apple-out),
+        filter 240ms var(--ease-apple-out);
+    }
+
+    .update-banner[data-phase="ready"] .upd-glyph-ready,
+    .update-banner[data-phase="connecting"] .upd-glyph-download,
+    .update-banner[data-phase="downloading"] .upd-glyph-download,
+    .update-banner[data-phase="installing"] .upd-glyph-install,
+    .update-banner[data-phase="restarting"] .upd-glyph-done,
+    .update-banner[data-phase="done"] .upd-glyph-done,
+    .update-banner[data-phase="error"] .upd-glyph-error {
+      opacity: 1;
+      transform: scale(1);
+      filter: blur(0);
+    }
+
+    .upd-glyph-ready .upd-arrow-group {
+      transition: transform 180ms var(--ease-apple-out);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .update-banner:has(#btn-upd-apply:hover) .upd-glyph-ready .upd-arrow-group {
+        transform: translateY(1.5px);
+      }
+    }
+
+    .update-banner[data-phase="connecting"] .upd-glyph-download svg,
+    .update-banner[data-phase="downloading"] .upd-glyph-download svg {
+      animation: updArrowFloat 1.35s var(--ease-apple-curtain) infinite;
+    }
+
+    @keyframes updArrowFloat {
+      0%, 100% { transform: translateY(-1.5px); opacity: 0.78; }
+      50% { transform: translateY(1.8px); opacity: 1; }
+    }
+
+    .update-banner[data-phase="installing"] .upd-glyph-install svg {
+      animation: updInstallPulse 1.7s var(--ease-apple-curtain) infinite;
+    }
+
+    @keyframes updInstallPulse {
+      0%, 100% { transform: scale(0.95); opacity: 0.8; }
+      50% { transform: scale(1.05); opacity: 1; }
+    }
+
+    .upd-check-path {
+      stroke-dasharray: 32;
+      stroke-dashoffset: 32;
+    }
+
+    .update-banner[data-phase="restarting"] .upd-check-path,
+    .update-banner[data-phase="done"] .upd-check-path {
+      animation: updCheckDraw 360ms var(--ease-apple-out) 60ms forwards;
+    }
+
+    @keyframes updCheckDraw {
+      to { stroke-dashoffset: 0; }
+    }
+
+    .update-copy {
+      flex: 1;
+      min-width: 0;
+    }
+
     .update-title {
       font-size: 13px;
       font-weight: 600;
+      letter-spacing: -0.01em;
       color: var(--success-fg);
-      line-height: 1.3;
+      line-height: 1.28;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      transition: color 200ms var(--ease-apple-out);
     }
+
+    .update-banner[data-state="error"] .update-title {
+      color: var(--danger-fg);
+    }
+
     .update-note {
-      font-size: 12px;
+      font-size: 11.5px;
       color: var(--muted);
-      margin-top: 1px;
+      margin-top: 1.5px;
+      line-height: 1.32;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
+
+    .update-banner[data-state="error"] .update-note {
+      white-space: normal;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+
+    .update-right {
+      display: flex;
+      align-items: center;
+      flex-shrink: 0;
+    }
+
     .update-actions {
       display: flex;
       align-items: center;
@@ -294,8 +541,184 @@
       flex-shrink: 0;
     }
 
+    .update-actions .btn-ghost {
+      height: 32px;
+      padding: 0 10px;
+    }
+
+    .update-actions[hidden],
+    .update-metric[hidden] {
+      display: none;
+    }
+
+    .update-metric {
+      animation: updMetricIn 200ms var(--ease-apple-out) both;
+    }
+
+    @keyframes updMetricIn {
+      from { opacity: 0; transform: scale(0.95); }
+      to { opacity: 1; transform: scale(1); }
+    }
+
+    .update-pct {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 46px;
+      height: 26px;
+      padding: 0 9px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.86);
+      border: 1px solid rgba(15, 92, 58, 0.14);
+      color: var(--success-fg);
+      font-size: 12px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+    }
+
+    /* Smoothly unfolding progress drawer */
+    .update-progress-drawer {
+      display: grid;
+      grid-template-rows: 0fr;
+      opacity: 0;
+      transition:
+        grid-template-rows 280ms var(--ease-apple-drawer),
+        opacity 200ms var(--ease-apple-out);
+    }
+
+    .update-banner[data-expanded="true"] .update-progress-drawer {
+      grid-template-rows: 1fr;
+      opacity: 1;
+    }
+
+    .update-progress-inner {
+      overflow: hidden;
+      min-height: 0;
+    }
+
+    .update-progress-body {
+      padding-top: 9px;
+    }
+
+    .upd-track {
+      position: relative;
+      height: 6px;
+      border-radius: 999px;
+      background: rgba(15, 92, 58, 0.13);
+      overflow: hidden;
+    }
+
+    .upd-fill {
+      position: absolute;
+      inset: 0;
+      border-radius: 999px;
+      background: var(--action);
+      transform: translate3d(-100%, 0, 0);
+      opacity: 1;
+      overflow: hidden;
+      transition: opacity 200ms var(--ease-apple-out);
+      will-change: transform;
+    }
+
+    .upd-sheen {
+      position: absolute;
+      inset-block: 0;
+      width: 44%;
+      background: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.42) 50%, transparent 100%);
+      transform: translate3d(-130%, 0, 0);
+      opacity: 0;
+      pointer-events: none;
+      will-change: transform, opacity;
+    }
+
+    .update-banner[data-sheen="true"] .upd-sheen {
+      opacity: 1;
+      animation: updSheen 1.5s var(--ease-apple-curtain) infinite;
+    }
+
+    @keyframes updSheen {
+      0% { transform: translate3d(-130%, 0, 0); }
+      100% { transform: translate3d(280%, 0, 0); }
+    }
+
+    .upd-indet {
+      position: absolute;
+      inset-block: 0;
+      width: 38%;
+      border-radius: 999px;
+      background: var(--action);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 200ms var(--ease-apple-out);
+      will-change: transform, opacity;
+    }
+
+    .update-banner[data-track-mode="indeterminate"] .upd-fill {
+      opacity: 0;
+    }
+
+    .update-banner[data-track-mode="indeterminate"] .upd-indet {
+      opacity: 1;
+      animation: progressSweep 1.3s var(--ease-apple-curtain) infinite;
+    }
+
+    .upd-steps {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      margin-top: 7px;
+    }
+
+    .upd-step {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--muted);
+      opacity: 0.72;
+      transition: color 200ms var(--ease-apple-out), opacity 200ms var(--ease-apple-out);
+    }
+
+    .upd-step-dot {
+      width: 5px;
+      height: 5px;
+      border-radius: 999px;
+      background: rgba(15, 92, 58, 0.25);
+      flex-shrink: 0;
+      transition: background-color 200ms var(--ease-apple-out), transform 200ms var(--ease-apple-out);
+    }
+
+    .upd-step[data-status="active"] {
+      color: var(--success-fg);
+      font-weight: 600;
+      opacity: 1;
+    }
+
+    .upd-step[data-status="active"] .upd-step-dot {
+      background: var(--action);
+      animation: updDotBreathe 1.4s var(--ease-apple-curtain) infinite;
+    }
+
+    .upd-step[data-status="done"] {
+      color: var(--success-fg);
+      opacity: 0.92;
+    }
+
+    .upd-step[data-status="done"] .upd-step-dot {
+      background: var(--dot-online);
+    }
+
+    @keyframes updDotBreathe {
+      0%, 100% { transform: scale(0.85); opacity: 0.55; }
+      50% { transform: scale(1.22); opacity: 1; }
+    }
+
     .hud-bar {
       padding: 10px 14px;
+      margin-bottom: 10px;
       border-radius: 14px;
       background: var(--surface);
       border: 1px solid var(--hairline);
@@ -597,6 +1020,11 @@
       font-weight: 600;
     }
 
+    .date-status[data-tone="warn"] {
+      color: var(--warn-fg);
+      font-weight: 600;
+    }
+
     .week-badge {
       display: inline-flex;
       align-items: center;
@@ -610,6 +1038,40 @@
       font-variant-numeric: tabular-nums;
       margin-left: 2px;
       flex-shrink: 0;
+    }
+
+    .today-jump-btn {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      height: 22px;
+      padding: 0 8px;
+      border-radius: 999px;
+      background: var(--success-bg);
+      border: 1px solid var(--success-border);
+      color: var(--success-fg);
+      font-size: 11px;
+      font-weight: 600;
+      margin-left: 2px;
+      flex-shrink: 0;
+      transition: background-color 140ms var(--ease-apple-out), transform 110ms var(--ease-apple-out);
+      animation: updMetricIn 180ms var(--ease-apple-out) both;
+    }
+
+    .today-jump-btn::after {
+      content: "";
+      position: absolute;
+      inset: -5px -4px;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .today-jump-btn:hover {
+        background: #d8efe2;
+      }
+    }
+
+    .today-jump-btn:active {
+      transform: scale(0.96);
     }
 
     .holiday-pill {
@@ -1337,7 +1799,7 @@
 
     @media (max-width: 480px) {
       .seg-btn { min-height: 44px; }
-      .btn-sm, .btn-md { min-height: 44px; }
+      .btn-sm, .btn-md, .update-actions .btn-ghost { min-height: 44px; }
       .step-btn { width: 44px; height: 44px; }
       .switch-wrap { min-height: 44px; }
     }
@@ -1347,16 +1809,24 @@
         animation-duration: 0.01ms !important;
         animation-iteration-count: 1 !important;
       }
-      .seg-thumb, .switch-knob, .btn, .modal-dialog, .copy-toast {
+      .seg-thumb, .switch-knob, .btn, .modal-dialog, .copy-toast,
+      .update-wrap, .update-progress-drawer, .upd-glyph {
         transition-duration: 120ms !important;
       }
       .btn:active:not(:disabled), .seg-btn:active {
         transform: none !important;
       }
-      .check-path {
+      .upd-glyph {
+        filter: none !important;
+        transform: none !important;
+      }
+      .upd-sheen, .upd-ripple {
+        display: none !important;
+      }
+      .check-path, .upd-check-path {
         stroke-dashoffset: 0 !important;
       }
-      .progress-fill {
+      .progress-fill, .upd-indet {
         width: 100%;
         opacity: 0.45;
         transform: none;
@@ -1710,7 +2180,7 @@
         return `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>`;
       }
 
-      function renderDateStrip(dateLabel, statusText, statusTone, weekLabel, holiday) {
+      function renderDateStrip(dateLabel, statusText, statusTone, weekLabel, holiday, showTodayJump) {
         const rightHtml = holiday
           ? `<span class="holiday-pill" title="${esc(holiday)}">${esc(holiday)}</span>`
           : (statusText ? `<span class="date-status" data-tone="${esc(statusTone || "neutral")}">${esc(statusText)}</span>` : "");
@@ -1721,6 +2191,7 @@
               <span class="date-label">${esc(dateLabel || "")}</span>
               <button type="button" class="step-btn" data-step-day="1" aria-label="Next day" title="Next day">${svgChevRight()}</button>
               ${weekLabel ? `<span class="week-badge">${esc(weekLabel)}</span>` : ""}
+              ${showTodayJump ? `<button type="button" class="today-jump-btn" data-jump-today="1" aria-label="Jump to today" title="Return to today">Today</button>` : ""}
             </div>
             ${rightHtml}
           </div>`;
@@ -1733,6 +2204,13 @@
             if (delta) sendAction("step_day", { delta: delta });
           });
         });
+        const jumpBtn = container.querySelector("[data-jump-today]");
+        if (jumpBtn) {
+          jumpBtn.addEventListener("click", () => {
+            updateSegmented("today");
+            sendAction("load_day", { dayKey: "today", forceRefresh: false });
+          });
+        }
       }
 
       function renderClassesHtml(classes, isToday) {
@@ -1759,45 +2237,433 @@
         }).join("")}</div>`;
       }
 
-      function renderTopStack(nextState) {
-        let html = "";
-        const upd = nextState.update;
-        if (upd) {
-          const busy = upd.state === "updating" || upd.state === "restarting";
-          const btnTxt = busy ? "Updating…" : (upd.state === "done" ? "Done" : (upd.state === "error" ? "Retry" : "Update"));
-          html += `
-            <div class="update-banner">
-              <div class="update-copy">
-                <div class="update-title">${esc(upd.headline)}</div>
-                <div class="update-note">${esc(upd.note)}</div>
-              </div>
-              <div class="update-actions">
-                <button type="button" class="btn btn-ghost" id="btn-upd-dismiss" ${busy ? "disabled" : ""}>Later</button>
-                <button type="button" class="btn btn-primary btn-sm" id="btn-upd-apply" ${busy || upd.state === "done" ? "disabled" : ""}>${esc(btnTxt)}</button>
-              </div>
-            </div>`;
+      /* Persistent update banner & 60fps progress interpolator (zero DOM teardown) */
+      const UPD_RING_CIRC = 2 * Math.PI * 14;
+      const reducedMotionQuery = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+      const updCtrl = {
+        wrap: null,
+        banner: null,
+        els: null,
+        lastPhase: "",
+        lastState: "",
+        displayPct: 0,
+        targetPct: 0,
+        rafId: 0,
+        lastFrameTs: 0,
+        leaveTimer: 0,
+        dismissing: false,
+        dismissPending: false,
+      };
+      let hudNode = null;
+
+      function prefersReducedMotion() {
+        return Boolean(reducedMotionQuery && reducedMotionQuery.matches);
+      }
+
+      function applyUpdProgressVisual(p, showPctLabel) {
+        if (!updCtrl.els || !updCtrl.banner) return;
+        const clamped = Math.max(0, Math.min(1, p));
+        updCtrl.els.fill.style.transform = `translate3d(${((clamped - 1) * 100).toFixed(3)}%, 0, 0)`;
+        if (updCtrl.banner.getAttribute("data-ring-mode") !== "indeterminate") {
+          updCtrl.els.ringArc.style.strokeDashoffset = (UPD_RING_CIRC * (1 - clamped)).toFixed(2);
         }
-        const hud = nextState.hud;
-        if (nextState.hudEnabled && hud) {
-          html += `
-            <div class="hud-bar" data-kind="${esc(hud.kind || "neutral")}">
-              <div class="hud-head">
-                <div class="hud-left">
-                  <span class="status-dot" aria-hidden="true"></span>
-                  <span class="hud-headline">${esc(hud.headline)}</span>
+        const pctInt = Math.round(clamped * 100);
+        if (updCtrl.els.track.getAttribute("aria-valuenow") !== String(pctInt)) {
+          updCtrl.els.track.setAttribute("aria-valuenow", String(pctInt));
+        }
+        if (showPctLabel) {
+          const txt = `${pctInt}%`;
+          if (updCtrl.els.pct.textContent !== txt) updCtrl.els.pct.textContent = txt;
+        }
+      }
+
+      function stopUpdProgressLoop() {
+        if (updCtrl.rafId) {
+          cancelAnimationFrame(updCtrl.rafId);
+          updCtrl.rafId = 0;
+        }
+        updCtrl.lastFrameTs = 0;
+      }
+
+      function tickUpdProgress(ts) {
+        updCtrl.rafId = 0;
+        if (!updCtrl.banner) return;
+        const dt = updCtrl.lastFrameTs ? Math.min(0.05, Math.max(0.004, (ts - updCtrl.lastFrameTs) / 1000)) : 0.016;
+        updCtrl.lastFrameTs = ts;
+
+        const diff = updCtrl.targetPct - updCtrl.displayPct;
+        if (Math.abs(diff) < 0.0008 || prefersReducedMotion()) {
+          updCtrl.displayPct = updCtrl.targetPct;
+        } else {
+          const alpha = 1 - Math.exp(-dt * 11);
+          updCtrl.displayPct += diff * alpha;
+        }
+
+        const phase = updCtrl.banner.getAttribute("data-phase") || "";
+        const indet = updCtrl.banner.getAttribute("data-track-mode") === "indeterminate";
+        const showPct = phase === "downloading" && !indet;
+        applyUpdProgressVisual(updCtrl.displayPct, showPct);
+
+        if (Math.abs(updCtrl.targetPct - updCtrl.displayPct) >= 0.0008) {
+          updCtrl.rafId = requestAnimationFrame(tickUpdProgress);
+        } else {
+          updCtrl.lastFrameTs = 0;
+        }
+      }
+
+      function setUpdProgressTarget(nextPct, immediate) {
+        const clamped = Math.max(0, Math.min(1, Number(nextPct) || 0));
+        updCtrl.targetPct = clamped;
+        if (immediate || prefersReducedMotion()) {
+          stopUpdProgressLoop();
+          updCtrl.displayPct = clamped;
+          const phase = updCtrl.banner ? (updCtrl.banner.getAttribute("data-phase") || "") : "";
+          const indet = updCtrl.banner ? (updCtrl.banner.getAttribute("data-track-mode") === "indeterminate") : false;
+          applyUpdProgressVisual(clamped, phase === "downloading" && !indet);
+          return;
+        }
+        if (!updCtrl.rafId) {
+          updCtrl.lastFrameTs = 0;
+          updCtrl.rafId = requestAnimationFrame(tickUpdProgress);
+        }
+      }
+
+      function unmountUpdateBanner() {
+        stopUpdProgressLoop();
+        clearTimeout(updCtrl.leaveTimer);
+        updCtrl.leaveTimer = 0;
+        if (updCtrl.wrap && updCtrl.wrap.parentNode) {
+          updCtrl.wrap.parentNode.removeChild(updCtrl.wrap);
+        }
+        updCtrl.wrap = null;
+        updCtrl.banner = null;
+        updCtrl.els = null;
+        updCtrl.lastPhase = "";
+        updCtrl.lastState = "";
+        updCtrl.displayPct = 0;
+        updCtrl.targetPct = 0;
+        updCtrl.dismissing = false;
+      }
+
+      function dismissUpdateBannerSmooth() {
+        if (!updCtrl.wrap || updCtrl.dismissing) return;
+        updCtrl.dismissing = true;
+        stopUpdProgressLoop();
+        updCtrl.wrap.classList.remove("is-open");
+        updCtrl.wrap.classList.add("is-leaving");
+        clearTimeout(updCtrl.leaveTimer);
+        updCtrl.leaveTimer = setTimeout(unmountUpdateBanner, prefersReducedMotion() ? 130 : 210);
+      }
+
+      function ensureUpdateBanner() {
+        if (updCtrl.wrap && updCtrl.wrap.parentNode === elTopStack) {
+          if (updCtrl.dismissing) {
+            clearTimeout(updCtrl.leaveTimer);
+            updCtrl.leaveTimer = 0;
+            updCtrl.dismissing = false;
+            updCtrl.wrap.classList.remove("is-leaving");
+            updCtrl.wrap.classList.add("is-open");
+          }
+          return updCtrl.banner;
+        }
+
+        const wrap = document.createElement("div");
+        wrap.className = "update-wrap";
+        wrap.id = "update-wrap";
+        wrap.innerHTML = `
+          <div class="update-wrap-clip">
+            <div class="update-banner" id="update-banner" role="region" aria-label="App update" data-state="ready" data-phase="ready" data-expanded="false" data-ring-mode="determinate" data-track-mode="determinate" data-sheen="false">
+              <div class="update-main">
+                <div class="update-disc" aria-hidden="true">
+                  <span class="upd-ripple"></span>
+                  <svg class="upd-ring" width="34" height="34" viewBox="0 0 34 34" fill="none">
+                    <circle class="upd-ring-track" cx="17" cy="17" r="14" stroke-width="2.4"></circle>
+                    <circle class="upd-ring-arc" id="upd-ring-arc" cx="17" cy="17" r="14" stroke-width="2.4" stroke-linecap="round"></circle>
+                  </svg>
+                  <span class="upd-glyph upd-glyph-ready">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+                      <g class="upd-arrow-group">
+                        <path d="M12 4.5v10.5"></path>
+                        <path d="M7.5 11.2L12 15.7l4.5-4.5"></path>
+                      </g>
+                      <path d="M5 19.5h14"></path>
+                    </svg>
+                  </span>
+                  <span class="upd-glyph upd-glyph-download">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M12 5v12"></path>
+                      <path d="M7.5 13L12 17.5L16.5 13"></path>
+                    </svg>
+                  </span>
+                  <span class="upd-glyph upd-glyph-install">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M12 3l7.5 4.2v9.6L12 21l-7.5-4.2V7.2L12 3z"></path>
+                      <path d="M12 12l7.5-4.8"></path>
+                      <path d="M12 12v9"></path>
+                      <path d="M12 12L4.5 7.2"></path>
+                    </svg>
+                  </span>
+                  <span class="upd-glyph upd-glyph-done">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round">
+                      <path class="upd-check-path" d="M5.5 12.8l4.2 4.2L18.5 7.8"></path>
+                    </svg>
+                  </span>
+                  <span class="upd-glyph upd-glyph-error">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                      <line x1="12" y1="7.5" x2="12" y2="13.2"></line>
+                      <circle cx="12" cy="16.8" r="0.85" fill="currentColor"></circle>
+                    </svg>
+                  </span>
                 </div>
-                ${hud.showUnlock ? `<button type="button" class="reveal-btn" id="btn-hud-unlock">Unlock BSSID</button>` : ""}
+                <div class="update-copy">
+                  <div class="update-title" id="upd-title"></div>
+                  <div class="update-note" id="upd-note" aria-live="polite"></div>
+                </div>
+                <div class="update-right">
+                  <div class="update-actions" id="upd-actions">
+                    <button type="button" class="btn btn-ghost" id="btn-upd-dismiss">Later</button>
+                    <button type="button" class="btn btn-primary btn-sm" id="btn-upd-apply">Update</button>
+                  </div>
+                  <div class="update-metric" id="upd-metric" hidden>
+                    <span class="update-pct" id="upd-pct">0%</span>
+                  </div>
+                </div>
               </div>
-              <div class="hud-detail">${esc(hud.detail)}</div>
-            </div>`;
+              <div class="update-progress-drawer">
+                <div class="update-progress-inner">
+                  <div class="update-progress-body">
+                    <div class="upd-track" id="upd-track" role="progressbar" aria-label="Update download progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                      <div class="upd-fill" id="upd-fill">
+                        <span class="upd-sheen" aria-hidden="true"></span>
+                      </div>
+                      <div class="upd-indet" aria-hidden="true"></div>
+                    </div>
+                    <div class="upd-steps" aria-hidden="true">
+                      <span class="upd-step" id="upd-step-dl" data-status="pending"><span class="upd-step-dot"></span>Download</span>
+                      <span class="upd-step" id="upd-step-inst" data-status="pending"><span class="upd-step-dot"></span>Install</span>
+                      <span class="upd-step" id="upd-step-rst" data-status="pending"><span class="upd-step-dot"></span>Restart</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>`;
+
+        elTopStack.insertBefore(wrap, elTopStack.firstChild);
+        updCtrl.wrap = wrap;
+        updCtrl.banner = wrap.querySelector("#update-banner");
+        updCtrl.els = {
+          ringArc: wrap.querySelector("#upd-ring-arc"),
+          title: wrap.querySelector("#upd-title"),
+          note: wrap.querySelector("#upd-note"),
+          actions: wrap.querySelector("#upd-actions"),
+          btnDismiss: wrap.querySelector("#btn-upd-dismiss"),
+          btnApply: wrap.querySelector("#btn-upd-apply"),
+          metric: wrap.querySelector("#upd-metric"),
+          pct: wrap.querySelector("#upd-pct"),
+          track: wrap.querySelector("#upd-track"),
+          fill: wrap.querySelector("#upd-fill"),
+          stepDl: wrap.querySelector("#upd-step-dl"),
+          stepInst: wrap.querySelector("#upd-step-inst"),
+          stepRst: wrap.querySelector("#upd-step-rst"),
+        };
+
+        updCtrl.els.btnApply.addEventListener("click", () => {
+          const curUpd = (state && state.update) || {};
+          const ver = curUpd.version ? `v${curUpd.version}` : "update";
+          /* Immediate zero-latency feedback before server round-trip */
+          patchUpdateBanner({
+            version: curUpd.version || "",
+            state: "updating",
+            phase: "connecting",
+            progress: 0,
+            indeterminate: true,
+            headline: `Preparing ${ver}…`,
+            note: "Connecting to GitHub…",
+          });
+          sendAction("apply_update");
+        });
+
+        updCtrl.els.btnDismiss.addEventListener("click", () => {
+          updCtrl.dismissPending = true;
+          dismissUpdateBannerSmooth();
+          sendAction("dismiss_update");
+        });
+
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            if (updCtrl.wrap === wrap && !updCtrl.dismissing) {
+              wrap.classList.add("is-open");
+            }
+          });
+        });
+
+        return updCtrl.banner;
+      }
+
+      function resolveUpdatePhase(upd) {
+        if (upd.phase) return String(upd.phase);
+        if (upd.state === "restarting") return "restarting";
+        if (upd.state === "done") return "done";
+        if (upd.state === "error") return "error";
+        if (upd.state === "updating") return "downloading";
+        return "ready";
+      }
+
+      function patchUpdateBanner(upd) {
+        const banner = ensureUpdateBanner();
+        const els = updCtrl.els;
+        const uState = String(upd.state || "ready");
+        const phase = resolveUpdatePhase(upd);
+        const busy = uState === "updating" || uState === "restarting";
+        const expanded = busy;
+        const indet = Boolean(upd.indeterminate);
+        const rawProg = Number(upd.progress);
+        const hasProg = Number.isFinite(rawProg) && rawProg >= 0;
+
+        banner.setAttribute("data-state", uState);
+        banner.setAttribute("data-phase", phase);
+        banner.setAttribute("data-expanded", expanded ? "true" : "false");
+
+        const ringIndet = phase === "connecting" || phase === "installing" || (phase === "downloading" && indet);
+        const trackIndet = phase === "connecting" || (phase === "downloading" && indet);
+        banner.setAttribute("data-ring-mode", ringIndet ? "indeterminate" : "determinate");
+        banner.setAttribute("data-track-mode", trackIndet ? "indeterminate" : "determinate");
+        if (ringIndet) {
+          els.ringArc.style.strokeDashoffset = "";
         }
-        elTopStack.innerHTML = html;
-        const btnApply = document.getElementById("btn-upd-apply");
-        if (btnApply) btnApply.addEventListener("click", () => sendAction("apply_update"));
-        const btnDismiss = document.getElementById("btn-upd-dismiss");
-        if (btnDismiss) btnDismiss.addEventListener("click", () => sendAction("dismiss_update"));
-        const btnUnlock = document.getElementById("btn-hud-unlock");
-        if (btnUnlock) btnUnlock.addEventListener("click", () => sendAction("request_location"));
+
+        const showSheen =
+          (phase === "downloading" && !trackIndet && hasProg && rawProg > 0.01 && rawProg < 1) ||
+          phase === "installing";
+        banner.setAttribute("data-sheen", showSheen ? "true" : "false");
+
+        if (uState === "error" && updCtrl.lastState !== "error") {
+          banner.classList.remove("is-error-shake");
+          void banner.offsetWidth;
+          banner.classList.add("is-error-shake");
+        } else if (uState !== "error") {
+          banner.classList.remove("is-error-shake");
+        }
+
+        const nextTitle = String(upd.headline || "Update available");
+        const nextNote = String(upd.note || "");
+        if (els.title.textContent !== nextTitle) els.title.textContent = nextTitle;
+        if (els.note.textContent !== nextNote) els.note.textContent = nextNote;
+
+        if (busy) {
+          els.actions.hidden = true;
+          els.metric.hidden = false;
+          if (phase === "connecting" || (phase === "downloading" && trackIndet)) {
+            if (els.pct.textContent !== "…") els.pct.textContent = "…";
+          } else if (phase === "downloading" && updCtrl.lastPhase !== "downloading") {
+            els.pct.textContent = `${Math.round(updCtrl.displayPct * 100)}%`;
+          } else if (phase === "installing") {
+            if (els.pct.textContent !== "Install") els.pct.textContent = "Install";
+          } else if (phase === "restarting") {
+            if (els.pct.textContent !== "Ready") els.pct.textContent = "Ready";
+          }
+        } else if (uState === "done") {
+          els.actions.hidden = false;
+          els.metric.hidden = true;
+          els.btnApply.hidden = true;
+          els.btnDismiss.hidden = false;
+          els.btnDismiss.disabled = false;
+          els.btnDismiss.textContent = "Dismiss";
+        } else {
+          els.actions.hidden = false;
+          els.metric.hidden = true;
+          els.btnApply.hidden = false;
+          els.btnApply.disabled = false;
+          els.btnApply.textContent = uState === "error" ? "Retry" : "Update";
+          els.btnDismiss.hidden = false;
+          els.btnDismiss.disabled = false;
+          els.btnDismiss.textContent = "Later";
+        }
+
+        /* 3-step phase dots */
+        let dlSt = "pending";
+        let instSt = "pending";
+        let rstSt = "pending";
+        if (phase === "connecting" || phase === "downloading") {
+          dlSt = "active";
+        } else if (phase === "installing") {
+          dlSt = "done";
+          instSt = "active";
+        } else if (phase === "restarting") {
+          dlSt = "done";
+          instSt = "done";
+          rstSt = "active";
+        } else if (phase === "done") {
+          dlSt = "done";
+          instSt = "done";
+          rstSt = "done";
+        }
+        els.stepDl.setAttribute("data-status", dlSt);
+        els.stepInst.setAttribute("data-status", instSt);
+        els.stepRst.setAttribute("data-status", rstSt);
+
+        /* Smoothly animate determinate bar & circular ring */
+        if (phase === "connecting") {
+          setUpdProgressTarget(0, true);
+        } else if (phase === "downloading" && !trackIndet) {
+          const resetToZero = updCtrl.lastPhase !== "downloading" && rawProg < updCtrl.displayPct;
+          setUpdProgressTarget(hasProg ? rawProg : 0, resetToZero);
+        } else if (phase === "installing" || phase === "restarting" || phase === "done") {
+          setUpdProgressTarget(1, false);
+        } else if (phase === "ready" || phase === "error") {
+          stopUpdProgressLoop();
+        }
+
+        updCtrl.lastPhase = phase;
+        updCtrl.lastState = uState;
+      }
+
+      function renderHudNode(hudEnabled, hud) {
+        if (!hudEnabled || !hud) {
+          if (hudNode && hudNode.parentNode) hudNode.parentNode.removeChild(hudNode);
+          hudNode = null;
+          return;
+        }
+        if (!hudNode || hudNode.parentNode !== elTopStack) {
+          hudNode = document.createElement("div");
+          hudNode.className = "hud-bar";
+          hudNode.id = "hud-bar";
+          hudNode.innerHTML = `
+            <div class="hud-head">
+              <div class="hud-left">
+                <span class="status-dot" aria-hidden="true"></span>
+                <span class="hud-headline" id="hud-headline"></span>
+              </div>
+              <button type="button" class="reveal-btn" id="btn-hud-unlock" hidden>Unlock BSSID</button>
+            </div>
+            <div class="hud-detail" id="hud-detail"></div>`;
+          const btnUnlock = hudNode.querySelector("#btn-hud-unlock");
+          if (btnUnlock) btnUnlock.addEventListener("click", () => sendAction("request_location"));
+          elTopStack.appendChild(hudNode);
+        }
+        const kind = String(hud.kind || "neutral");
+        if (hudNode.getAttribute("data-kind") !== kind) hudNode.setAttribute("data-kind", kind);
+        const elHead = hudNode.querySelector("#hud-headline");
+        const elDet = hudNode.querySelector("#hud-detail");
+        const elUnl = hudNode.querySelector("#btn-hud-unlock");
+        const nextHead = String(hud.headline || "");
+        const nextDet = String(hud.detail || "");
+        if (elHead && elHead.textContent !== nextHead) elHead.textContent = nextHead;
+        if (elDet && elDet.textContent !== nextDet) elDet.textContent = nextDet;
+        if (elUnl) elUnl.hidden = !hud.showUnlock;
+      }
+
+      function renderTopStack(nextState) {
+        const upd = nextState.update;
+        if (!upd) {
+          updCtrl.dismissPending = false;
+          if (updCtrl.wrap) dismissUpdateBannerSmooth();
+        } else if (!updCtrl.dismissPending || upd.state === "updating" || upd.state === "restarting") {
+          updCtrl.dismissPending = false;
+          patchUpdateBanner(upd);
+        }
+        renderHudNode(Boolean(nextState.hudEnabled), nextState.hud);
       }
 
       function wirePasswordToggles(container) {
@@ -1884,7 +2750,7 @@
           const isOk = v.kind === "signed_in" || v.kind === "already_signed_in";
           const c = v.course || {};
           const statusTxt = isOk ? "" : (v.headline || "No open attendance");
-          const statusTone = statusTxt === "All signed in" ? "success" : "neutral";
+          const statusTone = statusTxt === "All signed in" ? "success" : (v.offline ? "warn" : "neutral");
           let body = `<div class="view-stage">`;
           body += renderDateStrip(v.dateLabel || v.dateIso || "", statusTxt, statusTone, v.weekLabel || "", v.holiday || "");
           if (isOk) {
@@ -1910,10 +2776,11 @@
 
         if (screen === "schedule") {
           const dateLabel = v.dateLabel || v.dateIso || "";
+          const showTodayJump = Math.abs(Number(v.dayOffset) || 0) >= 2;
           if (v.loading) {
             elCardBody.innerHTML = `
               <div class="view-stage">
-                ${renderDateStrip(dateLabel, "Loading…", "neutral", v.weekLabel || "", v.holiday || "")}
+                ${renderDateStrip(dateLabel, "Loading…", "neutral", v.weekLabel || "", v.holiday || "", showTodayJump)}
                 <div class="loading-center" style="min-height:190px">
                   <div class="progress-track" role="progressbar" aria-label="Loading schedule"><div class="progress-fill"></div></div>
                 </div>
@@ -1925,7 +2792,7 @@
           const countLbl = list.length ? `${list.length} ${list.length === 1 ? "class" : "classes"}` : "";
           elCardBody.innerHTML = `
             <div class="view-stage">
-              ${renderDateStrip(dateLabel, countLbl, "neutral", v.weekLabel || "", v.holiday || "")}
+              ${renderDateStrip(dateLabel, countLbl, "neutral", v.weekLabel || "", v.holiday || "", showTodayJump)}
               ${renderClassesHtml(list, v.dayOffset === 0)}
             </div>`;
           wireDateStepper(elCardBody);
@@ -1979,7 +2846,7 @@
                     <div class="stat-bar-fill" data-tone="${esc(fillTone)}" style="width:${pct}%"></div>
                     <div class="stat-bar-mark" style="left:${thresh}%"></div>
                   </div>
-                  <div class="stat-meta">${esc(c.meta || "")}</div>
+                  <div class="stat-meta" title="${esc(c.meta || "")}">${esc(c.meta || "")}</div>
                 </div>`;
             }).join("")}</div>`;
           }
@@ -2193,9 +3060,18 @@
         };
       }
 
+      /* Pause background Wi-Fi polling & countdown ticks while minimized/hidden */
+      document.addEventListener("visibilitychange", () => {
+        const visible = !document.hidden;
+        sendAction("set_visibility", { visible: visible });
+        if (visible) refreshCountdowns();
+      });
+
       applyState(state);
       connectEvents();
-      setInterval(refreshCountdowns, 30000);
+      setInterval(() => {
+        if (!document.hidden) refreshCountdowns();
+      }, 30000);
     })();
   </script>
 </body>

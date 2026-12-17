@@ -4,7 +4,9 @@ from __future__ import annotations
 import datetime as _dt
 import hmac
 import http.server
+import inspect
 import json
+import re
 import secrets
 import sys
 import threading
@@ -32,16 +34,20 @@ from .client import (
 )
 from .credentials import (
     clear_credentials,
+    clear_schedule_cache,
     list_saved_accounts,
     load_credentials,
     load_prefs,
+    load_schedule_cache,
     remove_saved_account,
     save_credentials,
     save_prefs,
+    save_schedule_cache,
     switch_saved_account,
 )
 from .notifier import AttendanceWatcher, send_notification
 from .room_ap import (
+    MacOSWifiObserver,
     check_room_ap_match,
     find_room_for_bssid,
     get_current_wifi_info,
@@ -57,6 +63,48 @@ from .updater import apply_update, check_for_update
 def _resource_path(rel: str) -> Path:
     base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
     return base / rel
+
+
+def _format_bytes(num_bytes: int) -> str:
+    n = max(0, int(num_bytes))
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.0f} KB"
+    return f"{n / (1024 * 1024):.1f} MB"
+
+
+def _format_download_note(downloaded: int, total: int, speed_bps: int) -> str:
+    if total > 0 and downloaded > 0:
+        base = f"{_format_bytes(downloaded)} / {_format_bytes(total)}"
+    elif downloaded > 0:
+        base = _format_bytes(downloaded)
+    elif total > 0:
+        base = f"0.0 MB / {_format_bytes(total)}"
+    else:
+        base = "Downloading package…"
+    if speed_bps >= 1024 and (total <= 0 or downloaded < total):
+        return f"{base} · {_format_bytes(speed_bps)}/s"
+    return base
+
+
+def _compute_wifi_poll_interval(info: Optional[Dict[str, Any]], *, platform: Optional[str] = None) -> float:
+    """Adaptive Wi-Fi poll interval to cut CPU/subprocess wakeups off-campus or without CoreWLAN."""
+    plat = platform or sys.platform
+    ssid = str((info or {}).get("ssid") or "").strip().lower()
+    on_campus = ssid in ("student", "student-5g") or ssid.startswith("student-") or ssid.startswith("student ")
+    if not on_campus:
+        return 30.0
+    inproc_corewlan = plat == "darwin" and bool((info or {}).get("bssid")) and not bool((info or {}).get("redacted"))
+    return 10.0 if inproc_corewlan else 20.0
+
+
+def _supports_kwarg(fn: Callable[..., Any], kwarg: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return kwarg in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def _day_key_for_offset(offset: int) -> str:
@@ -180,7 +228,11 @@ class DesktopController:
         clear_creds_fn: Callable[[], Any] = clear_credentials,
         load_prefs_fn: Callable[[], Dict[str, Any]] = load_prefs,
         save_prefs_fn: Callable[[Dict[str, Any]], Any] = save_prefs,
+        load_schedule_cache_fn: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
+        save_schedule_cache_fn: Optional[Callable[[str, Dict[str, Any]], Any]] = None,
+        clear_schedule_cache_fn: Optional[Callable[[Optional[str]], Any]] = None,
         wifi_info_fn: Callable[[], Dict[str, Any]] = get_current_wifi_info,
+        wifi_observer_cls: Optional[Any] = None,
         hud_telemetry_fn: Callable[..., Dict[str, Any]] = get_live_wifi_telemetry,
         check_ap_fn: Callable[..., Dict[str, Any]] = check_room_ap_match,
         report_ap_fn: Callable[..., Any] = report_verified_room_ap,
@@ -215,7 +267,28 @@ class DesktopController:
         self._clear_creds = clear_creds_fn
         self._load_prefs = load_prefs_fn
         self._save_prefs = save_prefs_fn
+        self._load_schedule_cache = (
+            load_schedule_cache_fn
+            if load_schedule_cache_fn is not None
+            else (load_schedule_cache if enable_background_threads else (lambda _u: None))
+        )
+        self._save_schedule_cache = (
+            save_schedule_cache_fn
+            if save_schedule_cache_fn is not None
+            else (save_schedule_cache if enable_background_threads else (lambda _u, _s: None))
+        )
+        self._clear_schedule_cache = (
+            clear_schedule_cache_fn
+            if clear_schedule_cache_fn is not None
+            else (clear_schedule_cache if enable_background_threads else (lambda _u=None: None))
+        )
         self._wifi_info_fn = wifi_info_fn
+        self._wifi_observer_cls = (
+            wifi_observer_cls
+            if wifi_observer_cls is not None
+            else (MacOSWifiObserver if (enable_background_threads and sys.platform == "darwin") else None)
+        )
+        self._wifi_observer: Optional[Any] = None
         self._hud_telemetry_fn = hud_telemetry_fn
         self._check_ap_fn = check_ap_fn
         self._report_ap_fn = report_ap_fn
@@ -253,6 +326,7 @@ class DesktopController:
         self._schedule_cache: Dict[str, Dict[str, Any]] = {}
         self._stats_cache: Optional[Dict[str, Any]] = None
         self._calendar_cache: Optional[Dict[str, Any]] = None
+        self._hydrated_user: str = ""
         self._prewarm_running: bool = False
         self._last_today: Dict[str, Any] = {}
         self._active_user_cache: str = ""
@@ -263,6 +337,9 @@ class DesktopController:
         self._watcher: Optional[Any] = None
         self._bg_watch_cleaned = False
         self._update_raw: Optional[Dict[str, Any]] = None
+        self._wifi_cond = threading.Condition()
+        self._window_visible: bool = True
+        self._wifi_refresh_seq: int = 0
         self._refresh_account_cache()
 
         self._view: Dict[str, Any] = {
@@ -537,10 +614,82 @@ class DesktopController:
                         }
                         self._stats_cache = dict(payload)
                         self._index_semester_classes_locked(stats_res.get("semesterClasses"), calendar=cal or self._calendar_cache)
+                    persist_user = self._active_user_cache if (isinstance(cal, dict) or isinstance(stats_res, dict)) else ""
                     if changed:
                         self._emit_locked()
+                if persist_user:
+                    self._persist_offline_cache(persist_user)
 
         threading.Thread(target=bg, daemon=True).start()
+
+    def _hydrate_offline_cache(self, username: str) -> bool:
+        """Load persisted schedule/calendar/stats for `username` for instant offline viewing."""
+        user = str(username or "").strip().upper()
+        if not user or user == self._hydrated_user:
+            return False
+        try:
+            snap = self._load_schedule_cache(user)
+        except Exception:
+            snap = None
+        with self._cond:
+            self._hydrated_user = user
+            if not isinstance(snap, dict):
+                return False
+            if not self._semester_id and snap.get("semesterId"):
+                self._semester_id = str(snap["semesterId"])
+            if self._calendar_cache is None and isinstance(snap.get("calendar"), dict):
+                self._calendar_cache = dict(snap["calendar"])
+            if self._stats_cache is None and isinstance(snap.get("stats"), dict):
+                self._stats_cache = dict(snap["stats"])
+            days = snap.get("days")
+            loaded_any = False
+            if isinstance(days, dict):
+                for date_iso, rows in days.items():
+                    d = str(date_iso or "").strip()[:10]
+                    if len(d) != 10 or not isinstance(rows, list):
+                        continue
+                    if d not in self._schedule_cache:
+                        self._schedule_cache[d] = {
+                            "date_iso": d,
+                            "classes": list(rows),
+                            "semester_id": self._semester_id,
+                            "session": None,
+                            "offline": True,
+                        }
+                        loaded_any = True
+            return loaded_any or isinstance(snap.get("stats"), dict)
+
+    def _persist_offline_cache(self, username: str) -> None:
+        user = str(username or "").strip().upper()
+        if not user:
+            return
+        with self._cond:
+            days = {
+                d: list(entry.get("classes") or [])
+                for d, entry in self._schedule_cache.items()
+                if isinstance(entry, dict)
+            }
+            if not days and self._stats_cache is None and self._calendar_cache is None:
+                return
+            snapshot: Dict[str, Any] = {
+                "semesterId": str(self._semester_id or ""),
+                "days": days,
+            }
+            if isinstance(self._calendar_cache, dict):
+                snapshot["calendar"] = dict(self._calendar_cache)
+            if isinstance(self._stats_cache, dict):
+                snapshot["stats"] = dict(self._stats_cache)
+
+        def _write() -> None:
+            try:
+                self._save_schedule_cache(user, snapshot)
+            except Exception:
+                pass
+
+        if self._enable_bg:
+            threading.Thread(target=_write, daemon=True).start()
+        else:
+            _write()
 
     def _cleanup_legacy_bg_once(self) -> None:
         if self._bg_watch_cleaned or not self._enable_bg:
@@ -555,6 +704,10 @@ class DesktopController:
     def start(self) -> None:
         if getattr(self.args, "reset", False):
             self._clear_creds()
+            try:
+                self._clear_schedule_cache(None)
+            except Exception:
+                pass
 
         if self._enable_bg:
             threading.Thread(target=self._poll_updates_bg, daemon=True).start()
@@ -569,6 +722,7 @@ class DesktopController:
 
         u, p = self._refresh_account_cache()
         if u and p:
+            self._hydrate_offline_cache(u)
             self.start_checkin()
         else:
             self.show_login()
@@ -576,8 +730,50 @@ class DesktopController:
     def shutdown(self) -> None:
         self._stop_event.set()
         self._stop_watcher()
+        obs = self._wifi_observer
+        self._wifi_observer = None
+        if obs is not None:
+            try:
+                obs.stop()
+            except Exception:
+                pass
+        with self._wifi_cond:
+            self._wifi_cond.notify_all()
         with self._cond:
             self._cond.notify_all()
+
+    def _notify_wifi_changed(self) -> None:
+        with self._wifi_cond:
+            self._wifi_refresh_seq += 1
+            self._wifi_cond.notify_all()
+
+    def set_window_visible(self, visible: bool) -> None:
+        flag = bool(visible)
+        with self._wifi_cond:
+            was_visible = self._window_visible
+            self._window_visible = flag
+            if flag and not was_visible:
+                self._wifi_refresh_seq += 1
+            self._wifi_cond.notify_all()
+
+    def _wait_wifi_cycle(self, delay: Optional[float]) -> bool:
+        """Wait for `delay`s (or indefinitely when delay is None / window hidden) with zero busy polling."""
+        with self._wifi_cond:
+            seq = self._wifi_refresh_seq
+            if delay is None:
+                while not self._stop_event.is_set() and (not self._window_visible or self._wifi_refresh_seq == seq):
+                    self._wifi_cond.wait()
+                return self._stop_event.is_set()
+            while not self._stop_event.is_set() and not self._window_visible:
+                self._wifi_cond.wait()
+            if self._stop_event.is_set():
+                return True
+            if self._wifi_refresh_seq != seq:
+                return False
+            self._wifi_cond.wait(timeout=max(0.1, float(delay)))
+            while not self._stop_event.is_set() and not self._window_visible:
+                self._wifi_cond.wait()
+            return self._stop_event.is_set()
 
     def _poll_updates_bg(self) -> None:
         try:
@@ -588,25 +784,65 @@ class DesktopController:
             return
         with self._cond:
             self._update_raw = dict(info)
-            ver = str(info.get("latest_version") or info.get("tag") or "").lstrip("vV")
+            ver = str(info.get("version") or info.get("latest_version") or info.get("tag") or "").lstrip("vV")
             self._update_view = {
                 "version": ver,
                 "headline": f"v{ver} available" if ver else "Update available",
                 "note": "Login stays saved",
                 "state": "ready",
+                "phase": "ready",
+                "progress": 0.0,
+                "indeterminate": False,
+                "downloadedBytes": 0,
+                "totalBytes": 0,
+                "speedBps": 0,
                 "error": "",
             }
             self._emit_locked()
 
     def _wifi_chip_loop(self) -> None:
-        while not self._stop_event.is_set():
+        event_driven = False
+        obs: Optional[Any] = None
+        if self._wifi_observer_cls is not None:
             try:
-                info = self._wifi_info_fn()
+                obs = self._wifi_observer_cls(self._notify_wifi_changed)
+                if obs.start():
+                    self._wifi_observer = obs
+                    event_driven = True
+                else:
+                    obs = None
             except Exception:
-                info = {}
-            self._apply_wifi_chip(info)
-            if self._stop_event.wait(8.0):
-                break
+                obs = None
+        try:
+            while not self._stop_event.is_set():
+                with self._wifi_cond:
+                    while not self._stop_event.is_set() and not self._window_visible:
+                        self._wifi_cond.wait()
+                if self._stop_event.is_set():
+                    break
+                try:
+                    info = self._wifi_info_fn()
+                except Exception:
+                    info = {}
+                self._apply_wifi_chip(info)
+                if event_driven:
+                    if self._wait_wifi_cycle(None):
+                        break
+                    # Coalesce rapid multi-key SCDynamicStore bursts during AP roaming
+                    if self._stop_event.wait(0.25):
+                        break
+                else:
+                    delay = _compute_wifi_poll_interval(info)
+                    if self._wait_wifi_cycle(delay):
+                        break
+        finally:
+            if obs is not None:
+                try:
+                    obs.stop()
+                except Exception:
+                    pass
+                if self._wifi_observer is obs:
+                    self._wifi_observer = None
 
     def _apply_wifi_chip(self, info: Dict[str, Any]) -> None:
         ssid = str((info or {}).get("ssid") or "").strip()
@@ -655,6 +891,11 @@ class DesktopController:
 
     def _hud_loop(self) -> None:
         while not self._stop_event.is_set():
+            with self._wifi_cond:
+                while not self._stop_event.is_set() and not self._window_visible:
+                    self._wifi_cond.wait()
+            if self._stop_event.is_set():
+                break
             room = self._hud_target_room()
             try:
                 snap = self._hud_telemetry_fn(room, sync_enabled=self._sync_on)
@@ -672,7 +913,7 @@ class DesktopController:
                     if next_hud != self._hud_snap:
                         self._hud_snap = next_hud
                         self._emit_locked()
-            if self._stop_event.wait(3.0):
+            if self._wait_wifi_cycle(3.0):
                 break
 
     def show_login(
@@ -806,6 +1047,7 @@ class DesktopController:
         if not username or not password:
             self.show_login()
             return
+        self._hydrate_offline_cache(username)
 
         do_refresh = (
             (not bool(getattr(self.args, "no_wifi_refresh", False)))
@@ -886,6 +1128,7 @@ class DesktopController:
                 st = outcome["status"]
                 date_label = _format_compact_date(date_iso, date_iso)
                 cal_meta = self._date_cal_meta(date_iso, classes)
+                self._persist_offline_cache(username)
                 self._ensure_calendar_bg(self._session, self._semester_id)
                 if st == "signed_in":
                     first = outcome["results"][0]
@@ -1023,6 +1266,41 @@ class DesktopController:
                     if req_id != self._active_req_id:
                         return
                     self._session = None
+                    today_iso_fb = get_kl_now()[0]
+                    cached_today = self._schedule_cache.get(today_iso_fb)
+                if not auto_triggered and isinstance(cached_today, dict):
+                    fb_classes = list(cached_today.get("classes") or [])
+                    date_lbl = _format_compact_date(today_iso_fb, today_iso_fb)
+                    cal_meta = self._date_cal_meta(today_iso_fb, fb_classes)
+                    ser_rows = []
+                    for c in fb_classes:
+                        row = _serialize_class(c, "today", day_offset=0)
+                        row["canCheckin"] = False
+                        if row.get("badge") == "Open":
+                            row["badge"] = "Offline"
+                            row["badgeTone"] = "warn"
+                        ser_rows.append(row)
+                    offline_view = {
+                        "screen": "today",
+                        "activeDay": "today",
+                        "dayOffset": 0,
+                        "kind": "offline_cached",
+                        "offline": True,
+                        "headline": "Offline · cached",
+                        "course": None,
+                        "classes": ser_rows,
+                        "dateIso": today_iso_fb,
+                        "dateLabel": date_lbl,
+                        "weekLabel": cal_meta["weekLabel"],
+                        "holiday": cal_meta["holiday"],
+                        "username": username,
+                    }
+                    with self._cond:
+                        self._last_today = {"raw_classes": fb_classes, "view": offline_view, "classes": fb_classes}
+                        self._view = dict(offline_view)
+                        self._emit_locked()
+                    self._set_tray("Offline · cached schedule", "wifi.slash")
+                    return
                 err_msg = str(exc)
                 if wifi and not wifi.get("skipped") and not wifi.get("on_campus"):
                     reason = wifi.get("error") or "Connect to Student / Student-5G Wi-Fi"
@@ -1065,6 +1343,7 @@ class DesktopController:
         if not username or not password:
             self.show_login()
             return
+        self._hydrate_offline_cache(username)
 
         today_iso, _, _, _ = get_kl_now()
         target_iso = offset_date_iso(today_iso, delta)
@@ -1164,6 +1443,7 @@ class DesktopController:
                             "classes": [_serialize_class(c, key, day_offset=delta) for c in classes],
                         }
                     self._emit_locked()
+                self._persist_offline_cache(username)
                 self._ensure_calendar_bg(self._session, self._semester_id)
             except AuthError as exc:
                 with self._cond:
@@ -1181,6 +1461,25 @@ class DesktopController:
                 with self._cond:
                     if req_id != self._active_req_id:
                         return
+                    fallback_day = self._schedule_cache.get(target_iso)
+                    if isinstance(fallback_day, dict):
+                        classes = list(fallback_day.get("classes") or [])
+                        cmeta = self._date_cal_meta(target_iso, classes)
+                        self._view = {
+                            "screen": "schedule",
+                            "activeDay": key,
+                            "dayKey": key,
+                            "dayOffset": delta,
+                            "dateIso": target_iso,
+                            "dateLabel": date_label,
+                            "weekLabel": cmeta["weekLabel"],
+                            "holiday": cmeta["holiday"],
+                            "loading": False,
+                            "offline": True,
+                            "classes": [_serialize_class(c, key, day_offset=delta) for c in classes],
+                        }
+                        self._emit_locked()
+                        return
                 self._show_error("Schedule error", str(exc))
 
         threading.Thread(target=worker, daemon=True).start()
@@ -1192,6 +1491,7 @@ class DesktopController:
         if not username or not password:
             self.show_login()
             return
+        self._hydrate_offline_cache(username)
 
         with self._cond:
             if not force_refresh and self._stats_cache is not None:
@@ -1258,6 +1558,7 @@ class DesktopController:
                         **payload,
                     }
                     self._emit_locked()
+                self._persist_offline_cache(username)
                 self._ensure_calendar_bg(self._session, self._semester_id)
             except AuthError as exc:
                 with self._cond:
@@ -1274,6 +1575,19 @@ class DesktopController:
             except Exception as exc:
                 with self._cond:
                     if req_id != self._active_req_id:
+                        return
+                    if self._stats_cache is not None:
+                        cached = dict(self._stats_cache)
+                        self._view = {
+                            "screen": "stats",
+                            "activeDay": "stats",
+                            "dayOffset": self._active_offset,
+                            "weekLabel": self._current_week_label(),
+                            "loading": False,
+                            "offline": True,
+                            **cached,
+                        }
+                        self._emit_locked()
                         return
                 self._show_error("Stats error", str(exc))
 
@@ -1363,6 +1677,15 @@ class DesktopController:
             if acct:
                 self._switch_account(acct)
                 self._refresh_account_cache()
+                with self._cond:
+                    self._session = None
+                    self._semester_id = None
+                    self._schedule_cache.clear()
+                    self._stats_cache = None
+                    self._calendar_cache = None
+                    self._hydrated_user = ""
+                    self._last_today.clear()
+                self._hydrate_offline_cache(acct)
                 self.start_checkin()
                 return {"ok": True}
             return {"ok": False, "error": "Missing account"}
@@ -1371,6 +1694,10 @@ class DesktopController:
             acct = str(payload.get("username") or "").strip().upper()
             if acct:
                 self._remove_account(acct)
+                try:
+                    self._clear_schedule_cache(acct)
+                except Exception:
+                    pass
                 self._refresh_account_cache()
                 if not self._saved_accounts_cache:
                     self._stop_watcher()
@@ -1396,36 +1723,140 @@ class DesktopController:
                 upd_info = dict(self._update_raw) if self._update_raw else None
                 if not upd_info or not self._update_view:
                     return {"ok": False, "error": "No update available"}
-                self._update_view["state"] = "updating"
-                self._update_view["headline"] = "Downloading update…"
+                if self._update_view.get("state") in ("updating", "restarting"):
+                    return {"ok": True}
+                ver = str(
+                    self._update_view.get("version")
+                    or upd_info.get("version")
+                    or upd_info.get("tag")
+                    or ""
+                ).lstrip("vV")
+                self._update_view.update(
+                    {
+                        "state": "updating",
+                        "phase": "connecting",
+                        "progress": 0.0,
+                        "indeterminate": True,
+                        "downloadedBytes": 0,
+                        "totalBytes": 0,
+                        "speedBps": 0,
+                        "headline": f"Preparing v{ver}…" if ver else "Preparing update…",
+                        "note": "Connecting to GitHub…",
+                        "error": "",
+                    }
+                )
                 self._emit_locked()
 
             def run_upd() -> None:
-                def on_prog(m: str) -> None:
+                used_detail = [False]
+
+                def on_detail(detail: Dict[str, Any]) -> None:
+                    used_detail[0] = True
+                    phase = str(detail.get("phase") or "downloading")
+                    raw_prog = detail.get("progress")
+                    indet = bool(detail.get("indeterminate", raw_prog is None))
+                    dl_b = int(detail.get("downloadedBytes") or 0)
+                    tot_b = int(detail.get("totalBytes") or 0)
+                    spd = int(detail.get("speedBps") or 0)
+                    msg = str(detail.get("message") or "").strip()
+
                     with self._cond:
-                        if self._update_view is not None:
-                            self._update_view["headline"] = str(m)
-                            self._emit_locked()
+                        uv = self._update_view
+                        if uv is None:
+                            return
+                        uv["phase"] = phase
+                        uv["indeterminate"] = indet
+                        if raw_prog is not None:
+                            uv["progress"] = max(0.0, min(1.0, float(raw_prog)))
+                        if dl_b > 0 or phase == "downloading":
+                            uv["downloadedBytes"] = dl_b
+                        if tot_b > 0:
+                            uv["totalBytes"] = tot_b
+                        uv["speedBps"] = spd if phase == "downloading" else 0
+
+                        if phase == "connecting":
+                            uv["headline"] = f"Preparing v{ver}…" if ver else "Preparing update…"
+                            uv["note"] = msg or "Connecting to GitHub…"
+                        elif phase == "downloading":
+                            uv["headline"] = f"Downloading v{ver}" if ver else "Downloading update"
+                            uv["note"] = _format_download_note(dl_b, tot_b, spd)
+                        elif phase == "installing":
+                            uv["headline"] = f"Installing v{ver}…" if ver else "Installing update…"
+                            uv["note"] = msg or "Verifying & replacing app bundle…"
+                        elif phase == "restarting":
+                            uv["headline"] = msg or "Restarting Attendance…"
+                            uv["note"] = "Login stays saved"
+                        self._emit_locked()
+
+                def on_prog(m: str) -> None:
+                    if used_detail[0]:
+                        return
+                    text = str(m or "").strip()
+                    low = text.lower()
+                    pct_match = re.search(r"(\d{1,3})\s*%", text)
+                    with self._cond:
+                        uv = self._update_view
+                        if uv is None:
+                            return
+                        if pct_match:
+                            pct_val = max(0, min(100, int(pct_match.group(1))))
+                            uv["phase"] = "downloading"
+                            uv["progress"] = pct_val / 100.0
+                            uv["indeterminate"] = False
+                            uv["headline"] = f"Downloading v{ver}" if ver else "Downloading update"
+                            uv["note"] = f"{pct_val}% complete"
+                        elif any(k in low for k in ("install", "mount", "copy", "pull", "verify", "finaliz")):
+                            uv["phase"] = "installing"
+                            uv["progress"] = 1.0
+                            uv["indeterminate"] = True
+                            uv["headline"] = f"Installing v{ver}…" if ver else "Installing update…"
+                            uv["note"] = text
+                        elif "restart" in low:
+                            uv["phase"] = "restarting"
+                            uv["progress"] = 1.0
+                            uv["indeterminate"] = False
+                            uv["headline"] = text
+                            uv["note"] = "Login stays saved"
+                        else:
+                            uv["headline"] = text or uv.get("headline") or "Updating…"
+                        self._emit_locked()
 
                 try:
-                    res = self._update_apply_fn(upd_info, on_progress=on_prog)
+                    if _supports_kwarg(self._update_apply_fn, "on_detail"):
+                        res = self._update_apply_fn(upd_info, on_progress=on_prog, on_detail=on_detail)
+                    else:
+                        res = self._update_apply_fn(upd_info, on_progress=on_prog)
                     status = str(res.get("status") or "")
                     with self._cond:
                         if self._update_view is not None:
                             if status == "restarting":
                                 self._update_view["state"] = "restarting"
-                                self._update_view["headline"] = str(res.get("message") or "Restarting…")
+                                self._update_view["phase"] = "restarting"
+                                self._update_view["progress"] = 1.0
+                                self._update_view["indeterminate"] = False
+                                self._update_view["speedBps"] = 0
+                                self._update_view["headline"] = f"Updated to v{ver}" if ver else "Update ready"
+                                self._update_view["note"] = "Restarting Attendance…"
                             else:
                                 self._update_view["state"] = "done"
+                                self._update_view["phase"] = "done"
+                                self._update_view["progress"] = 1.0
+                                self._update_view["indeterminate"] = False
+                                self._update_view["speedBps"] = 0
                                 self._update_view["headline"] = str(res.get("message") or "Update complete")
+                                self._update_view["note"] = "Login stays saved"
                             self._emit_locked()
                     if status == "restarting" and self._on_quit is not None:
-                        threading.Timer(0.25, self._on_quit).start()
+                        threading.Timer(0.65, self._on_quit).start()
                 except Exception as exc:
                     with self._cond:
                         if self._update_view is not None:
                             self._update_view["state"] = "error"
-                            self._update_view["headline"] = f"Update error: {exc}"
+                            self._update_view["phase"] = "error"
+                            self._update_view["indeterminate"] = False
+                            self._update_view["speedBps"] = 0
+                            self._update_view["headline"] = "Update failed"
+                            self._update_view["note"] = str(exc) or "Could not download update."
                             self._update_view["error"] = str(exc)
                             self._emit_locked()
 
@@ -1436,6 +1867,10 @@ class DesktopController:
             with self._cond:
                 self._update_view = None
                 self._emit_locked()
+            return {"ok": True}
+
+        if action == "set_visibility":
+            self.set_window_visible(bool(payload.get("visible", True)))
             return {"ok": True}
 
         if action == "request_location":

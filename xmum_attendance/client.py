@@ -723,21 +723,54 @@ def _fmt_hours(val: float) -> str:
     return f"{rounded:.1f}h"
 
 
-def _count_skippable_sessions(durations: List[float], budget_hours: float, *, reverse: bool) -> int:
+def _pick_skippable_sessions(durations: List[float], budget_hours: float, *, reverse: bool) -> List[float]:
     if not durations or budget_hours <= 1e-6:
-        return 0
+        return []
     ordered = sorted(durations, reverse=reverse)
     used = 0.0
-    count = 0
+    picked: List[float] = []
     for d in ordered:
         if d <= 0:
             continue
         if used + d <= budget_hours + 1e-6:
             used += d
-            count += 1
+            picked.append(float(d))
         else:
             break
-    return count
+    return picked
+
+
+def _count_skippable_sessions(durations: List[float], budget_hours: float, *, reverse: bool) -> int:
+    return len(_pick_skippable_sessions(durations, budget_hours, reverse=reverse))
+
+
+def _format_duration_combo(picked: List[float]) -> str:
+    if not picked:
+        return ""
+    grouped: Dict[str, int] = {}
+    for d in picked:
+        key = _fmt_hours(d)
+        grouped[key] = grouped.get(key, 0) + 1
+    return "+".join(f"{cnt}×{lbl}" for lbl, cnt in grouped.items())
+
+
+def _format_skip_breakdown(
+    rem_durs: List[float],
+    safe_skip_h: float,
+    safe_min: int,
+    safe_max: int,
+) -> str:
+    if safe_max <= 0 or safe_min == safe_max:
+        return ""
+    short_combo = _format_duration_combo(_pick_skippable_sessions(rem_durs, safe_skip_h, reverse=False))
+    if not short_combo:
+        return ""
+    if safe_min == 0:
+        return f"{short_combo} only"
+    long_combo = _format_duration_combo(_pick_skippable_sessions(rem_durs, safe_skip_h, reverse=True))
+    if not long_combo or long_combo == short_combo:
+        return short_combo
+    return f"{long_combo} or {short_combo}"
 
 
 def compute_attendance_summary(
@@ -881,6 +914,8 @@ def compute_attendance_summary(
             skip_tone = "success"
             rate_tone = "success" if (rate_pct is None or rate_pct >= 85) else "warn"
 
+        skip_breakdown = _format_skip_breakdown(rem_durs, safe_skip_h, safe_min, safe_max) if rem_count > 0 else ""
+
         meta_parts: List[str] = []
         if conducted_h > 0:
             meta_parts.append(f"{_fmt_hours(attended_h)}/{_fmt_hours(conducted_h)}")
@@ -891,7 +926,10 @@ def compute_attendance_summary(
         if rem_count > 0:
             meta_parts.append(f"{rem_count} left")
         if rem_count > 0 and safe_skip_h > 0:
-            meta_parts.append(f"{_fmt_hours(safe_skip_h)} buffer")
+            buf_lbl = f"{_fmt_hours(safe_skip_h)} buffer"
+            if skip_breakdown:
+                buf_lbl += f" ({skip_breakdown})"
+            meta_parts.append(buf_lbl)
 
         title = " ".join(p for p in (code, name) if p) or "Course"
         courses_out.append(
@@ -914,6 +952,7 @@ def compute_attendance_summary(
                 "safeSkipHours": safe_skip_h,
                 "safeSkipMin": safe_min,
                 "safeSkipMax": safe_max,
+                "skipBreakdown": skip_breakdown,
                 "skipLabel": skip_label,
                 "skipTone": skip_tone,
                 "bestFinalPercent": best_final_pct,

@@ -669,3 +669,157 @@ def save_prefs(
         except Exception:
             pass
     return target
+
+
+_OFFLINE_CACHE_TTL_SEC = 21 * 24 * 3600
+_CACHED_CLASS_FIELDS = (
+    "arrangeDate",
+    "courseId",
+    "courseCode",
+    "courseName",
+    "openGroupName",
+    "roomName",
+    "roomNumber",
+    "startClassTime",
+    "endClassTime",
+    "startTime",
+    "endTime",
+    "settingId",
+    "attendanceStatus",
+    "signInStatus",
+    "studentCourseSign",
+)
+
+
+def default_schedule_cache_path(platform: Optional[str] = None) -> Path:
+    plat = platform or sys.platform
+    if plat == "win32":
+        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return Path(base) / "XMUM-Attendance" / "schedule-cache.json"
+    return Path.home() / ".xmum-attendance-schedule-cache.json"
+
+
+def _sanitize_cached_class(row: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: row[k] for k in _CACHED_CLASS_FIELDS if k in row and row[k] is not None}
+
+
+def load_schedule_cache(
+    username: str,
+    *,
+    cache_path: Optional[Path] = None,
+    platform: Optional[str] = None,
+    now_ts: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """Load persisted offline timetable/calendar/stats for a student (never stores credentials)."""
+    user = str(username or "").strip().upper()
+    if not user:
+        return None
+    target = cache_path or default_schedule_cache_path(platform=platform)
+    if not target.is_file():
+        return None
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None
+        acct = (raw.get("accounts") or {}).get(user)
+        if not isinstance(acct, dict):
+            return None
+        ts = float(acct.get("updatedAt") or 0)
+        ref_now = float(now_ts) if now_ts is not None else __import__("time").time()
+        if ts <= 0 or (ref_now - ts) > _OFFLINE_CACHE_TTL_SEC:
+            return None
+        return acct
+    except Exception:
+        return None
+
+
+def save_schedule_cache(
+    username: str,
+    snapshot: Dict[str, Any],
+    *,
+    cache_path: Optional[Path] = None,
+    platform: Optional[str] = None,
+    now_ts: Optional[float] = None,
+) -> Optional[Path]:
+    """Persist sanitized schedule/calendar/stats locally for instant offline viewing."""
+    user = str(username or "").strip().upper()
+    if not user or not isinstance(snapshot, dict):
+        return None
+    target = cache_path or default_schedule_cache_path(platform=platform)
+    existing_accounts: Dict[str, Any] = {}
+    if target.is_file():
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("accounts"), dict):
+                existing_accounts = dict(raw["accounts"])
+        except Exception:
+            existing_accounts = {}
+
+    days_in = snapshot.get("days") or {}
+    clean_days: Dict[str, List[Dict[str, Any]]] = {}
+    if isinstance(days_in, dict):
+        for date_iso, rows in days_in.items():
+            d = str(date_iso or "").strip()[:10]
+            if len(d) != 10 or not isinstance(rows, list):
+                continue
+            clean_days[d] = [_sanitize_cached_class(r) for r in rows if isinstance(r, dict)]
+
+    entry: Dict[str, Any] = {
+        "updatedAt": int(now_ts if now_ts is not None else __import__("time").time()),
+        "semesterId": str(snapshot.get("semesterId") or ""),
+        "days": clean_days,
+    }
+    if isinstance(snapshot.get("calendar"), dict):
+        entry["calendar"] = snapshot["calendar"]
+    if isinstance(snapshot.get("stats"), dict):
+        entry["stats"] = snapshot["stats"]
+
+    existing_accounts[user] = entry
+    # Cap stored accounts to the 4 most recently updated
+    if len(existing_accounts) > 4:
+        ordered = sorted(
+            existing_accounts.items(),
+            key=lambda kv: float((kv[1] or {}).get("updatedAt") or 0),
+            reverse=True,
+        )[:4]
+        existing_accounts = dict(ordered)
+
+    payload = {"version": 1, "accounts": existing_accounts}
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    if (platform or sys.platform) != "win32":
+        try:
+            os.chmod(tmp, 0o600)
+        except Exception:
+            pass
+    tmp.replace(target)
+    return target
+
+
+def clear_schedule_cache(
+    username: Optional[str] = None,
+    *,
+    cache_path: Optional[Path] = None,
+    platform: Optional[str] = None,
+) -> None:
+    target = cache_path or default_schedule_cache_path(platform=platform)
+    if not target.is_file():
+        return
+    if not username:
+        try:
+            target.unlink()
+        except Exception:
+            pass
+        return
+    user = str(username).strip().upper()
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and isinstance(raw.get("accounts"), dict):
+            raw["accounts"].pop(user, None)
+            if not raw["accounts"]:
+                target.unlink(missing_ok=True)
+            else:
+                target.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
