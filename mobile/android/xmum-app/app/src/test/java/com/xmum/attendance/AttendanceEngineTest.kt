@@ -475,4 +475,17 @@ class AttendanceEngineTest {
         assertTrue(CredentialStore.isPermanentKeyFailure(RuntimeException("wrapped", java.security.InvalidKeyException("key invalid"))))
         assertTrue(CredentialStore.isPermanentKeyFailure(java.security.UnrecoverableKeyException("key wiped")))
     }
+
+    @Test
+    fun wave4HeaderAsciiGuardRejectsNonAsciiAndControls() {
+        // OkHttp HttpURLConnection.setRequestProperty rejects 0x80..0xFF and control chars (except \t)
+        assertTrue(AttendanceClient.isLatin1Clean("CST2309001"))
+        assertTrue(AttendanceClient.isLatin1Clean("John Doe\tCS"))
+        assertFalse(AttendanceClient.isLatin1Clean(""))
+        assertFalse(AttendanceClient.isLatin1Clean("José\u00E9"))
+        assertFalse(AttendanceClient.isLatin1Clean("Dept\u00A0Name"))
+        assertFalse(AttendanceClient.isLatin1Clean("bad\u0007bell"))
+        assertFalse(AttendanceClient.isLatin1Clean("bad\u007Fdel"))
+        assertFalse(AttendanceClient.isLatin1Clean("line1\r\nline2"))
+    }
 }

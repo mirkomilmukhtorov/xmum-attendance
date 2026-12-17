@@ -141,6 +141,7 @@ class AutoCheckinRunner:
             result, _wifi = self.checkin_fn(self.username, self.password, date_iso=date_now)
             status = (result or {}).get("status")
             if status in SUCCESS_STATUSES:
+                open_keys = {self._key(date_now, c) for c in open_active}
                 raw_results = list((result or {}).get("results") or [])
                 done_targets = [
                     r for r in raw_results
@@ -149,13 +150,19 @@ class AutoCheckinRunner:
                 if (result or {}).get("course"):
                     done_targets.append((result or {})["course"])
                 targets_to_mark = done_targets if (done_targets or raw_results) else open_active
+                marked_open = False
                 for c in targets_to_mark:
-                    self._done_keys.add(self._key(date_now, c))
-                if targets_to_mark:
+                    key = self._key(date_now, c)
+                    self._done_keys.add(key)
+                    if key in open_keys:
+                        marked_open = True
+                if marked_open:
                     self.notify_fn("XMUM Attendance", "Signed in successfully.")
                     self.log("Signed in")
-                return "active", 0.0
-            self.log(f"Check-in not completed ({status}): {(result or {}).get('message') or ''}")
+                    return "active", 0.0
+                self.log("Check-in returned success without marking open class done; retrying on interval")
+            else:
+                self.log(f"Check-in not completed ({status}): {(result or {}).get('message') or ''}")
         return "active", self.active_interval
 
     def run(self) -> int:

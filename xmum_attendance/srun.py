@@ -284,7 +284,7 @@ def _is_srun_auth_error(res: Dict[str, Any]) -> bool:
     ecode = str(res.get("ecode") or "").strip().upper()
     err = str(res.get("error") or "").strip().lower()
     msg = str(res.get("error_msg") or "").strip().lower()
-    if ecode in ("E2531", "E2553", "E2901", "E2616", "E2620"):
+    if ecode in ("E2531", "E2553", "E2901", "E2616"):
         return True
     return any(tok in err or tok in msg for tok in ("password", "account_locked", "user_not_found", "passerror"))
 
@@ -361,12 +361,14 @@ def srun_login(
         timeout=timeout,
         get_fn=get_fn,
     )
+    ecode = str(res.get("ecode") or "").strip().upper()
     err_str = str(res.get("error") or "").strip().lower()
     res_str = str(res.get("res") or "").strip().lower()
     suc_str = str(res.get("suc_msg") or "").strip().lower()
     err_msg_raw = str(res.get("error_msg") or res.get("ploy_msg") or "")
     already_online_conflict = (
-        "ip_already_online_error" in suc_str
+        ecode == "E2620"
+        or "ip_already_online_error" in suc_str
         or "ip_already_online_error" in err_str
         or "ip_already_online_error" in err_msg_raw.lower()
     )

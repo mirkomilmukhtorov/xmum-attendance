@@ -395,9 +395,9 @@ object AttendanceClient {
         }.toByteArray(Charsets.UTF_8)
     }
 
-    private fun isLatin1Clean(value: String): Boolean {
-        if (value.isEmpty() || value.contains('\r') || value.contains('\n')) return false
-        return value.all { it.code <= 0xFF }
+    internal fun isLatin1Clean(value: String): Boolean {
+        if (value.isEmpty()) return false
+        return value.all { it == '\t' || it.code in 0x20..0x7E }
     }
 
     fun loginCas(username: String, password: String): PortalSession {

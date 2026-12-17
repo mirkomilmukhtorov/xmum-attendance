@@ -488,7 +488,10 @@ class DesktopController:
         if not newly_opened or self._stop_event.is_set():
             return "noop"
         with self._cond:
-            if self._view.get("screen") == "error" and self._view.get("askPin"):
+            scr = self._view.get("screen")
+            if self._checkin_in_flight or scr == "login":
+                return "noop"
+            if scr == "error" and (self._view.get("askPin") or self._view.get("isAuthError")):
                 return "noop"
         first = newly_opened[0]
         room = str(first.get("roomName") or "").strip()
@@ -562,13 +565,16 @@ class DesktopController:
         return get_date_calendar_info(date_iso, calendar=self._calendar_cache, classes=classes)
 
     def _current_week_label(self) -> str:
+        today_iso = get_kl_now()[0]
+        raw_cls = list(self._last_today.get("raw_classes") or [])
+        lbl = str(get_date_calendar_info(today_iso, calendar=self._calendar_cache, classes=raw_cls).get("weekLabel") or "")
+        if lbl:
+            return lbl
         cal = self._calendar_cache or {}
         wk = cal.get("currentWeek")
         if wk is not None:
             return f"W{wk}"
-        today_iso = get_kl_now()[0]
-        raw_cls = list(self._last_today.get("raw_classes") or [])
-        return str(get_date_calendar_info(today_iso, calendar=self._calendar_cache, classes=raw_cls).get("weekLabel") or "")
+        return ""
 
     def _index_semester_classes_locked(
         self,
@@ -585,24 +591,25 @@ class DesktopController:
             if len(d) == 10 and d != today_iso:
                 grouped.setdefault(d, []).append(cls)
         for d, rows in grouped.items():
-            if d not in self._schedule_cache:
-                rows.sort(key=lambda r: str(r.get("startClassTime") or ""))
-                self._schedule_cache[d] = {
-                    "date_iso": d,
-                    "classes": rows,
-                    "semester_id": self._semester_id,
-                    "session": self._session,
-                }
+            rows.sort(key=lambda r: str(r.get("startClassTime") or ""))
+            self._schedule_cache[d] = {
+                "date_iso": d,
+                "classes": rows,
+                "semester_id": self._semester_id,
+                "session": self._session,
+            }
         cal = calendar or self._calendar_cache
         if isinstance(cal, dict):
             for d in (cal.get("weeksByDate") or {}):
-                if d != today_iso and d not in self._schedule_cache:
-                    self._schedule_cache[d] = {
-                        "date_iso": d,
-                        "classes": [],
-                        "semester_id": self._semester_id,
-                        "session": self._session,
-                    }
+                if d != today_iso and d not in grouped:
+                    existing = self._schedule_cache.get(d)
+                    if existing is None or existing.get("offline"):
+                        self._schedule_cache[d] = {
+                            "date_iso": d,
+                            "classes": [],
+                            "semester_id": self._semester_id,
+                            "session": self._session,
+                        }
 
     def _ensure_calendar_bg(
         self,
@@ -615,7 +622,12 @@ class DesktopController:
         if not self._enable_bg or session is None or self._stop_event.is_set():
             return
         with self._cond:
-            need_cal = self._calendar_cache is None
+            cal_obj = self._calendar_cache
+            need_cal = (
+                cal_obj is None
+                or bool(cal_obj.get("_offline"))
+                or (bool(semester_id) and str(cal_obj.get("semesterId") or "") != str(semester_id))
+            )
             need_stats = bool(force_stats) or (self._stats_cache is None)
             if (not need_cal and not need_stats) or self._prewarm_running:
                 return
@@ -715,7 +727,9 @@ class DesktopController:
             if not self._semester_id and snap.get("semesterId"):
                 self._semester_id = str(snap["semesterId"])
             if self._calendar_cache is None and isinstance(snap.get("calendar"), dict):
-                self._calendar_cache = dict(snap["calendar"])
+                cal_snap = dict(snap["calendar"])
+                cal_snap["_offline"] = True
+                self._calendar_cache = cal_snap
             if self._stats_cache is None and isinstance(snap.get("stats"), dict):
                 self._stats_cache = dict(snap["stats"])
             days = snap.get("days")
@@ -753,7 +767,7 @@ class DesktopController:
                 "days": days,
             }
             if isinstance(self._calendar_cache, dict):
-                snapshot["calendar"] = dict(self._calendar_cache)
+                snapshot["calendar"] = {k: v for k, v in self._calendar_cache.items() if k != "_offline"}
             if isinstance(self._stats_cache, dict):
                 snapshot["stats"] = dict(self._stats_cache)
 
@@ -1952,14 +1966,16 @@ class DesktopController:
         key = _day_key_for_offset(delta)
 
         today_iso, _, _, _ = get_kl_now()
-        if delta == 0 and not force_refresh and (self._last_today.get("view") or {}).get("dateIso") == today_iso:
+        if delta == 0 and not force_refresh:
             with self._cond:
-                self._active_req_id += 1
-                self._checkin_in_flight = False
-                self._active_offset = 0
-                self._view = dict(self._last_today["view"])
-                self._emit_locked()
-            return
+                last_view = self._last_today.get("view")
+                if isinstance(last_view, dict) and last_view.get("dateIso") == today_iso:
+                    self._active_req_id += 1
+                    self._checkin_in_flight = False
+                    self._active_offset = 0
+                    self._view = dict(last_view)
+                    self._emit_locked()
+                    return
 
         username, password = self._load_creds()
         if not username or not password:
@@ -2411,7 +2427,7 @@ class DesktopController:
             if restored:
                 is_err = prev is not None and prev.get("screen") == "error"
                 if not (is_err and (prev.get("isAuthError") or prev.get("askPin"))):
-                    self._start_watcher(seed_open=is_err)
+                    self._start_watcher(seed_open=True)
                 return {"ok": True}
             u, p = self._refresh_account_cache()
             if u and p:

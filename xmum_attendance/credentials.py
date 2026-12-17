@@ -764,6 +764,7 @@ def save_prefs(
 _OFFLINE_CACHE_TTL_SEC = 21 * 24 * 3600
 _CACHED_CLASS_FIELDS = (
     "arrangeDate",
+    "week",
     "courseId",
     "courseCode",
     "courseName",
@@ -778,6 +779,8 @@ _CACHED_CLASS_FIELDS = (
     "attendanceStatus",
     "signInStatus",
     "studentCourseSign",
+    "isEnd",
+    "teacherMarkedAbsentLocked",
 )
 
 

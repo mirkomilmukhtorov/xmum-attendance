@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as _dt
 import getpass
 import hashlib
+import http.client
 import http.cookiejar
 import json
 import os
@@ -23,7 +24,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-APP_VERSION = "1.9.17"
+APP_VERSION = "1.9.18"
 REPO_SLUG = "mirkomilmukhtorov/xmum-attendance"
 RELEASES_API_URL = f"https://api.github.com/repos/{REPO_SLUG}/releases/latest"
 AP_REGISTRY_URL = "https://xmum-ap.149-118-48-80.sslip.io"
@@ -148,11 +149,20 @@ def _open_req(opener, url: str, method: str = "GET", headers=None, data: bytes |
                 return getattr(resp, "status", 200), resp.read()
         except urllib.error.HTTPError as err:
             return err.code, err.read() if err.fp else b""
-        except urllib.error.URLError as err:
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as err:
             last_err = err
             if attempt + 1 < retries:
                 time.sleep(1.5)
     raise RuntimeError(f"Network error: {getattr(last_err, 'reason', last_err)}")
+
+
+def _parse_json_resp(status: int, raw: bytes, label: str, *, allow_http_error: bool = False) -> Any:
+    if not allow_http_error and (status < 200 or status >= 400):
+        raise RuntimeError(f"{label} failed (HTTP {status})")
+    try:
+        return json.loads(raw.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"{label} returned non-JSON response (HTTP {status})") from exc
 
 
 def _status_code(row: dict) -> str:
@@ -865,7 +875,7 @@ def main() -> int:
             },
             data=form,
         )
-        t_json = json.loads(raw.decode("utf-8"))
+        t_json = _parse_json_resp(st, raw, "CAS login", allow_http_error=True)
         if not isinstance(t_json, dict):
             raise RuntimeError(f"Invalid CAS response (HTTP {st})")
         t_data = t_json.get("data") if isinstance(t_json.get("data"), dict) else {}
@@ -877,12 +887,20 @@ def main() -> int:
             termux_notify("XMUM Attendance Error", msg)
             return 1
 
+        if st >= 400:
+            raise RuntimeError(f"CAS login failed (HTTP {st})")
         ticket = t_json.get("ticket") or t_data.get("ticket")
         if not ticket:
             raise RuntimeError(f"CAS ticket missing (HTTP {st})")
 
-        _open_req(opener, f"{SHIRO_CAS_URL}?ticket={urllib.parse.quote(str(ticket))}", headers={"User-Agent": DESKTOP_UA})
-        _, info_raw = _open_req(
+        shiro_st, _ = _open_req(
+            opener,
+            f"{SHIRO_CAS_URL}?ticket={urllib.parse.quote(str(ticket))}",
+            headers={"User-Agent": DESKTOP_UA},
+        )
+        if shiro_st >= 400:
+            raise RuntimeError(f"Academic Portal CAS validation failed (HTTP {shiro_st})")
+        info_st, info_raw = _open_req(
             opener,
             f"{TRY_LOGIN_URL}?_t={int(time.time())}",
             method="POST",
@@ -895,7 +913,7 @@ def main() -> int:
             },
             data=b"",
         )
-        info_root = json.loads(info_raw.decode("utf-8"))
+        info_root = _parse_json_resp(info_st, info_raw, "Academic Portal user info")
         info = info_root.get("data") if isinstance(info_root, dict) and isinstance(info_root.get("data"), dict) else {}
         token = ""
         for c in jar:
@@ -954,8 +972,8 @@ def main() -> int:
 
         def query_classes():
             payload = json.dumps({"pageNo": 1, "pageSize": 1000, "param": {"menuType": "4", "arrangeDate": date_iso, "semesterId": sem}}).encode("utf-8")
-            _, r = _open_req(opener, f"{ACAD_BASE}/mobile/api/jwxt-ktkq/mobile/attendanceStudent/query/opt?_t={int(time.time()*1000)}", method="POST", headers=api_headers, data=payload)
-            return parse_query_classes_response(json.loads(r.decode("utf-8")))
+            q_st, r = _open_req(opener, f"{ACAD_BASE}/mobile/api/jwxt-ktkq/mobile/attendanceStudent/query/opt?_t={int(time.time()*1000)}", method="POST", headers=api_headers, data=payload)
+            return parse_query_classes_response(_parse_json_resp(q_st, r, "Class schedule query"))
 
         def maybe_bg_update():
             try:
@@ -1015,7 +1033,7 @@ def main() -> int:
                 body["quickResponse"] = pin
 
             def submit_once() -> dict:
-                _, sub_raw = _open_req(
+                sub_st, sub_raw = _open_req(
                     opener,
                     f"{ACAD_BASE}/mobile/api/jwxt-ktkq/mobile/attendanceStudent/updateStuAttendance?_t={int(time.time()*1000)}",
                     method="POST",
@@ -1023,7 +1041,7 @@ def main() -> int:
                     data=json.dumps(body).encode("utf-8"),
                     retries=1,
                 )
-                parsed = json.loads(sub_raw.decode("utf-8"))
+                parsed = _parse_json_resp(sub_st, sub_raw, "Attendance submit")
                 return parsed if isinstance(parsed, dict) else {}
 
             sub_json: Dict[str, Any] = {}

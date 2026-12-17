@@ -1015,6 +1015,7 @@ def _wait_for_campus_network(
     sleep_fn: Callable[[float], None],
     iface_ip_fn: Optional[Callable[[], Optional[str]]] = None,
     poll_interval: float = 0.8,
+    abort_on_non_campus_ip: bool = False,
 ) -> tuple[bool, str, bool]:
     """Poll until campus DNS (and interface IP, when observable) reports 10.x.x.x.
 
@@ -1027,11 +1028,13 @@ def _wait_for_campus_network(
 
     for _ in range(max_iters):
         iface_ip = iface_ip_fn() if iface_ip_fn is not None else None
-        if iface_ip == "":
-            # Interface has no DHCP IP yet; skip DNS lookup so stale cache cannot mislead.
+        if iface_ip == "" or (iface_ip is not None and iface_ip.startswith("169.254.")):
+            # Interface has no DHCP IP yet (or transient APIPA link-local); keep polling.
             pass
         elif iface_ip is not None and not is_campus_ip(iface_ip):
-            return False, last_ip, True
+            if abort_on_non_campus_ip:
+                return False, last_ip, True
+            # Explicit switch may still show stale pre-handoff IP briefly; wait for DHCP.
         else:
             last_ip = lookup_fn(CAMPUS_HOST)
             if is_campus_ip(last_ip):
@@ -1682,12 +1685,23 @@ def _connect_macos_enterprise(
 
             if not ok_assoc:
                 err_desc = ""
+                err_code = 0
                 if assoc_err.value:
                     err_desc = _nsstr(msg_obj(assoc_err.value, objc.sel_registerName(b"localizedDescription")))
+                    try:
+                        err_code = int(msg_long(assoc_err.value, objc.sel_registerName(b"code")))
+                    except Exception:
+                        err_code = 0
+                desc_l = err_desc.lower()
+                transient_err = any(tok in desc_l for tok in ("timeout", "timed out", "not found", "busy", "unreachable"))
+                auth_kw = any(tok in desc_l for tok in ("auth", "password", "credential", "802.1x", "eap", "supplicant"))
+                is_auth_fail = (not used_open) and (not transient_err) and (
+                    err_code in (-3907, -3912, -3913) or auth_kw
+                )
                 return {
                     "connected": False,
                     "on_campus": False,
-                    "auth_failed": not used_open,
+                    "auth_failed": is_auth_fail,
                     "reason": "associate_failed",
                     "ssid": best["ssid"],
                     "error": err_desc or f"Could not authenticate to {best['ssid']}",
@@ -1968,10 +1982,11 @@ def ensure_campus_wifi(
                                     "on_campus": False,
                                     "error": s_res.get("error") or f"Portal rejected login on {pinned_ssid}",
                                 }
+                            srun_ok = bool(isinstance(s_res, dict) and s_res.get("ok"))
                             out_to = dict(t_open)
                             out_to["ssid"] = pinned_ssid
-                            out_to["reauthenticated"] = True
-                            out_to["srun_authenticated"] = bool(isinstance(s_res, dict) and s_res.get("ok"))
+                            out_to["reauthenticated"] = srun_ok
+                            out_to["srun_authenticated"] = srun_ok
                             return out_to
                     s_res = _maybe_ensure_srun(pinned_ssid, force_srun=True, ip_hint=pre_iface_ip or "")
                     if isinstance(s_res, dict):
@@ -2129,6 +2144,7 @@ def ensure_campus_wifi(
                     lookup_fn=lookup_fn,
                     sleep_fn=sleep_fn,
                     iface_ip_fn=iface_fn,
+                    abort_on_non_campus_ip=True,
                 )
                 if ok:
                     res: Dict[str, Any] = {"switched": True, "ssid": target_ssid, "on_campus": True, "address": last_ip}
@@ -2276,10 +2292,11 @@ def ensure_campus_wifi(
                                 "on_campus": False,
                                 "error": s_res.get("error") or f"Portal rejected login on {pinned_ssid}",
                             }
+                        srun_ok = bool(isinstance(s_res, dict) and s_res.get("ok"))
                         out_tow = dict(t_open_w)
                         out_tow["ssid"] = pinned_ssid
-                        out_tow["reauthenticated"] = True
-                        out_tow["srun_authenticated"] = bool(isinstance(s_res, dict) and s_res.get("ok"))
+                        out_tow["reauthenticated"] = srun_ok
+                        out_tow["srun_authenticated"] = srun_ok
                         return out_tow
                 s_res = _maybe_ensure_srun(pinned_ssid, force_srun=True)
                 if isinstance(s_res, dict):

@@ -718,19 +718,25 @@ def commit_staged_update(
         bat_path = exe_path.parent / "_xmum_update.bat"
         src_esc = str(tmp_exe).replace("%", "%%")
         dst_esc = str(exe_path).replace("%", "%%")
-        relaunch_line = 'start "" "!DST!"\r\n' if relaunch else ""
+        relaunch_line = 'set "PYINSTALLER_RESET_ENVIRONMENT=1"\r\nstart "" "!DST!"\r\n' if relaunch else ""
         bat_path.write_text(
             "@echo off\r\n"
             "chcp 65001 >NUL\r\n"
             "setlocal disabledelayedexpansion\r\n"
             f'set "SRC={src_esc}"\r\n'
             f'set "DST={dst_esc}"\r\n'
+            'set "OLD=%DST%.old"\r\n'
             "setlocal enabledelayedexpansion\r\n"
             f':wait\r\ntasklist /FI "PID eq {target_pid}" 2>NUL | find "{target_pid}" >NUL\r\n'
             "if not errorlevel 1 (\r\n  ping -n 2 127.0.0.1 >NUL\r\n  goto wait\r\n)\r\n"
             "set RETRIES=0\r\n"
             ":swap\r\n"
+            'if exist "!OLD!" del /F /Q "!OLD!" >NUL 2>&1\r\n'
             'move /Y "!SRC!" "!DST!" >NUL 2>&1\r\n'
+            "if errorlevel 1 (\r\n"
+            '  move /Y "!DST!" "!OLD!" >NUL 2>&1\r\n'
+            '  move /Y "!SRC!" "!DST!" >NUL 2>&1\r\n'
+            ")\r\n"
             "if errorlevel 1 (\r\n"
             "  set /a RETRIES+=1\r\n"
             "  if !RETRIES! LSS 15 (\r\n"
@@ -740,19 +746,35 @@ def commit_staged_update(
             '  if exist "!SRC!" del /F /Q "!SRC!" >NUL 2>&1\r\n'
             "  goto done\r\n"
             ")\r\n"
+            'if exist "!OLD!" del /F /Q "!OLD!" >NUL 2>&1\r\n'
             f"{relaunch_line}"
             ":done\r\n"
             'del "%~f0"\r\n',
             encoding="utf-8",
         )
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        subprocess.Popen(["cmd", "/c", str(bat_path)], creationflags=creationflags)
+        subprocess.Popen(
+            ["cmd", "/d", "/c", "call", str(bat_path)],
+            creationflags=creationflags,
+            env=_clean_relaunch_env(),
+        )
         return {
             "status": "restarting" if relaunch else "scheduled_on_quit",
             "message": "Update ready — restarting Attendance…" if relaunch else "Update will install on exit.",
         }
 
     raise ValueError(f"Unsupported staged update mode: {mode}")
+
+
+def _clean_relaunch_env() -> Dict[str, str]:
+    """Strip PyInstaller bootstrap vars so child EXEs extract cleanly after parent exits."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("_PYI_") and not k.startswith("_MEIPASS")
+    }
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
 
 
 def cleanup_staged_update(staged_info: Optional[Dict[str, Any]]) -> None:
@@ -1029,8 +1051,27 @@ def install_app_to_standard_location(
         target_dir.mkdir(parents=True, exist_ok=True)
         target_exe = target_dir / "XMUM-Attendance-Windows.exe"
         tmp_copy = target_dir / "XMUM-Attendance-Windows.exe.tmp"
-        shutil.copy2(str(exe_path), str(tmp_copy))
-        tmp_copy.replace(target_exe)
+        old_exe = target_dir / "XMUM-Attendance-Windows.exe.old"
+        try:
+            shutil.copy2(str(exe_path), str(tmp_copy))
+            try:
+                tmp_copy.replace(target_exe)
+            except PermissionError:
+                if target_exe.is_file():
+                    try:
+                        if old_exe.exists():
+                            old_exe.unlink()
+                    except Exception:
+                        pass
+                    target_exe.replace(old_exe)
+                tmp_copy.replace(target_exe)
+        except Exception:
+            try:
+                if tmp_copy.exists():
+                    tmp_copy.unlink()
+            except Exception:
+                pass
+            raise
 
         appdata = os.environ.get("APPDATA") or str(home / "AppData" / "Roaming")
         start_menu_lnk = Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "XMUM Attendance.lnk"
@@ -1069,7 +1110,7 @@ def install_app_to_standard_location(
             env=ps_env,
             creationflags=creationflags,
         )
-        subprocess.Popen([str(target_exe)], close_fds=True)
+        subprocess.Popen([str(target_exe)], close_fds=True, env=_clean_relaunch_env())
         return {
             "status": "restarting",
             "targetPath": str(target_exe),

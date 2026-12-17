@@ -97,6 +97,8 @@ def build_macos_plist(
         f"{_calendar_xml(wake_at)}"
         "    <key>ProcessType</key>\n"
         "    <string>Background</string>\n"
+        "    <key>AbandonProcessGroup</key>\n"
+        "    <true/>\n"
         "    <key>StandardOutPath</key>\n"
         f"    <string>{log_escaped}</string>\n"
         "    <key>StandardErrorPath</key>\n"
@@ -104,6 +106,17 @@ def build_macos_plist(
         "</dict>\n"
         "</plist>\n"
     )
+
+
+def _clean_relaunch_env() -> Dict[str, str]:
+    """Strip PyInstaller bootstrap vars so child EXEs extract cleanly after parent exits."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("_PYI_") and not k.startswith("_MEIPASS")
+    }
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -247,7 +260,7 @@ def enable_background_watch(
 
         if not already_alive:
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-            subprocess.Popen(watch_cmd, creationflags=flags)
+            subprocess.Popen(watch_cmd, creationflags=flags, env=_clean_relaunch_env())
         return {"enabled": True, "platform": "win32"}
 
     return {"enabled": False, "reason": "unsupported_os"}
@@ -340,9 +353,11 @@ def schedule_next_wake(
         except Exception:
             return False
         domain = f"gui/{getattr(os, 'getuid', lambda: 0)()}"
+        q_target = shlex.quote(str(target))
         script = (
-            f"sleep 1; launchctl bootout {domain}/{MAC_LAUNCH_AGENT_LABEL}; "
-            f"launchctl bootstrap {domain} {shlex.quote(str(target))}"
+            f"sleep 1; launchctl bootout {domain}/{MAC_LAUNCH_AGENT_LABEL} >/dev/null 2>&1 || true; "
+            f"sleep 0.5; launchctl bootstrap {domain} {q_target} >/dev/null 2>&1 "
+            f"|| launchctl load -w {q_target} >/dev/null 2>&1 || true"
         )
         subprocess.Popen(["/bin/sh", "-c", script], start_new_session=True,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

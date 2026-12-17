@@ -446,11 +446,11 @@ class MacOSWifiObserver:
         with self._rl_lock:
             cf = self._cf
             rl = self._rl
-        if cf is not None and rl:
-            try:
-                cf.CFRunLoopStop(rl)
-            except Exception:
-                pass
+            if cf is not None and rl:
+                try:
+                    cf.CFRunLoopStop(rl)
+                except Exception:
+                    pass
         t = self._thread
         if t is not None and t.is_alive() and t is not threading.current_thread():
             t.join(timeout=timeout)
@@ -485,6 +485,8 @@ class MacOSWifiObserver:
             cf.CFRunLoopRemoveSource.restype = None
             cf.CFRunLoopRun.argtypes = []
             cf.CFRunLoopRun.restype = None
+            cf.CFRunLoopRunInMode.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_bool]
+            cf.CFRunLoopRunInMode.restype = ctypes.c_int32
             cf.CFRunLoopStop.argtypes = [ctypes.c_void_p]
             cf.CFRunLoopStop.restype = None
 
@@ -542,8 +544,8 @@ class MacOSWifiObserver:
             self._started_ok = True
             self._ready_evt.set()
 
-            if not self._stop_evt.is_set():
-                cf.CFRunLoopRun()
+            while not self._stop_evt.is_set():
+                cf.CFRunLoopRunInMode(mode_val, 1.0, False)
         except Exception:
             self._started_ok = False
             self._ready_evt.set()
@@ -628,14 +630,15 @@ def load_local_ap_cache(
     platform: Optional[str] = None,
 ) -> Dict[str, List[Dict[str, Any]]]:
     target = cache_path or default_ap_cache_path(platform=platform)
-    if not target.is_file():
-        return {}
-    try:
-        raw = json.loads(target.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            return {str(k): list(v) for k, v in raw.items() if isinstance(v, list)}
-    except Exception:
-        pass
+    with _AP_CACHE_LOCK:
+        if not target.is_file():
+            return {}
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return {str(k): list(v) for k, v in raw.items() if isinstance(v, list)}
+        except Exception:
+            pass
     return {}
 
 
@@ -1259,13 +1262,14 @@ def default_install_state_path(platform: Optional[str] = None) -> Path:
 
 def _load_install_state(state_path: Optional[Path] = None, *, platform: Optional[str] = None) -> Dict[str, Any]:
     target = state_path or default_install_state_path(platform=platform)
-    if target.is_file():
-        try:
-            raw = json.loads(target.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                return raw
-        except Exception:
-            pass
+    with _INSTALL_STATE_LOCK:
+        if target.is_file():
+            try:
+                raw = json.loads(target.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    return raw
+            except Exception:
+                pass
     return {}
 
 
@@ -1351,10 +1355,13 @@ def send_active_heartbeat(
             status, _ = res
             ok = int(status) == 200
             if ok:
-                state["lastHeartbeatAt"] = now_ts
-                state["lastHeartbeatVersion"] = payload["appVersion"]
                 try:
-                    _save_install_state(state, state_path=state_path, platform=platform)
+                    with _INSTALL_STATE_LOCK:
+                        fresh = _load_install_state(state_path=state_path, platform=platform)
+                        fresh["installId"] = install_id
+                        fresh["lastHeartbeatAt"] = now_ts
+                        fresh["lastHeartbeatVersion"] = payload["appVersion"]
+                        _save_install_state(fresh, state_path=state_path, platform=platform)
                 except Exception:
                     pass
             return {"sent": ok, "installId": install_id, "platform": payload["platform"]}

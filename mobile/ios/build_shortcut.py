@@ -155,6 +155,13 @@ def build_shortcut_dict(
             ),
         ),
         _dict_text_item("shortcutNotifies", _text_token_string("1")),
+        _dict_text_item(
+            "source",
+            _text_token_string(
+                "\ufffc",
+                {"{0, 1}": {"Type": "ExtensionInput"}},
+            ),
+        ),
     ]
 
     encoded_script = urllib.parse.quote(script_name, safe="")

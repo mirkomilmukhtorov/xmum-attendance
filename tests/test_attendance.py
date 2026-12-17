@@ -2511,7 +2511,7 @@ const expectedRsa = process.argv[2];
             item["WFKey"]["Value"]["string"]
             for item in dict_act["WFWorkflowActionParameters"]["WFItems"]["Value"]["WFDictionaryFieldValueItems"]
         ]
-        self.assertEqual(keys, ["attempt", "maxAttempts", "ssid", "bssid", "rssi", "shortcutNotifies"])
+        self.assertEqual(keys, ["attempt", "maxAttempts", "ssid", "bssid", "rssi", "shortcutNotifies", "source"])
 
         run_act = next(
             a for a in actions if a["WFWorkflowActionIdentifier"] == "dk.simonbs.Scriptable.ParameterizedRunScriptIntent"
@@ -6989,6 +6989,297 @@ assert.strictEqual(mod.formatCompactDateIos("2026-12-17"), "Thu, 17 Dec");
         self.assertIn("prefers-color-scheme: dark", run_html)
         self.assertIn("safe-area-inset-top", run_html)
         self.assertIn("prefers-reduced-motion: reduce", run_html)
+
+    def test_wave4_bug_hunt_regressions(self):
+        """Regression suite for all 33 Wave 4 bugs across Python, Desktop, Web, iOS, and Termux."""
+        import importlib.util
+        import http.client
+        import xmum_attendance.autorunner as ar_mod
+        import xmum_attendance.background as bg_mod
+        import xmum_attendance.client as client_mod
+        import xmum_attendance.credentials as creds_mod
+        import xmum_attendance.room_ap as rap_mod
+        import xmum_attendance.srun as srun_mod
+        import xmum_attendance.updater as upd_mod
+        import xmum_attendance.wifi as wifi_mod
+        from xmum_attendance.desktop_bridge import DesktopController
+
+        repo_root = Path(__file__).resolve().parent.parent
+
+        # 1. background.py: AbandonProcessGroup in plist, load -w fallback, clean PyInstaller env
+        plist_xml = bg_mod.build_macos_plist(["/app", "--watch"], Path("/tmp/w.log"))
+        self.assertIn("<key>AbandonProcessGroup</key>\n    <true/>", plist_xml)
+        with mock.patch.dict(os.environ, {"_PYI_ARCHIVE_FILE": "/x", "_MEIPASS2": "/tmp/m", "KEEP_ME": "1"}):
+            cleaned = bg_mod._clean_relaunch_env()
+            self.assertEqual(cleaned.get("PYINSTALLER_RESET_ENVIRONMENT"), "1")
+            self.assertNotIn("_PYI_ARCHIVE_FILE", cleaned)
+            self.assertNotIn("_MEIPASS2", cleaned)
+            self.assertEqual(cleaned.get("KEEP_ME"), "1")
+        with tempfile.TemporaryDirectory() as td:
+            pl = Path(td) / "com.xmum.attendance.watch.plist"
+            pl.write_text("<plist/>", encoding="utf-8")
+            popens = []
+            with mock.patch("xmum_attendance.background.subprocess.Popen", side_effect=lambda cmd, **kw: popens.append(cmd)):
+                bg_mod.schedule_next_wake(time.time() + 600, cmd=["/app", "--watch"], platform="darwin", plist_path=pl)
+            self.assertTrue(popens and "launchctl load -w" in popens[0][-1])
+
+        # 2. updater.py: cmd /d /c call for parens paths, PYINSTALLER_RESET_ENVIRONMENT, .old swap, .tmp cleanup
+        with tempfile.TemporaryDirectory() as td:
+            paren_dir = Path(td) / "Program Files (x86)"
+            paren_dir.mkdir()
+            exe_p = paren_dir / "XMUM-Attendance-Windows.exe"
+            staged_p = paren_dir / "XMUM-Attendance-Windows.exe.new"
+            exe_p.write_bytes(b"MZ" + b"\x00" * 64)
+            staged_p.write_bytes(b"MZ" + b"\x00" * 64)
+            pop_calls = []
+            with (
+                mock.patch.dict(os.environ, {"_PYI_APPLICATION_HOME_DIR": "C:\\tmp\\_MEI1"}),
+                mock.patch("xmum_attendance.updater.subprocess.Popen", side_effect=lambda cmd, **kw: pop_calls.append((cmd, kw))),
+            ):
+                upd_mod.commit_staged_update(
+                    {"status": "staged", "mode": "windows_exe", "exe_path": str(exe_p), "staged_exe": str(staged_p)},
+                    relaunch=True,
+                )
+            self.assertEqual(pop_calls[0][0][:4], ["cmd", "/d", "/c", "call"])
+            self.assertEqual(pop_calls[0][1]["env"].get("PYINSTALLER_RESET_ENVIRONMENT"), "1")
+            self.assertNotIn("_PYI_APPLICATION_HOME_DIR", pop_calls[0][1]["env"])
+            bat_txt = (paren_dir / "_xmum_update.bat").read_text(encoding="utf-8")
+            self.assertIn('set "PYINSTALLER_RESET_ENVIRONMENT=1"', bat_txt)
+            self.assertIn('set "OLD=%DST%.old"', bat_txt)
+
+        # 3. wifi.py: _wait_for_campus_network ignores transient 169.254/stale IP unless abort_on_non_campus_ip=True
+        ips = iter(["169.254.10.2", "192.168.1.5", "10.68.10.9"])
+        ok_wait, last_ip, wrong = wifi_mod._wait_for_campus_network(
+            timeout=5.0,
+            lookup_fn=lambda _h: "10.68.102.2",
+            sleep_fn=lambda _s: None,
+            iface_ip_fn=lambda: next(ips, "10.68.10.9"),
+            poll_interval=0.2,
+        )
+        self.assertTrue(ok_wait)
+        self.assertEqual(last_ip, "10.68.102.2")
+        self.assertFalse(wrong)
+        ok_abort, _, wrong_abort = wifi_mod._wait_for_campus_network(
+            timeout=5.0,
+            lookup_fn=lambda _h: "10.68.102.2",
+            sleep_fn=lambda _s: None,
+            iface_ip_fn=lambda: "192.168.1.5",
+            poll_interval=0.2,
+            abort_on_non_campus_ip=True,
+        )
+        self.assertFalse(ok_abort)
+        self.assertTrue(wrong_abort)
+
+        # Open 'Student' forget_and_reauth with target_bssids must NOT claim reauthenticated=True if Srun fails
+        res_open_fail = wifi_mod.ensure_campus_wifi(
+            platform="darwin",
+            preferred_ssid="Student",
+            forget_and_reauth=True,
+            target_bssids=["aa:bb:cc:dd:ee:01"],
+            wifi_username="CST2309001",
+            wifi_password="pw",
+            lookup_fn=lambda _h: "10.68.102.2",
+            run_fn=lambda cmd: (0, "Hardware Port: Wi-Fi\nDevice: en0\n", "") if "-listallhardwareports" in cmd else (0, "Current Wi-Fi Network: Student\n", ""),
+            sleep_fn=lambda _s: None,
+            targeted_connect_fn=lambda **_kw: {"switched": True, "on_campus": True, "ssid": "Student", "targeted": True},
+            srun_login_fn=lambda *_a, **_kw: {"ok": False, "portal_unreachable": True, "error": "timeout"},
+        )
+        self.assertFalse(res_open_fail.get("reauthenticated"))
+        self.assertFalse(res_open_fail.get("srun_authenticated"))
+
+        # 4. srun.py: E2620 is concurrent/already-online conflict, NOT auth_failed
+        self.assertFalse(srun_mod._is_srun_auth_error({"ecode": "E2620", "error": "E2620", "error_msg": "Already online"}))
+        srun_calls = {"login": 0, "logout": 0}
+        def fake_srun_get(url, _timeout):
+            if "rad_user_info" in url:
+                return 'cb({"error":"not_online_error","client_ip":"10.68.1.5"})'
+            if "get_challenge" in url:
+                return 'cb({"challenge":"tok123","client_ip":"10.68.1.5"})'
+            if "action=logout" in url or "/cgi-bin/rad_user_dm" in url:
+                srun_calls["logout"] += 1
+                return 'cb({"error":"ok"})'
+            if "action=login" in url:
+                srun_calls["login"] += 1
+                if srun_calls["login"] == 1:
+                    return 'cb({"ecode":"E2620","error":"E2620","error_msg":"Already online"})'
+                return 'cb({"error":"ok","suc_msg":"login_ok","client_ip":"10.68.1.5","username":"CST2309001"})'
+            return 'cb({})'
+        srun_res = srun_mod.ensure_srun_portal_login("CST2309001", "pw", get_fn=fake_srun_get, sleep_fn=lambda _s: None)
+        self.assertTrue(srun_res.get("ok"))
+        self.assertGreaterEqual(srun_calls["logout"], 1)
+        self.assertEqual(srun_calls["login"], 2)
+
+        # 5. room_ap.py: send_active_heartbeat preserves concurrent fields; MacOSWifiObserver stops rapidly
+        with tempfile.TemporaryDirectory() as td:
+            st_path = Path(td) / "install.json"
+            def fake_post(_u, _p, _t):
+                # Simulate another thread adding a field while HTTP request is in flight
+                d = json.loads(st_path.read_text(encoding="utf-8"))
+                d["concurrentField"] = "kept"
+                st_path.write_text(json.dumps(d), encoding="utf-8")
+                return 200, {}
+            hb = rap_mod.send_active_heartbeat(state_path=st_path, post_fn=fake_post, force=True)
+            self.assertTrue(hb.get("sent"))
+            saved_st = json.loads(st_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved_st.get("concurrentField"), "kept")
+            self.assertIn("lastHeartbeatAt", saved_st)
+
+        if sys.platform == "darwin":
+            obs = rap_mod.MacOSWifiObserver(lambda: None)
+            obs.start(timeout=1.5)
+            t0 = time.monotonic()
+            obs.stop(timeout=2.0)
+            self.assertLess(time.monotonic() - t0, 1.8)
+
+        # 6. autorunner.py: status="signed_in" with failed results does NOT notify or return 0.0 delay
+        notifs = []
+        c_open = {"courseCode": "CST101", "courseName": "Alg", "startClassTime": "10:00", "endClassTime": "12:00", "settingId": "s1", "studentCourseSign": "1", "attendanceStatus": "0"}
+        runner_no_mark = ar_mod.AutoCheckinRunner(
+            "u",
+            "p",
+            checkin_fn=lambda *_a, **_kw: ({"status": "signed_in", "results": [dict(c_open, submitted=False, verified=False)]}, {}),
+            fetch_fn=lambda *_a, **_kw: {"classes": [c_open]},
+            now_fn=lambda: ("2026-12-10", "10:05", 0, 0),
+            notify_fn=lambda t, m: notifs.append((t, m)) or True,
+            active_interval=30.0,
+        )
+        st_name, delay_sec = runner_no_mark.step()
+        self.assertEqual(st_name, "active")
+        self.assertEqual(delay_sec, 30.0)
+        self.assertEqual(notifs, [])
+
+        # 7. client.py: statusCode/data checks, explicit semester_id retry preservation, back-to-back grace fix
+        with mock.patch.object(client_mod, "acad_request", return_value={"meta": {"statusCode": 401, "message": "Unauthorized"}, "data": None}):
+            with self.assertRaises(client_mod.PortalError):
+                client_mod.fetch_semester_classes({"auth_token": "t"}, semester_id="2026/09")
+            with self.assertRaises(client_mod.PortalError):
+                client_mod.fetch_course_attendance_records({"auth_token": "t"}, semester_id="2026/09")
+
+        seen_sems = []
+        def fake_daily(_sess, *, date_iso=None, semester_id=None, now=None):
+            seen_sems.append(semester_id)
+            if len(seen_sems) == 1:
+                raise client_mod.PortalError("401 expired")
+            return []
+        with (
+            mock.patch.object(client_mod, "fetch_daily_classes", side_effect=fake_daily),
+            mock.patch.object(client_mod, "fetch_current_semester", return_value="WRONG/SEM"),
+        ):
+            out_day = client_mod.fetch_classes_for_date(
+                "u", "p", date_iso="2026-12-10", session={"auth_token": "old"}, semester_id="2026/04",
+                login_fn=lambda _u, _p: {"auth_token": "new"},
+            )
+            self.assertEqual(out_day["semester_id"], "2026/04")
+            self.assertEqual(seen_sems, ["2026/04", "2026/04"])
+
+        # Back-to-back class at 11:02: prior 09:00-11:00 signed (+5m grace), current 11:00-13:00 unsigned not open yet -> none_open (NOT already_signed_in!)
+        b2b_classes = [
+            {"arrangeDate": "2026-12-10", "courseCode": "CST101", "startClassTime": "09:00", "endClassTime": "11:00", "attendanceStatus": "1", "signInStatus": "1"},
+            {"arrangeDate": "2026-12-10", "courseCode": "CST102", "startClassTime": "11:00", "endClassTime": "13:00", "attendanceStatus": "0", "signInStatus": "0", "isEnd": False},
+        ]
+        res_b2b = client_mod.run_attendance_checkin(
+            "u", "p",
+            now=dt.datetime(2026, 12, 10, 11, 2, tzinfo=dt.timezone(dt.timedelta(hours=8))),
+            prefetched={"date_iso": "2026-12-10", "semester_id": "2026/09", "classes": b2b_classes, "session": {"auth_token": "t"}},
+        )
+        self.assertEqual(res_b2b["status"], "none_open")
+
+        # 8. credentials.py: offline cache preserves week, isEnd, teacherMarkedAbsentLocked
+        san = creds_mod._sanitize_cached_class({"courseCode": "CST101", "week": "14", "isEnd": True, "teacherMarkedAbsentLocked": True})
+        self.assertEqual(san["week"], "14")
+        self.assertTrue(san["isEnd"])
+        self.assertTrue(san["teacherMarkedAbsentLocked"])
+
+        # 9. desktop_bridge.py: offline hydration refreshed by live semester index, watcher guards, cancel seed_open=True
+        args = argparse.Namespace(reset=False, no_ap_sync=True, no_wifi_refresh=True, no_wifi_switch=True, status=True, code="", ap_hud=False)
+        today_iso = client_mod.get_kl_now()[0]
+        tmrw_iso = client_mod.offset_date_iso(today_iso, 1)
+        ctrl = DesktopController(
+            args,
+            load_creds_fn=lambda: ("CST2309001", "pw"),
+            list_accounts_fn=lambda: ["CST2309001"],
+            load_schedule_cache_fn=lambda _u: {
+                "semesterId": "2026/09",
+                "calendar": {"semesterId": "2026/09", "currentWeek": 1, "weeksByDate": {today_iso: 14, tmrw_iso: 14}},
+                "days": {tmrw_iso: [{"arrangeDate": tmrw_iso, "courseCode": "STALE101", "startClassTime": "09:00"}]},
+            },
+            enable_background_threads=False,
+        )
+        ctrl._hydrate_offline_cache("CST2309001")
+        self.assertEqual(ctrl._current_week_label(), "W14")
+        self.assertTrue(ctrl._calendar_cache.get("_offline"))
+        with ctrl._cond:
+            ctrl._index_semester_classes_locked([{"arrangeDate": tmrw_iso, "courseCode": "LIVE202", "startClassTime": "10:00"}])
+        self.assertEqual(ctrl._schedule_cache[tmrw_iso]["classes"][0]["courseCode"], "LIVE202")
+        self.assertFalse(ctrl._schedule_cache[tmrw_iso].get("offline", False))
+
+        with ctrl._cond:
+            ctrl._checkin_in_flight = True
+        self.assertEqual(ctrl._handle_watcher_open([c_open], [c_open]), "noop")
+        with ctrl._cond:
+            ctrl._checkin_in_flight = False
+            ctrl._view = {"screen": "login"}
+        self.assertEqual(ctrl._handle_watcher_open([c_open], [c_open]), "noop")
+
+        seed_flags = []
+        ctrl._start_watcher = lambda *, seed_open=False: seed_flags.append(seed_open)
+        with ctrl._cond:
+            ctrl._previous_view = {"screen": "today", "dateIso": today_iso}
+            ctrl._previous_user = "CST2309001"
+            ctrl._active_user_cache = "CST2309001"
+        ctrl.handle_action({"action": "cancel_account_switch"})
+        self.assertEqual(seed_flags, [True])
+
+        # 10. iOS build_shortcut.py passes ExtensionInput "source" & Scriptable trims it
+        bs_spec = importlib.util.spec_from_file_location("build_shortcut_w4", repo_root / "mobile" / "ios" / "build_shortcut.py")
+        bs_mod = importlib.util.module_from_spec(bs_spec)
+        bs_spec.loader.exec_module(bs_mod)
+        wf = bs_mod.build_shortcut_dict()
+        dict_act = next(a for a in wf["WFWorkflowActions"] if a.get("WFWorkflowActionIdentifier") == "is.workflow.actions.dictionary")
+        dict_keys = [it["WFKey"]["Value"]["string"] for it in dict_act["WFWorkflowActionParameters"]["WFItems"]["Value"]["WFDictionaryFieldValueItems"]]
+        self.assertIn("source", dict_keys)
+        if shutil.which("node"):
+            ios_script = repo_root / "mobile" / "ios" / "XMUM-Attendance-Scriptable.js"
+            proc4 = subprocess.run(
+                ["node", "-e", f'const a=require("assert"),m=require({json.dumps(str(ios_script))});a.strictEqual(m.parseShortcutParam({{source:" home "}}).fromHome,true);'],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc4.returncode, 0, proc4.stderr)
+
+        # 11. android_checkin.py retries TimeoutError / HTTPException and rejects HTML 502 cleanly
+        ac_spec = importlib.util.spec_from_file_location("android_checkin_w4", repo_root / "mobile" / "android" / "android_checkin.py")
+        ac_mod = importlib.util.module_from_spec(ac_spec)
+        ac_spec.loader.exec_module(ac_mod)
+        attempts = {"n": 0}
+        class FakeOpener:
+            def open(self, _req, timeout=15):
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    raise TimeoutError("timed out")
+                if attempts["n"] == 2:
+                    raise http.client.RemoteDisconnected("closed")
+                class R:
+                    status = 200
+                    def __enter__(self): return self
+                    def __exit__(self, *a): return False
+                    def read(self): return b'{"ok":true}'
+                return R()
+        with mock.patch.object(ac_mod.time, "sleep"):
+            st_ac, raw_ac = ac_mod._open_req(FakeOpener(), "https://example.test", retries=3)
+        self.assertEqual((st_ac, raw_ac), (200, b'{"ok":true}'))
+        with self.assertRaises(RuntimeError) as ctx_502:
+            ac_mod._parse_json_resp(502, b"<html>Bad Gateway</html>", "Class schedule query")
+        self.assertIn("HTTP 502", str(ctx_502.exception))
+
+        # 12. Dark Mode CSS cascade ordering & monochrome-only icon inversion
+        site_html = (repo_root / "docs" / "index.html").read_text(encoding="utf-8")
+        self.assertNotIn(".plat-ic, .chip-ic {\n        filter: invert(1)", site_html)
+        self.assertIn(".plat-ic--apple,\n      .plat-ic--ios,\n      .chip-ic--apple,\n      .chip-ic--ios {", site_html)
+        self.assertGreater(site_html.rindex(".apple-seg-thumb,\n      .mini-seg-thumb {"), site_html.index(".apple-seg-thumb {"))
+        desk_html = (repo_root / "xmum_attendance" / "ui_assets" / "desktop.html").read_text(encoding="utf-8")
+        self.assertGreater(desk_html.rindex(".copy-toast {"), desk_html.index(".copy-toast.show {"))
+        run_html = (repo_root / "docs" / "run.html").read_text(encoding="utf-8")
+        self.assertGreater(run_html.rindex("background: #14532d;"), run_html.index("background: #d1f0e1;"))
 
 
 if __name__ == "__main__":

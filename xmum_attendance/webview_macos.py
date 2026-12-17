@@ -58,6 +58,7 @@ def run_macos_webview(args: Any) -> int:
     )(("objc_msgSend", objc))
     msg_bool = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool)(("objc_msgSend", objc))
     msg_long = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long)(("objc_msgSend", objc))
+    msg_ret_ulong = ctypes.CFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
     msg_long_ret_bool = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long)(("objc_msgSend", objc))
     msg_dbl = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_double)(("objc_msgSend", objc))
     msg_rgba = ctypes.CFUNCTYPE(
@@ -300,7 +301,8 @@ def run_macos_webview(args: Any) -> int:
         if not w:
             return
         evt = msg_void(nsapp, sel(b"currentEvent"))
-        if evt:
+        # NSEventTypeLeftMouseDown == 1; AppKit throws if called with any other event type.
+        if evt and msg_ret_ulong(evt, sel(b"type")) == 1:
             msg_obj(w, sel(b"performWindowDragWithEvent:"), evt)
 
     def _tray_open(_self: Any, _cmd: Any, _sender: Any) -> None:
@@ -347,6 +349,8 @@ def run_macos_webview(args: Any) -> int:
     msg_obj(nsapp, sel(b"setDelegate:"), delegate)
 
     def dispatch_main(fn: Callable[[], None]) -> None:
+        if cleaned_up[0]:
+            return
         main_queue.put(fn)
         msg_perform_main(delegate, sel(b"performSelectorOnMainThread:withObject:waitUntilDone:"), sel(b"drainQueue:"), None, False)
 

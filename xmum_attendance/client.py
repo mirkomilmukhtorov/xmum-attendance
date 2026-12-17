@@ -667,12 +667,15 @@ def fetch_semester_classes(
     meta = res.get("meta") if isinstance(res.get("meta"), dict) else {}
     if meta.get("success") is False:
         raise PortalError(str(meta.get("message") or "Academic API returned success=false"))
+    status_code = meta.get("statusCode")
+    if status_code not in (None, "", 200, "200"):
+        raise PortalError(str(meta.get("message") or f"Academic API statusCode {status_code}"))
     data = res.get("data")
     if not isinstance(data, dict):
-        return []
+        raise PortalError("Academic API returned invalid data payload on semester query/opt")
     records = data.get("records") or data.get("list") or data.get("rows") or []
     if not isinstance(records, list):
-        return []
+        raise PortalError("Academic API returned non-list records on semester query/opt")
     normalized = [_normalize_class_record(raw) for raw in records]
     normalized.sort(key=lambda r: (r["arrangeDate"], r["startClassTime"]))
     return normalized
@@ -694,10 +697,15 @@ def fetch_course_attendance_records(
     meta = res.get("meta") if isinstance(res.get("meta"), dict) else {}
     if meta.get("success") is False:
         raise PortalError(str(meta.get("message") or "queryStudentCourse returned success=false"))
+    status_code = meta.get("statusCode")
+    if status_code not in (None, "", 200, "200"):
+        raise PortalError(str(meta.get("message") or f"queryStudentCourse statusCode {status_code}"))
     data = res.get("data")
-    records = (data.get("records") or data.get("list") or []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    if not isinstance(data, (dict, list)):
+        raise PortalError("queryStudentCourse returned invalid data payload")
+    records = (data.get("records") or data.get("list") or []) if isinstance(data, dict) else data
     if not isinstance(records, list):
-        return []
+        raise PortalError("queryStudentCourse returned non-list records")
     out: List[Dict[str, Any]] = []
     for raw in records:
         if not isinstance(raw, dict):
@@ -1204,7 +1212,8 @@ def fetch_attendance_summary(
             try:
                 return fetch_course_attendance_records(active_sess, semester_id=active_sem, now=now)
             except PortalError as exc:
-                if "expired" in str(exc).lower() or "401" in str(exc):
+                err_l = str(exc).lower()
+                if any(tok in err_l for tok in ("expired", "401", "403", "unauth", "未登录", "登录", "invalid data")):
                     raise
                 return []
 
@@ -1223,7 +1232,7 @@ def fetch_attendance_summary(
         if session is None:
             raise
         sess = auth_fn(username, password)
-        sem = fetch_current_semester(sess, now=now)
+        sem = semester_id or fetch_current_semester(sess, now=now)
         course_recs, sem_classes = _pull(sess, sem)
 
     summary = compute_attendance_summary(course_recs, sem_classes, semester_id=sem, now=now)
@@ -1300,7 +1309,7 @@ def fetch_classes_for_date(
         if session is None:
             raise
         sess = auth_fn(username, password)
-        sem = fetch_current_semester(sess, now=now)
+        sem = semester_id or fetch_current_semester(sess, now=now)
         classes = fetch_daily_classes(sess, date_iso=target_date, semester_id=sem, now=now)
 
     return {
@@ -1352,7 +1361,24 @@ def run_attendance_checkin(
         target_setting_id=target_setting_id,
     )
     if not open_classes:
-        active_signed = next((c for c in classes if is_class_active_now(c, time_hhmm) and is_signed_in(c)), None)
+        now_m = _to_minutes(time_hhmm)
+        def _is_same_day(cls: Dict[str, Any]) -> bool:
+            arr = str(cls.get("arrangeDate") or "").strip()[:10]
+            return (not arr) or (arr == today_iso)
+
+        def _is_in_progress_unsigned(cls: Dict[str, Any]) -> bool:
+            if not _is_same_day(cls) or is_signed_in(cls) or cls.get("isEnd"):
+                return False
+            s_m = _to_minutes(cls.get("startClassTime") or cls.get("startTime") or "")
+            e_m = _to_minutes(cls.get("endClassTime") or cls.get("endTime") or "")
+            return now_m >= 0 and s_m >= 0 and e_m >= 0 and s_m <= now_m <= e_m
+
+        has_unsigned_now = any(_is_in_progress_unsigned(c) for c in classes)
+        active_signed = (
+            None
+            if has_unsigned_now
+            else next((c for c in classes if _is_same_day(c) and is_class_active_now(c, time_hhmm) and is_signed_in(c)), None)
+        )
         if active_signed:
             return {
                 "status": "already_signed_in",

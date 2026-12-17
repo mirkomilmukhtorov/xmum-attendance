@@ -2326,8 +2326,11 @@ def run_gui(args: argparse.Namespace) -> int:
             return
 
         def on_open(newly_opened: List[Dict[str, Any]], all_classes: List[Dict[str, Any]]) -> None:
-            if newly_opened and not hud_closed[0]:
-                _safe_after(lambda c=newly_opened[0], a=all_classes: (restore_window(), show_open_alert(c, a)))
+            if not newly_opened or hud_closed[0]:
+                return
+            if current_screen[0] in ("loading", "login") or auth_error_user_ref[0]:
+                return
+            _safe_after(lambda c=newly_opened[0], a=all_classes: (restore_window(), show_open_alert(c, a)))
 
         w = AttendanceWatcher(u, p, on_open_classes=on_open, notify_fn=send_notification)
         watcher_ref[0] = w
@@ -2733,6 +2736,7 @@ def run_gui(args: argparse.Namespace) -> int:
             start_watcher_if_enabled()
 
     def show_open_alert(course: Dict[str, Any], all_classes: Optional[List[Dict[str, Any]]] = None) -> None:
+        current_screen[0] = "open_alert"
         clear_content()
         render_day_tabs("today")
         StatusBadge(card, kind="warn", size=48).pack(pady=(sc(2), sc(8)))

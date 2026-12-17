@@ -52,6 +52,10 @@ xattr -cr "$STAGED_APP"
 if pgrep -x "Attendance" >/dev/null 2>&1; then
   osascript -e 'tell application "Attendance" to quit' >/dev/null 2>&1 || true
   sleep 1
+  if pgrep -x "Attendance" >/dev/null 2>&1; then
+    pkill -TERM -x "Attendance" >/dev/null 2>&1 || true
+    sleep 1
+  fi
 fi
 
 BACKUP_APP="$INSTALL_ROOT/.${APP_NAME}.prev"

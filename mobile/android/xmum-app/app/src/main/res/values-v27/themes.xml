@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.XmumAttendance" parent="Base.Theme.XmumAttendance">
+        <item name="android:navigationBarColor">#F5F5F7</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+</resources>

@@ -191,9 +191,13 @@ class CredentialStore(context: Context) {
         }
     }
 
-    private fun getOrCreateKey(alias: String = KEY_ALIAS): SecretKey {
+    private fun getExistingKey(alias: String = KEY_ALIAS): SecretKey? {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        val existing = ks.getKey(alias, null) as? SecretKey
+        return ks.getKey(alias, null) as? SecretKey
+    }
+
+    private fun getOrCreateKey(alias: String = KEY_ALIAS): SecretKey {
+        val existing = getExistingKey(alias)
         if (existing != null) return existing
         val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
         val spec = KeyGenParameterSpec.Builder(
@@ -243,9 +247,10 @@ class CredentialStore(context: Context) {
     private fun decrypt(rec: EncryptedAccountRecord): String? {
         return try {
             val alias = rec.keyAlias.ifBlank { DEFAULT_KEY_ALIAS }
+            val key = getExistingKey(alias) ?: return null
             val cipher = Cipher.getInstance(TRANSFORMATION)
             val spec = GCMParameterSpec(128, Base64.decode(rec.iv, Base64.NO_WRAP))
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(alias), spec)
+            cipher.init(Cipher.DECRYPT_MODE, key, spec)
             val plain = cipher.doFinal(Base64.decode(rec.ct, Base64.NO_WRAP)).toString(Charsets.UTF_8)
             plain.ifEmpty { null }
         } catch (_: Exception) {

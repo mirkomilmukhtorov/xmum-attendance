@@ -301,9 +301,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun currentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.9.17"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.9.18"
         } catch (_: Exception) {
-            "1.9.17"
+            "1.9.18"
         }
     }
 
@@ -312,10 +312,14 @@ class MainActivity : AppCompatActivity() {
         applyThemePalette()
         reducedMotion = readReducedMotion()
         window.statusBarColor = cBg
-        window.navigationBarColor = cBg
+        window.navigationBarColor = if (!isDarkMode && Build.VERSION.SDK_INT < Build.VERSION_CODES.O_MR1) {
+            Color.BLACK
+        } else {
+            cBg
+        }
         WindowInsetsControllerCompat(window, window.decorView).apply {
             isAppearanceLightStatusBars = !isDarkMode
-            isAppearanceLightNavigationBars = !isDarkMode
+            isAppearanceLightNavigationBars = !isDarkMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1
         }
 
         credStore = CredentialStore(this)
@@ -566,7 +570,7 @@ class MainActivity : AppCompatActivity() {
         platter.addOnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
             val w = right - left
             if (w > 0 && w != (oldRight - oldLeft)) {
-                updateSegmentedSelection(activeDayKey, animate = false)
+                platter.post { updateSegmentedSelection(activeDayKey, animate = false) }
             }
         }
         platter.post { updateSegmentedSelection(activeDayKey, animate = false) }
@@ -599,7 +603,7 @@ class MainActivity : AppCompatActivity() {
         }
         val tabW = innerW / 4
         val lp = segThumb.layoutParams
-        if (lp.width != tabW) {
+        if (lp.width != tabW || segThumb.width != tabW) {
             lp.width = tabW
             segThumb.layoutParams = lp
         }
@@ -941,9 +945,12 @@ class MainActivity : AppCompatActivity() {
             laterTv.visibility = View.GONE
             pctPill.visibility = View.VISIBLE
             pctPill.text = "…"
+            progAnim?.cancel()
+            progAnim = null
             progTrack.visibility = View.VISIBLE
-            progTrack.isIndeterminate = true
+            progTrack.isIndeterminate = false
             progTrack.progress = 0
+            progTrack.isIndeterminate = true
 
             val ver = currentVersionName()
             runBg {
@@ -968,6 +975,8 @@ class MainActivity : AppCompatActivity() {
                                     pctPill.text = "$pctInt%"
                                     setSmoothProgress((p.progress * 1000f).toInt())
                                 } else {
+                                    progAnim?.cancel()
+                                    progAnim = null
                                     progTrack.isIndeterminate = true
                                     pctPill.text = "…"
                                 }
@@ -988,8 +997,10 @@ class MainActivity : AppCompatActivity() {
                         updateInProgress = false
                         readyStagedApk = downloaded
                         readyStagedVersion = upd.version
+                        progAnim?.cancel()
+                        progAnim = null
                         progTrack.isIndeterminate = false
-                        setSmoothProgress(1000)
+                        progTrack.progress = 1000
                         progTrack.visibility = View.GONE
                         pctPill.visibility = View.GONE
                         laterTv.visibility = View.VISIBLE
@@ -1053,6 +1064,8 @@ class MainActivity : AppCompatActivity() {
                     val friendlyErr = UpdateChecker.formatUpdateError(exc)
                     safeUi {
                         updateInProgress = false
+                        progAnim?.cancel()
+                        progAnim = null
                         progTrack.visibility = View.GONE
                         pctPill.visibility = View.GONE
                         laterTv.visibility = View.VISIBLE
@@ -2418,7 +2431,7 @@ class MainActivity : AppCompatActivity() {
                     if (w <= 0) return
                     val lp = fill.layoutParams as FrameLayout.LayoutParams
                     val targetW = (w * pct) / 100
-                    if (lp.width != targetW) {
+                    if (lp.width != targetW || fill.width != targetW) {
                         lp.width = targetW
                         fill.layoutParams = lp
                     }
@@ -2427,7 +2440,7 @@ class MainActivity : AppCompatActivity() {
                 barWrap.addOnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
                     val w = right - left
                     if (w > 0 && w != (oldRight - oldLeft)) {
-                        updateBarMetrics(w)
+                        barWrap.post { updateBarMetrics(barWrap.width) }
                     }
                 }
                 barWrap.post { updateBarMetrics(barWrap.width) }

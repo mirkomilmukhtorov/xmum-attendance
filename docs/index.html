@@ -135,38 +135,6 @@
           0 0 0 1px rgba(255, 255, 255, 0.12),
           0 24px 64px -12px rgba(0, 0, 0, 0.78);
       }
-
-      ::selection {
-        background: #14532d;
-        color: #ecfdf5;
-      }
-
-      .plat-ic, .chip-ic {
-        filter: invert(1) brightness(1.08);
-      }
-
-      .apple-seg-thumb,
-      .mini-seg-thumb {
-        background: #3a3a3c;
-      }
-
-      .spec-chip,
-      .ap-pill-demo,
-      .sheet-copy {
-        background: #2c2c2e;
-      }
-
-      .sheet-backdrop {
-        background: rgba(0, 0, 0, 0.58);
-      }
-
-      .option-card {
-        box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
-      }
-
-      .option-card.is-done {
-        box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
-      }
     }
 
     *, *::before, *::after { box-sizing: border-box; }
@@ -1866,6 +1834,54 @@
       }
     }
 
+    @media (prefers-color-scheme: dark) {
+      ::selection {
+        background: #14532d;
+        color: #ecfdf5;
+      }
+
+      .plat-ic--apple,
+      .plat-ic--ios,
+      .chip-ic--apple,
+      .chip-ic--ios {
+        filter: invert(1) brightness(1.08);
+      }
+
+      .apple-seg-thumb,
+      .mini-seg-thumb {
+        background: #3a3a3c;
+      }
+
+      .spec-chip,
+      .ap-pill-demo,
+      .sheet-copy {
+        background: #2c2c2e;
+      }
+
+      .sheet-backdrop {
+        background: rgba(0, 0, 0, 0.58);
+      }
+
+      .option-card {
+        box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+      }
+
+      .option-card.is-done {
+        box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+      }
+
+      @media (hover: hover) and (pointer: fine) {
+        .option-card:hover {
+          background: var(--apple-band);
+          box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.28);
+        }
+
+        .win-btn:hover {
+          background: rgba(255, 255, 255, 0.08);
+        }
+      }
+    }
+
     @media (prefers-reduced-motion: reduce) {
       .apple-seg-btn, .apple-pill, .btn-dl-ic, .apple-link, .apple-link svg, .device-frame,
       .mac-dot svg, .win-btn, .mini-seg-btn, .mini-seg-thumb, .preview-cta, .sheet-backdrop, .sheet-panel, .sheet-close,
@@ -1916,7 +1932,7 @@
           </svg>
           <span>Phone</span>
         </button>
-        <span id="version-label">v1.9.17</span>
+        <span id="version-label">v1.9.18</span>
       </nav>
     </div>
     <div class="scroll-progress" id="scroll-progress" aria-hidden="true"></div>
@@ -2495,11 +2511,11 @@
             '<span class="preview-pill' + pillClass + '">' + (isDone ? (checkSvg + "Signed in") : item.badge) + '</span>';
           listEl.appendChild(row);
         });
-        justSignedIn = false;
         if (day === "today") {
+          justSignedIn = false;
           statusEl.textContent = checkedIn ? "Verified · A1#213" : "Room A1#213 matched";
-          ctaEl.textContent = checkedIn ? "Signed in" : "Check in";
-          ctaEl.disabled = checkedIn;
+          ctaEl.textContent = checkedIn ? "Signed in" : (checkingIn ? "Checking…" : "Check in");
+          ctaEl.disabled = checkedIn || checkingIn;
         } else {
           statusEl.textContent = day === "yesterday" ? "2 classes signed in" : "2 classes scheduled";
           ctaEl.textContent = "Today";
@@ -2507,6 +2523,7 @@
         }
       }
 
+      var checkingIn = false;
       dayBtns.forEach(function (btn, idx) {
         btn.addEventListener("click", function () {
           day = btn.getAttribute("data-day");
@@ -2532,10 +2549,11 @@
           renderPreview();
           return;
         }
-        if (checkedIn) return;
+        if (checkedIn || checkingIn) return;
+        checkingIn = true;
         ctaEl.disabled = true;
         ctaEl.textContent = "Checking…";
-        setTimeout(function () { checkedIn = true; justSignedIn = true; renderPreview(); }, isReducedMotion() ? 10 : 420);
+        setTimeout(function () { checkingIn = false; checkedIn = true; justSignedIn = true; renderPreview(); }, isReducedMotion() ? 10 : 420);
       });
       renderPreview();
 

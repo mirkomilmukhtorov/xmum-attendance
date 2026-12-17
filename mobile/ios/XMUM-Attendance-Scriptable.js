@@ -6,7 +6,7 @@
 // Runs directly on your iPhone over Campus Wi-Fi (Student / Student-5G) with iOS Keychain credentials.
 // Supports Smart Wi-Fi AP Refresh + post-refresh Room-AP Recheck via Apple Shortcuts.
 
-const SCRIPT_VERSION = "1.9.17";
+const SCRIPT_VERSION = "1.9.18";
 const REPO_SLUG = "mirkomilmukhtorov/xmum-attendance";
 const RELEASES_API_URL = `https://api.github.com/repos/${REPO_SLUG}/releases/latest`;
 const CAS_BASE = "https://cas.xmu.edu.my/lyuapServer";
@@ -728,7 +728,7 @@ function parseShortcutParam(raw) {
   base.syncAp = parseBoolOption(pick("syncap", "sync_ap", "sync"), true);
   base.showAp = parseBoolOption(pick("showap", "show_ap", "hud", "aphud", "ap_hud"), false);
   base.shortcutNotifies = parseBoolOption(pick("shortcutnotifies", "shortcut_notifies"), false);
-  base.fromHome = parseBoolOption(pick("fromhome", "from_home"), false) || String(pick("source") || "").toLowerCase() === "home";
+  base.fromHome = parseBoolOption(pick("fromhome", "from_home"), false) || String(pick("source") || "").trim().toLowerCase() === "home";
   const customUrl = String(pick("registryurl", "registry_url") || "").trim().replace(/\/+$/, "");
   if (customUrl && /^https?:\/\//i.test(customUrl)) base.registryUrl = customUrl;
 
@@ -2382,18 +2382,19 @@ async function presentIosSheet(
   let statsCache = null;
   let statsLoading = false;
   let statsError = "";
-  let reqSeq = 0;
+  let sheetPresented = false;
   let requestedAccountAction = false;
 
   const toneColor = (t) => (t === "success" ? accent : t === "warn" ? warn : t === "danger" ? danger : t === "info" ? info : muted);
 
   const fetchStatsNow = async () => {
     if (statsLoading || typeof loadStats !== "function") return;
-    const mySeq = ++reqSeq;
     statsLoading = true;
     statsError = "";
-    rebuild();
-    table.reload();
+    if (sheetPresented && activeDay === "stats") {
+      rebuild();
+      table.reload();
+    }
     try {
       const todayISO = getMytParts().dateISO;
       const res = await loadStats();
@@ -2418,7 +2419,7 @@ async function presentIosSheet(
       statsError = String((e && e.message) || "Could not load rates.");
     }
     statsLoading = false;
-    if (mySeq === reqSeq) {
+    if (sheetPresented && activeDay === "stats") {
       rebuild();
       table.reload();
     }
@@ -2426,18 +2427,19 @@ async function presentIosSheet(
 
   const fetchDayNow = async (key) => {
     if (dayLoading[key] || typeof loadDay !== "function") return;
-    const mySeq = ++reqSeq;
     dayLoading[key] = true;
     dayErrors[key] = "";
-    rebuild();
-    table.reload();
+    if (sheetPresented && activeDay === key) {
+      rebuild();
+      table.reload();
+    }
     try {
       dayCache[key] = await loadDay(key);
     } catch (e) {
       dayErrors[key] = String((e && e.message) || "Could not load schedule.");
     }
     dayLoading[key] = false;
-    if (mySeq === reqSeq) {
+    if (sheetPresented && activeDay === key) {
       rebuild();
       table.reload();
     }
@@ -2745,7 +2747,12 @@ async function presentIosSheet(
 
   while (true) {
     rebuild();
-    await table.present(false);
+    sheetPresented = true;
+    try {
+      await table.present(false);
+    } finally {
+      sheetPresented = false;
+    }
     if (requestedAccountAction && typeof onSwitchAccount === "function") {
       requestedAccountAction = false;
       const res = await onSwitchAccount();
