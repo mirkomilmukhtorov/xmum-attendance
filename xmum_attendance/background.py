@@ -220,7 +220,7 @@ def enable_background_watch(
         log_path.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(build_macos_plist(watch_cmd, log_path), encoding="utf-8")
 
-        domain = f"gui/{os.getuid()}" if hasattr(os, "getuid") else "gui/501"
+        domain = f"gui/{getattr(os, 'getuid', lambda: 0)()}" if hasattr(os, "getuid") else "gui/501"
         runner(["launchctl", "bootout", f"{domain}/{MAC_LAUNCH_AGENT_LABEL}"])
         rc, _, _ = runner(["launchctl", "bootstrap", domain, str(target)])
         if rc != 0:
@@ -266,7 +266,7 @@ def disable_background_watch(
 
     if plat == "darwin":
         target = plist_path or default_launch_agent_path()
-        domain = f"gui/{os.getuid()}" if hasattr(os, "getuid") else "gui/501"
+        domain = f"gui/{getattr(os, 'getuid', lambda: 0)()}" if hasattr(os, "getuid") else "gui/501"
         runner(["launchctl", "bootout", f"{domain}/{MAC_LAUNCH_AGENT_LABEL}"])
         if target.is_file():
             runner(["launchctl", "unload", "-w", str(target)])
@@ -339,7 +339,7 @@ def schedule_next_wake(
             target.write_text(new_xml, encoding="utf-8")
         except Exception:
             return False
-        domain = f"gui/{os.getuid()}"
+        domain = f"gui/{getattr(os, 'getuid', lambda: 0)()}"
         script = (
             f"sleep 1; launchctl bootout {domain}/{MAC_LAUNCH_AGENT_LABEL}; "
             f"launchctl bootstrap {domain} {shlex.quote(str(target))}"
