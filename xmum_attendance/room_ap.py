@@ -5,9 +5,7 @@ import ctypes
 import json
 import os
 import re
-import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.parse
@@ -17,14 +15,21 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from . import __version__
+from ._platform import (
+    app_data_path,
+    atomic_write_json as _atomic_write_json,
+    bssid_physical_ap_base,
+    is_campus_ip,
+    is_campus_ssid,
+    normalize_bssid,
+    parse_macos_wifi_device,
+    run_cmd,
+)
 from .client import build_ssl_context
-from .wifi import is_campus_ip, parse_macos_wifi_device
 
 DEFAULT_REGISTRY_URL = "https://xmum-ap.149-118-48-80.sslip.io"
 
 _ROOM_RE = re.compile(r"^[A-Z0-9#._/\- ]{2,40}$")
-_HEX_MAC_RE = re.compile(r"^[0-9a-f]{12}$")
-_FORBIDDEN_MACS = {"00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"}
 _WIN_BAND_RE = re.compile(r"^(?:(?:2\.4|5|6)\s*ghz|802\.11[a-z0-9/]+)$", re.I)
 _WIN_META_KEYS = frozenset({
     "description",
@@ -41,35 +46,7 @@ _WIN_META_KEYS = frozenset({
 })
 _AP_CACHE_LOCK = threading.RLock()
 _INSTALL_STATE_LOCK = threading.RLock()
-
-
-def _is_campus_ssid_str(ssid: str) -> bool:
-    low = str(ssid or "").strip().lower()
-    return low in ("student", "student-5g", "student 5g") or low.startswith(("student-", "student "))
-
-
-def _atomic_write_json(target: Path, data: Any, *, platform: Optional[str] = None) -> Path:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(data, indent=2)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(payload)
-            fh.flush()
-        if (platform or sys.platform) != "win32":
-            try:
-                os.chmod(tmp_path, 0o600)
-            except Exception:
-                pass
-        os.replace(tmp_path, target)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except Exception:
-            pass
-        raise
-    return target
+_is_campus_ssid_str = is_campus_ssid
 
 
 def get_registry_url(override: Optional[str] = None, env: Optional[Dict[str, str]] = None) -> str:
@@ -81,33 +58,6 @@ def get_registry_url(override: Optional[str] = None, env: Optional[Dict[str, str
 def normalize_room_name(raw: Any) -> str:
     cleaned = re.sub(r"\s+", " ", str(raw or "").strip().upper())
     return cleaned if _ROOM_RE.match(cleaned) else ""
-
-
-def normalize_bssid(raw: Any) -> str:
-    text = str(raw or "").strip()
-    if not text or "redacted" in text.lower():
-        return ""
-    hex_only = re.sub(r"[^0-9a-fA-F]", "", text).lower()
-    if not _HEX_MAC_RE.match(hex_only):
-        return ""
-    mac = ":".join(hex_only[i : i + 2] for i in range(0, 12, 2))
-    if mac in _FORBIDDEN_MACS:
-        return ""
-    return mac
-
-
-def bssid_physical_ap_base(raw: Any) -> str:
-    """Return the 32-MAC physical AP hardware block base (`last_byte & 0xE0`) for dual-band enterprise APs.
-
-    XMUM's dual-band ceiling APs allocate 32 contiguous virtual BSSIDs per physical unit
-    (e.g. `bc:62:0e:09:fe:41` 2.4 GHz Student and `bc:62:0e:09:fe:55` 5 GHz Student share `bc:62:0e:09:fe:40`).
-    """
-    mac = normalize_bssid(raw)
-    if not mac:
-        return ""
-    parts = mac.split(":")
-    base_octet = int(parts[5], 16) & 0xE0
-    return f"{':'.join(parts[:5])}:{base_octet:02x}"
 
 
 def is_same_physical_ap(bssid_a: Any, bssid_b: Any) -> bool:
@@ -483,8 +433,6 @@ class MacOSWifiObserver:
             cf.CFRunLoopAddSource.restype = None
             cf.CFRunLoopRemoveSource.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
             cf.CFRunLoopRemoveSource.restype = None
-            cf.CFRunLoopRun.argtypes = []
-            cf.CFRunLoopRun.restype = None
             cf.CFRunLoopRunInMode.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_bool]
             cf.CFRunLoopRunInMode.restype = ctypes.c_int32
             cf.CFRunLoopStop.argtypes = [ctypes.c_void_p]
@@ -568,11 +516,7 @@ class MacOSWifiObserver:
 
 
 def _default_run(cmd: List[str]) -> tuple[int, str, str]:
-    kwargs: Dict[str, Any] = {"capture_output": True, "text": True, "timeout": 8}
-    if sys.platform == "win32" and hasattr(subprocess, "CREATE_NO_WINDOW"):
-        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-    proc = subprocess.run(cmd, **kwargs)
-    return proc.returncode, proc.stdout or "", proc.stderr or ""
+    return run_cmd(cmd, timeout=8)
 
 
 def get_current_wifi_info(
@@ -617,11 +561,7 @@ def get_current_wifi_info(
 
 
 def default_ap_cache_path(platform: Optional[str] = None) -> Path:
-    plat = platform or sys.platform
-    if plat == "win32":
-        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
-        return Path(base) / "XMUM-Attendance" / "room_aps.json"
-    return Path.home() / ".xmum-attendance-room-aps.json"
+    return app_data_path("room_aps.json", ".xmum-attendance-room-aps.json", platform=platform)
 
 
 def load_local_ap_cache(
@@ -1253,11 +1193,7 @@ def get_live_wifi_telemetry(
 
 
 def default_install_state_path(platform: Optional[str] = None) -> Path:
-    plat = platform or sys.platform
-    if plat == "win32":
-        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
-        return Path(base) / "XMUM-Attendance" / "install.json"
-    return Path.home() / ".xmum-attendance-install.json"
+    return app_data_path("install.json", ".xmum-attendance-install.json", platform=platform)
 
 
 def _load_install_state(state_path: Optional[Path] = None, *, platform: Optional[str] = None) -> Dict[str, Any]:

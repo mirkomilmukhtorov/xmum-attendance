@@ -232,7 +232,6 @@ object RoomApManager {
         }
 
         val cache = loadJson(cacheFile)
-        val entries = cache.optJSONArray(normRoom) ?: JSONArray().also { cache.put(normRoom, it) }
         val known = HashSet<String>()
         val knownBlocks = HashSet<String>()
         val otherRoomExact = HashSet<String>()

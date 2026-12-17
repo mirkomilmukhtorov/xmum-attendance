@@ -3,12 +3,12 @@ from __future__ import annotations
 
 import base64
 import shutil
-import subprocess
 import sys
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+from ._platform import parse_hhmm_minutes as _hhmm_to_minutes, run_cmd
 from .client import (
     AuthError,
     PortalError,
@@ -40,11 +40,8 @@ def _ps_b64_utf8_expr(text: str) -> str:
 
 
 def _default_run_notify(cmd: List[str], *, timeout: int = 10) -> int:
-    kwargs: Dict[str, Any] = {"capture_output": True, "text": True, "timeout": timeout}
-    if sys.platform == "win32" and hasattr(subprocess, "CREATE_NO_WINDOW"):
-        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-    proc = subprocess.run(cmd, **kwargs)
-    return int(proc.returncode)
+    rc, _, _ = run_cmd(cmd, timeout=timeout)
+    return rc
 
 
 def send_notification(
@@ -102,16 +99,6 @@ def send_notification(
     return False
 
 
-def _hhmm_to_minutes(hhmm: str) -> Optional[int]:
-    parts = str(hhmm or "").strip().split(":")
-    if len(parts) != 2:
-        return None
-    try:
-        return int(parts[0]) * 60 + int(parts[1])
-    except ValueError:
-        return None
-
-
 def is_near_class_window(classes: List[Dict[str, Any]], now_hhmm: str, lead_minutes: int = 10) -> bool:
     """Return True if any scheduled class is within [start - lead_minutes, end]."""
     now_m = _hhmm_to_minutes(now_hhmm)
@@ -131,6 +118,7 @@ def compute_next_poll_delay(
     classes: List[Dict[str, Any]],
     now_hhmm: str,
     *,
+    today_iso: Optional[str] = None,
     lead_minutes: int = 10,
     active_interval: float = 8.0,
     resync_interval: float = 3600.0,
@@ -139,7 +127,7 @@ def compute_next_poll_delay(
 ) -> Tuple[float, Optional[Dict[str, Any]]]:
     """Compute adaptive poll interval: 8s inside [start-10m, end], otherwise sleep until next start-10m (hourly resync) or overnight."""
     for c in classes or []:
-        if is_open_for_student(c, now_hhmm=now_hhmm):
+        if is_open_for_student(c, today_iso=today_iso, now_hhmm=now_hhmm):
             return float(active_interval), c
 
     now_m = _hhmm_to_minutes(now_hhmm)
@@ -148,7 +136,10 @@ def compute_next_poll_delay(
 
     unsigned = [
         c for c in (classes or [])
-        if not is_signed_in(c) and get_status_code(c) != "2" and not is_class_ended(c, now_hhmm=now_hhmm)
+        if not is_signed_in(c)
+        and get_status_code(c) != "2"
+        and not bool(c.get("teacherMarkedAbsentLocked"))
+        and not is_class_ended(c, today_iso=today_iso, now_hhmm=now_hhmm)
     ]
 
     for c in unsigned:
@@ -283,6 +274,7 @@ class AttendanceWatcher:
         delay, _ = compute_next_poll_delay(
             classes,
             now_hhmm,
+            today_iso=date_now,
             lead_minutes=self.lead_minutes,
             active_interval=self.active_interval,
             resync_interval=self.resync_interval,

@@ -7,12 +7,13 @@ import ctypes.wintypes
 import json
 import os
 import re
-import subprocess
 import sys
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from ._platform import app_data_path, atomic_write_json, run_cmd
 
 KEYCHAIN_SERVICE = "xmum-attendance"
 _KEYCHAIN_B64_PREFIX = "xmum-b64:"
@@ -54,8 +55,7 @@ def _dpapi_unprotect(b64_cipher: str) -> str:
 
 
 def default_windows_cred_path() -> Path:
-    base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
-    return Path(base) / "XMUM-Attendance" / "credentials.json"
+    return app_data_path("credentials.json", ".xmum-attendance.env", platform="win32")
 
 
 def default_posix_cred_path() -> Path:
@@ -63,11 +63,7 @@ def default_posix_cred_path() -> Path:
 
 
 def default_accounts_path(platform: Optional[str] = None) -> Path:
-    plat = platform or sys.platform
-    if plat == "win32":
-        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
-        return Path(base) / "XMUM-Attendance" / "accounts.json"
-    return Path.home() / ".xmum-attendance-accounts.json"
+    return app_data_path("accounts.json", ".xmum-attendance-accounts.json", platform=platform)
 
 
 def _resolve_accounts_path(
@@ -119,13 +115,7 @@ def _save_account_index(path: Path, active: str, accounts: list[str], *, platfor
         except Exception:
             pass
         return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"active": clean_active, "accounts": seen}, indent=2), encoding="utf-8")
-    if (platform or sys.platform) != "win32":
-        try:
-            os.chmod(path, 0o600)
-        except Exception:
-            pass
+    atomic_write_json(path, {"active": clean_active, "accounts": seen}, platform=platform)
 
 
 def _parse_env_file(path: Path) -> Dict[str, str]:
@@ -152,14 +142,7 @@ def _parse_env_file(path: Path) -> Dict[str, str]:
 
 
 def _default_security_run(args: list[str], stdin_text: Optional[str] = None) -> tuple[int, str, str]:
-    proc = subprocess.run(
-        ["security", *args],
-        input=stdin_text,
-        capture_output=True,
-        text=True,
-        timeout=8,
-    )
-    return int(proc.returncode), proc.stdout or "", proc.stderr or ""
+    return run_cmd(["security", *args], timeout=8, stdin_text=stdin_text)
 
 
 def _encode_keychain_secret(password: str) -> str:
@@ -281,7 +264,6 @@ def _write_windows_store(w_target: Path, active: str, accounts: Dict[str, str]) 
     active_u = str(active or "").strip().upper()
     if active_u not in clean_accounts:
         active_u = next(iter(clean_accounts))
-    w_target.parent.mkdir(parents=True, exist_ok=True)
     enc_map = {u: _dpapi_protect(pw) for u, pw in clean_accounts.items()}
     payload = {
         "active": active_u,
@@ -289,8 +271,7 @@ def _write_windows_store(w_target: Path, active: str, accounts: Dict[str, str]) 
         "username": active_u,
         "password_dpapi": enc_map[active_u],
     }
-    w_target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    return w_target
+    return atomic_write_json(w_target, payload, platform="win32")
 
 
 def _read_posix_store(p_target: Path) -> tuple[str, Dict[str, str]]:
@@ -393,15 +374,21 @@ def save_credentials(
                 unmigrated: Dict[str, str] = {}
                 legacy_active = ""
                 if legacy.is_file():
+                    legacy_accts: Dict[str, str] = {}
                     try:
                         legacy_active, legacy_accts = _read_posix_store(legacy)
                         for lu, lp in legacy_accts.items():
                             if lu == clean_u:
                                 continue
-                            if _keychain_save(lu, lp, run_fn=security_run_fn):
-                                if lu not in accts:
-                                    accts.append(lu)
-                            else:
+                            try:
+                                if _keychain_save(lu, lp, run_fn=security_run_fn):
+                                    if lu not in accts:
+                                        accts.append(lu)
+                                else:
+                                    unmigrated[lu] = lp
+                                    if lu not in accts:
+                                        accts.append(lu)
+                            except Exception:
                                 unmigrated[lu] = lp
                                 if lu not in accts:
                                     accts.append(lu)
@@ -480,6 +467,23 @@ def load_credentials(
             if cand and cand not in candidates:
                 candidates.append(cand)
         for acct in candidates:
+            try:
+                ku, kp = _keychain_load(account=acct, run_fn=security_run_fn)
+                if ku and kp:
+                    # Prefer already-stored Keychain password over any stale legacy .env copy
+                    if acct in posix_accounts:
+                        remaining_posix = {u: p for u, p in posix_accounts.items() if u != acct}
+                        try:
+                            if not remaining_posix:
+                                if p_target.is_file():
+                                    p_target.unlink()
+                            else:
+                                _write_posix_store(p_target, next(iter(remaining_posix)), remaining_posix)
+                        except Exception:
+                            pass
+                    return ku, kp
+            except Exception:
+                pass
             if acct in posix_accounts:
                 pw = posix_accounts[acct]
                 try:
@@ -504,12 +508,6 @@ def load_credentials(
                 except Exception:
                     pass
                 return acct, pw
-            try:
-                ku, kp = _keychain_load(account=acct, run_fn=security_run_fn)
-                if ku and kp:
-                    return ku, kp
-            except Exception:
-                pass
         if not candidates:
             try:
                 ku, kp = _keychain_load(run_fn=security_run_fn)
@@ -723,11 +721,7 @@ _DEFAULT_PREFS: Dict[str, Any] = {
 
 
 def default_prefs_path(platform: Optional[str] = None) -> Path:
-    plat = platform or sys.platform
-    if plat == "win32":
-        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
-        return Path(base) / "XMUM-Attendance" / "prefs.json"
-    return Path.home() / ".xmum-attendance-prefs.json"
+    return app_data_path("prefs.json", ".xmum-attendance-prefs.json", platform=platform)
 
 
 def load_prefs(prefs_path: Optional[Path] = None, platform: Optional[str] = None) -> Dict[str, Any]:
@@ -751,14 +745,7 @@ def save_prefs(
     target = prefs_path or default_prefs_path(platform=platform)
     merged = dict(_DEFAULT_PREFS)
     merged.update(prefs or {})
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(merged, indent=2), encoding="utf-8")
-    if (platform or sys.platform) != "win32":
-        try:
-            os.chmod(target, 0o600)
-        except Exception:
-            pass
-    return target
+    return atomic_write_json(target, merged, platform=platform)
 
 
 _OFFLINE_CACHE_TTL_SEC = 21 * 24 * 3600
@@ -785,11 +772,7 @@ _CACHED_CLASS_FIELDS = (
 
 
 def default_schedule_cache_path(platform: Optional[str] = None) -> Path:
-    plat = platform or sys.platform
-    if plat == "win32":
-        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
-        return Path(base) / "XMUM-Attendance" / "schedule-cache.json"
-    return Path.home() / ".xmum-attendance-schedule-cache.json"
+    return app_data_path("schedule-cache.json", ".xmum-attendance-schedule-cache.json", platform=platform)
 
 
 def _sanitize_cached_class(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -883,25 +866,7 @@ def save_schedule_cache(
             existing_accounts = dict(ordered)
 
         payload = {"version": 1, "accounts": existing_accounts}
-        target.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(prefix=".xmum-cache-", suffix=".tmp", dir=str(target.parent))
-        tmp = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(json.dumps(payload, ensure_ascii=False))
-            if (platform or sys.platform) != "win32":
-                try:
-                    os.chmod(tmp, 0o600)
-                except Exception:
-                    pass
-            tmp.replace(target)
-        except Exception:
-            try:
-                tmp.unlink(missing_ok=True)
-            except Exception:
-                pass
-            raise
-        return target
+        return atomic_write_json(target, payload, platform=platform, indent=None, ensure_ascii=False)
 
 
 def clear_schedule_cache(
@@ -928,18 +893,6 @@ def clear_schedule_cache(
                 if not raw["accounts"]:
                     target.unlink(missing_ok=True)
                 else:
-                    fd, tmp_name = tempfile.mkstemp(prefix=".xmum-cache-", suffix=".tmp", dir=str(target.parent))
-                    tmp = Path(tmp_name)
-                    try:
-                        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                            fh.write(json.dumps(raw, ensure_ascii=False))
-                        if (platform or sys.platform) != "win32":
-                            try:
-                                os.chmod(tmp, 0o600)
-                            except Exception:
-                                pass
-                        tmp.replace(target)
-                    except Exception:
-                        tmp.unlink(missing_ok=True)
+                    atomic_write_json(target, raw, platform=platform, indent=None, ensure_ascii=False)
         except Exception:
             pass

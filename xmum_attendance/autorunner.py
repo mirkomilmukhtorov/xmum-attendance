@@ -17,7 +17,6 @@ from .client import (
     get_kl_now,
     get_status_code,
     is_class_ended,
-    is_open_for_student,
     is_signed_in,
     select_open_classes,
 )
@@ -36,7 +35,12 @@ def pending_classes(
     """Unsigned, non-cancelled classes that have not ended yet."""
     out: List[Dict[str, Any]] = []
     for c in classes or []:
-        if is_signed_in(c) or get_status_code(c) == "2" or is_class_ended(c, today_iso=today_iso, now_hhmm=now_hhmm):
+        if (
+            is_signed_in(c)
+            or get_status_code(c) == "2"
+            or bool(c.get("teacherMarkedAbsentLocked"))
+            or is_class_ended(c, today_iso=today_iso, now_hhmm=now_hhmm)
+        ):
             continue
         end_m = _hhmm_to_minutes(str(c.get("endClassTime") or ""))
         start_m = _hhmm_to_minutes(str(c.get("startClassTime") or ""))

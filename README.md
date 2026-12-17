@@ -50,7 +50,7 @@ This app runs **directly on your own laptop or phone** in the classroom:
 
 ### macOS (Apple Silicon & Intel, macOS 12+)
 
-**Recommended (zero Gatekeeper warning — installs `Attendance.app` onto your Desktop and auto-updates via `git pull`):**
+**Recommended (zero Gatekeeper warning — installs the latest packaged `Attendance.app` DMG into `/Applications` or `~/Applications` with built-in auto-updates):**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/mirkomilmukhtorov/xmum-attendance/main/installers/install-mac.sh | bash
 ```

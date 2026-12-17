@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import shlex
@@ -20,6 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from . import __version__
+from ._platform import app_data_path, atomic_write_json, clean_relaunch_env as _clean_relaunch_env
 from .client import build_ssl_context
 
 REPO_SLUG = "mirkomilmukhtorov/xmum-attendance"
@@ -127,11 +129,7 @@ def can_auto_update(install_info: Optional[Dict[str, Any]] = None) -> bool:
 
 
 def default_updater_state_path(platform: Optional[str] = None) -> Path:
-    plat = platform or sys.platform
-    if plat == "win32":
-        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
-        return Path(base) / "XMUM-Attendance" / "updater-state.json"
-    return Path.home() / ".xmum-attendance-updater.json"
+    return app_data_path("updater-state.json", ".xmum-attendance-updater.json", platform=platform)
 
 
 def load_auto_update_state(
@@ -155,15 +153,7 @@ def save_auto_update_state(
 ) -> None:
     target = state_path or default_updater_state_path(platform=platform)
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_suffix(target.suffix + ".tmp")
-        tmp.write_text(json.dumps(state or {}, indent=2), encoding="utf-8")
-        if (platform or sys.platform) != "win32":
-            try:
-                os.chmod(tmp, 0o600)
-            except Exception:
-                pass
-        tmp.replace(target)
+        atomic_write_json(target, state or {}, platform=platform)
     except Exception:
         pass
 
@@ -340,7 +330,7 @@ def is_transient_network_error(exc: BaseException) -> bool:
         if isinstance(reason, ssl.SSLError):
             return False
         return True
-    if isinstance(exc, (socket.gaierror, socket.timeout, TimeoutError, ConnectionError)):
+    if isinstance(exc, (socket.gaierror, socket.timeout, TimeoutError, ConnectionError, http.client.IncompleteRead)):
         return True
     low = str(exc or "").lower()
     return any(
@@ -386,7 +376,13 @@ def format_update_error(exc: BaseException) -> str:
         return "GitHub took too long to respond — please retry."
     if "ssl" in low or "certificate" in low or isinstance(exc, ssl.SSLError):
         return "Secure connection interrupted — sign in to campus Wi-Fi and retry."
-    if "connection reset" in low or "remote end closed" in low or "broken pipe" in low:
+    if (
+        isinstance(exc, http.client.IncompleteRead)
+        or "connection reset" in low
+        or "remote end closed" in low
+        or "broken pipe" in low
+        or "incompleteread" in low
+    ):
         return "Download interrupted while switching Wi-Fi — please retry."
     return raw or "Could not download update."
 
@@ -731,11 +727,11 @@ def commit_staged_update(
             "if not errorlevel 1 (\r\n  ping -n 2 127.0.0.1 >NUL\r\n  goto wait\r\n)\r\n"
             "set RETRIES=0\r\n"
             ":swap\r\n"
-            'if exist "!OLD!" del /F /Q "!OLD!" >NUL 2>&1\r\n'
+            'if exist "!DST!" if exist "!OLD!" del /F /Q "!OLD!" >NUL 2>&1\r\n'
             'move /Y "!SRC!" "!DST!" >NUL 2>&1\r\n'
             "if errorlevel 1 (\r\n"
-            '  move /Y "!DST!" "!OLD!" >NUL 2>&1\r\n'
-            '  move /Y "!SRC!" "!DST!" >NUL 2>&1\r\n'
+            '  if exist "!SRC!" if exist "!DST!" move /Y "!DST!" "!OLD!" >NUL 2>&1\r\n'
+            '  if exist "!SRC!" move /Y "!SRC!" "!DST!" >NUL 2>&1\r\n'
             ")\r\n"
             "if errorlevel 1 (\r\n"
             "  set /a RETRIES+=1\r\n"
@@ -743,6 +739,7 @@ def commit_staged_update(
             "    ping -n 2 127.0.0.1 >NUL\r\n"
             "    goto swap\r\n"
             "  )\r\n"
+            '  if not exist "!DST!" if exist "!OLD!" move /Y "!OLD!" "!DST!" >NUL 2>&1\r\n'
             '  if exist "!SRC!" del /F /Q "!SRC!" >NUL 2>&1\r\n'
             "  goto done\r\n"
             ")\r\n"
@@ -764,17 +761,6 @@ def commit_staged_update(
         }
 
     raise ValueError(f"Unsupported staged update mode: {mode}")
-
-
-def _clean_relaunch_env() -> Dict[str, str]:
-    """Strip PyInstaller bootstrap vars so child EXEs extract cleanly after parent exits."""
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith("_PYI_") and not k.startswith("_MEIPASS")
-    }
-    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
-    return env
 
 
 def cleanup_staged_update(staged_info: Optional[Dict[str, Any]]) -> None:
@@ -825,7 +811,13 @@ def apply_update(
     if mode == "git_checkout":
         repo_dir = Path(info["repo_dir"])
         emit_phase("installing", "Pulling latest update…", progress=None, indeterminate=True)
-        res = subprocess.run(["git", "-C", str(repo_dir), "pull", "--ff-only"], capture_output=True, text=True, check=False)
+        res = subprocess.run(
+            ["git", "-C", str(repo_dir), "pull", "--ff-only"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
+        )
         if res.returncode != 0:
             raise RuntimeError(res.stderr.strip() or res.stdout.strip() or "git pull failed")
 
@@ -966,13 +958,6 @@ def detect_install_location_prompt(
     return None
 
 
-def _ps_single_quote(val: str) -> str:
-    s = str(val)
-    for ch in ("'", "\u2018", "\u2019", "\u201a", "\u201b"):
-        s = s.replace(ch, "''")
-    return "'" + s + "'"
-
-
 def install_app_to_standard_location(
     install_info: Optional[Dict[str, Any]] = None,
     *,
@@ -991,7 +976,7 @@ def install_app_to_standard_location(
     kind = prompt["kind"]
 
     if kind == "macos_move_apps":
-        app_path = Path(info["app_path"])
+        app_path = Path(info["app_path"]).resolve()
         target_dir = Path(prompt["targetDir"])
         target_dir.mkdir(parents=True, exist_ok=True)
         target_app = target_dir / "Attendance.app"

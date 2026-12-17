@@ -47,7 +47,6 @@ class CredentialStore(context: Context) {
     companion object {
         private const val PREFS_NAME = "xmum_att_secure_creds"
         internal const val DEFAULT_KEY_ALIAS = "xmum_att_aes_v1"
-        private const val KEY_ALIAS = DEFAULT_KEY_ALIAS
         private const val KEY_USER = "user"
         private const val KEY_PASS_CT = "pass_ct"
         private const val KEY_PASS_IV = "pass_iv"
@@ -191,12 +190,12 @@ class CredentialStore(context: Context) {
         }
     }
 
-    private fun getExistingKey(alias: String = KEY_ALIAS): SecretKey? {
+    private fun getExistingKey(alias: String = DEFAULT_KEY_ALIAS): SecretKey? {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         return ks.getKey(alias, null) as? SecretKey
     }
 
-    private fun getOrCreateKey(alias: String = KEY_ALIAS): SecretKey {
+    private fun getOrCreateKey(alias: String = DEFAULT_KEY_ALIAS): SecretKey {
         val existing = getExistingKey(alias)
         if (existing != null) return existing
         val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
@@ -258,7 +257,7 @@ class CredentialStore(context: Context) {
         }
     }
 
-    private fun recreateKey(alias: String = KEY_ALIAS): SecretKey {
+    private fun recreateKey(alias: String = DEFAULT_KEY_ALIAS): SecretKey {
         try {
             val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
             if (ks.containsAlias(alias)) ks.deleteEntry(alias)
@@ -281,11 +280,11 @@ class CredentialStore(context: Context) {
         val currentVault = readVault()
         var rotatedDefaultKey = false
         val rec = try {
-            encryptWith(getOrCreateKey(KEY_ALIAS), KEY_ALIAS)
+            encryptWith(getOrCreateKey(DEFAULT_KEY_ALIAS), DEFAULT_KEY_ALIAS)
         } catch (firstErr: Exception) {
             if (!isPermanentKeyFailure(firstErr)) {
                 try {
-                    encryptWith(getOrCreateKey(KEY_ALIAS), KEY_ALIAS)
+                    encryptWith(getOrCreateKey(DEFAULT_KEY_ALIAS), DEFAULT_KEY_ALIAS)
                 } catch (_: Exception) {
                     return false
                 }
@@ -294,7 +293,7 @@ class CredentialStore(context: Context) {
                     u != cleanUser && r.keyAlias == DEFAULT_KEY_ALIAS && decrypt(r) != null
                 }
                 if (otherUsesDefaultAndWorks) {
-                    val freshAlias = "${KEY_ALIAS}_${System.currentTimeMillis()}"
+                    val freshAlias = "${DEFAULT_KEY_ALIAS}_${System.currentTimeMillis()}"
                     try {
                         encryptWith(getOrCreateKey(freshAlias), freshAlias)
                     } catch (_: Exception) {
@@ -303,7 +302,7 @@ class CredentialStore(context: Context) {
                 } else {
                     try {
                         rotatedDefaultKey = true
-                        encryptWith(recreateKey(KEY_ALIAS), KEY_ALIAS)
+                        encryptWith(recreateKey(DEFAULT_KEY_ALIAS), DEFAULT_KEY_ALIAS)
                     } catch (_: Exception) {
                         return false
                     }
@@ -350,9 +349,5 @@ class CredentialStore(context: Context) {
         val next = removeVaultAccount(readVault(), username)
         writeVault(next)
         return next.active
-    }
-
-    fun clear() = synchronized(vaultLock) {
-        prefs.edit().clear().apply()
     }
 }

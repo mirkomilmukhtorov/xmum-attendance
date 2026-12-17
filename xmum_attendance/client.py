@@ -55,11 +55,6 @@ class PortalError(Exception):
     """Raised on network or Academic Portal protocol errors."""
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
 @functools.lru_cache(maxsize=1)
 def build_ssl_context() -> ssl.SSLContext:
     """Use bundled certifi CA bundle if available (cached once per process)."""
@@ -231,14 +226,12 @@ def select_open_classes(
     return prioritize_open_classes(open_list, now_hhmm=ref_hhmm)
 
 
+from ._platform import parse_hhmm_minutes as _parse_hhmm_minutes
+
+
 def _to_minutes(hhmm: str) -> int:
-    parts = str(hhmm or "").strip().split(":")
-    if len(parts) < 2:
-        return -1
-    try:
-        return int(parts[0]) * 60 + int(parts[1][:2])
-    except ValueError:
-        return -1
+    val = _parse_hhmm_minutes(hhmm)
+    return val if val is not None else -1
 
 
 def is_class_active_now(cls: Dict[str, Any], now_hhmm: str) -> bool:
@@ -248,6 +241,56 @@ def is_class_active_now(cls: Dict[str, Any], now_hhmm: str) -> bool:
     if now_m < 0 or start_m < 0 or end_m < 0:
         return False
     return (start_m - 5) <= now_m <= (end_m + 5)
+
+
+def classify_class_badge(
+    cls: Dict[str, Any],
+    day_offset: int = 0,
+    *,
+    today_iso: Optional[str] = None,
+    now_hhmm: Optional[str] = None,
+) -> tuple[str, str, bool]:
+    """Return ``(badge_label, badge_tone, can_checkin)`` consistently across desktop UIs."""
+    signed = is_signed_in(cls)
+    open_now = (day_offset == 0) and is_open_for_student(cls, today_iso=today_iso, now_hhmm=now_hhmm)
+    code_st = get_status_code(cls)
+    ended = is_class_ended(cls, today_iso=today_iso, now_hhmm=now_hhmm)
+
+    if signed:
+        return "Signed In", "success", False
+    if open_now:
+        return "Open", "warn", True
+    if _is_truthy_flag(cls.get("teacherMarkedAbsentLocked")):
+        return "Absent", "danger", False
+    if code_st == "2":
+        return "N/A", "neutral", False
+    if day_offset > 0:
+        return "Upcoming", "info", False
+    if day_offset < 0:
+        return ("Absent", "danger", False) if cls.get("settingId") else ("Past", "neutral", False)
+    if ended:
+        return ("Absent", "danger", False) if cls.get("settingId") else ("Ended", "neutral", False)
+    return "Not Open", "neutral", False
+
+
+def select_hud_target_room(
+    classes: List[Dict[str, Any]],
+    *,
+    now_hhmm: Optional[str] = None,
+) -> str:
+    """Pick the best classroom name for the live AP HUD (open -> ongoing/upcoming -> any)."""
+    for cls in select_open_classes(classes, now_hhmm=now_hhmm):
+        if cls.get("roomName"):
+            return str(cls["roomName"]).strip()
+    ref_hhmm = now_hhmm if now_hhmm is not None else get_kl_now()[1]
+    for cls in classes or []:
+        end_t = str(cls.get("endClassTime") or "")
+        if end_t and end_t >= ref_hhmm and cls.get("roomName"):
+            return str(cls["roomName"]).strip()
+    for cls in classes or []:
+        if cls.get("roomName"):
+            return str(cls["roomName"]).strip()
+    return ""
 
 
 class _CookieResponseAdapter:
@@ -270,12 +313,6 @@ class HttpTransport:
         self._pool_lock = threading.Lock()
         self._cookie_lock = threading.Lock()
         self._pool: Dict[Tuple[str, str, int], List[http.client.HTTPConnection]] = {}
-        # Retained for backwards compatibility with any caller/test inspecting opener
-        self.opener = urllib.request.build_opener(
-            urllib.request.HTTPSHandler(context=self.ctx),
-            urllib.request.HTTPCookieProcessor(self.cookie_jar),
-            _NoRedirectHandler(),
-        )
 
     def _checkout(
         self,
@@ -452,6 +489,8 @@ def login_cas_http(
         ticket_json = json.loads(raw_body.decode("utf-8"))
     except Exception as exc:
         raise PortalError(f"Invalid CAS response (HTTP {status})") from exc
+    if not isinstance(ticket_json, dict):
+        raise PortalError(f"Invalid CAS response payload (HTTP {status})")
 
     data_obj = ticket_json.get("data") if isinstance(ticket_json.get("data"), dict) else {}
     meta_obj = ticket_json.get("meta") if isinstance(ticket_json.get("meta"), dict) else {}
@@ -463,11 +502,9 @@ def login_cas_http(
     if status >= 400:
         raise PortalError(f"CAS login failed (HTTP {status})")
 
-    ticket = ticket_json.get("ticket") or (
-        ticket_json.get("data").get("ticket") if isinstance(ticket_json.get("data"), dict) else None
-    )
+    ticket = ticket_json.get("ticket") or data_obj.get("ticket")
     if not ticket:
-        msg = (ticket_json.get("meta") or {}).get("message") or err_code or "CAS did not return a service ticket"
+        msg = meta_obj.get("message") or err_code or "CAS did not return a service ticket"
         raise PortalError(str(msg))
 
     # Step 2: Validate service ticket at shiro-cas (captures customsid cookie)
@@ -501,6 +538,8 @@ def login_cas_http(
     try:
         info_json = json.loads(info_raw.decode("utf-8"))
     except Exception:
+        info_json = {}
+    if not isinstance(info_json, dict):
         info_json = {}
 
     d = info_json.get("data") if isinstance(info_json.get("data"), dict) else {}
@@ -555,9 +594,12 @@ def acad_request(
         raise PortalError(f"Academic API HTTP {status} on {api_path}")
 
     try:
-        return json.loads(raw.decode("utf-8"))
+        parsed = json.loads(raw.decode("utf-8"))
     except Exception as exc:
         raise PortalError(f"Invalid JSON from {api_path}") from exc
+    if not isinstance(parsed, dict):
+        raise PortalError(f"Invalid JSON object from {api_path}")
+    return parsed
 
 
 def fetch_current_semester(session: Dict[str, Any], now: Optional[_dt.datetime] = None) -> str:
@@ -605,6 +647,33 @@ def _normalize_class_record(raw: Dict[str, Any], default_date: str = "") -> Dict
     }
 
 
+def _extract_portal_records(
+    res: Dict[str, Any],
+    endpoint: str,
+    *,
+    allow_list_data: bool = False,
+) -> List[Any]:
+    """Validate Academic Portal meta/statusCode/data envelope and return the records list."""
+    meta = res.get("meta") if isinstance(res.get("meta"), dict) else {}
+    if meta.get("success") is False:
+        raise PortalError(str(meta.get("message") or f"{endpoint} returned success=false"))
+    status_code = meta.get("statusCode")
+    if status_code not in (None, "", 200, "200"):
+        raise PortalError(str(meta.get("message") or f"{endpoint} statusCode {status_code}"))
+    data = res.get("data")
+    if allow_list_data:
+        if not isinstance(data, (dict, list)):
+            raise PortalError(f"{endpoint} returned invalid data payload")
+        records = (data.get("records") or data.get("list") or []) if isinstance(data, dict) else data
+    else:
+        if not isinstance(data, dict):
+            raise PortalError(f"Academic API returned invalid data payload on {endpoint}")
+        records = data.get("records") or data.get("list") or data.get("rows") or []
+    if not isinstance(records, list):
+        raise PortalError(f"Academic API returned non-list records on {endpoint}")
+    return records
+
+
 def fetch_daily_classes(
     session: Dict[str, Any],
     date_iso: Optional[str] = None,
@@ -627,18 +696,7 @@ def fetch_daily_classes(
             },
         },
     )
-    meta = res.get("meta") if isinstance(res.get("meta"), dict) else {}
-    if meta.get("success") is False:
-        raise PortalError(str(meta.get("message") or "Academic API returned success=false"))
-    status_code = meta.get("statusCode")
-    if status_code not in (None, "", 200, "200"):
-        raise PortalError(str(meta.get("message") or f"Academic API statusCode {status_code}"))
-    data = res.get("data")
-    if not isinstance(data, dict):
-        raise PortalError("Academic API returned invalid data payload on attendance query/opt")
-    records = data.get("records") or data.get("list") or data.get("rows") or []
-    if not isinstance(records, list):
-        raise PortalError("Academic API returned non-list records on attendance query/opt")
+    records = _extract_portal_records(res, "attendance query/opt")
     normalized = [_normalize_class_record(raw, default_date=target_date) for raw in records]
     normalized.sort(key=lambda r: r["startClassTime"])
     return normalized
@@ -664,18 +722,7 @@ def fetch_semester_classes(
             },
         },
     )
-    meta = res.get("meta") if isinstance(res.get("meta"), dict) else {}
-    if meta.get("success") is False:
-        raise PortalError(str(meta.get("message") or "Academic API returned success=false"))
-    status_code = meta.get("statusCode")
-    if status_code not in (None, "", 200, "200"):
-        raise PortalError(str(meta.get("message") or f"Academic API statusCode {status_code}"))
-    data = res.get("data")
-    if not isinstance(data, dict):
-        raise PortalError("Academic API returned invalid data payload on semester query/opt")
-    records = data.get("records") or data.get("list") or data.get("rows") or []
-    if not isinstance(records, list):
-        raise PortalError("Academic API returned non-list records on semester query/opt")
+    records = _extract_portal_records(res, "semester query/opt")
     normalized = [_normalize_class_record(raw) for raw in records]
     normalized.sort(key=lambda r: (r["arrangeDate"], r["startClassTime"]))
     return normalized
@@ -694,18 +741,7 @@ def fetch_course_attendance_records(
         method="POST",
         body={"pageNo": 1, "pageSize": 500, "param": {"termId": sem}},
     )
-    meta = res.get("meta") if isinstance(res.get("meta"), dict) else {}
-    if meta.get("success") is False:
-        raise PortalError(str(meta.get("message") or "queryStudentCourse returned success=false"))
-    status_code = meta.get("statusCode")
-    if status_code not in (None, "", 200, "200"):
-        raise PortalError(str(meta.get("message") or f"queryStudentCourse statusCode {status_code}"))
-    data = res.get("data")
-    if not isinstance(data, (dict, list)):
-        raise PortalError("queryStudentCourse returned invalid data payload")
-    records = (data.get("records") or data.get("list") or []) if isinstance(data, dict) else data
-    if not isinstance(records, list):
-        raise PortalError("queryStudentCourse returned non-list records")
+    records = _extract_portal_records(res, "queryStudentCourse", allow_list_data=True)
     out: List[Dict[str, Any]] = []
     for raw in records:
         if not isinstance(raw, dict):
@@ -1367,7 +1403,13 @@ def run_attendance_checkin(
             return (not arr) or (arr == today_iso)
 
         def _is_in_progress_unsigned(cls: Dict[str, Any]) -> bool:
-            if not _is_same_day(cls) or is_signed_in(cls) or cls.get("isEnd"):
+            if (
+                not _is_same_day(cls)
+                or is_signed_in(cls)
+                or is_class_ended(cls, today_iso=today_iso, now_hhmm=time_hhmm)
+                or get_status_code(cls) == "2"
+                or _is_truthy_flag(cls.get("teacherMarkedAbsentLocked"))
+            ):
                 return False
             s_m = _to_minutes(cls.get("startClassTime") or cls.get("startTime") or "")
             e_m = _to_minutes(cls.get("endClassTime") or cls.get("endTime") or "")

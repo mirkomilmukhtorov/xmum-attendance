@@ -24,7 +24,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-APP_VERSION = "1.9.18"
+APP_VERSION = "1.9.19"
 REPO_SLUG = "mirkomilmukhtorov/xmum-attendance"
 RELEASES_API_URL = f"https://api.github.com/repos/{REPO_SLUG}/releases/latest"
 AP_REGISTRY_URL = "https://xmum-ap.149-118-48-80.sslip.io"
@@ -88,12 +88,29 @@ def encrypt_cas_password(password: str) -> str:
 
 def termux_notify(title: str, body: str) -> None:
     if shutil.which("termux-notification"):
-        subprocess.run(
-            ["termux-notification", "--id", "xmum-att", "--title", title, "--content", body],
-            check=False,
-        )
+        try:
+            subprocess.run(
+                ["termux-notification", "--id", "xmum-att", "--title", title, "--content", body],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=4,
+                check=False,
+            )
+        except Exception:
+            pass
     if shutil.which("termux-toast"):
-        subprocess.run(["termux-toast", f"{title}: {body}"], check=False)
+        try:
+            subprocess.run(
+                ["termux-toast", f"{title}: {body}"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=4,
+                check=False,
+            )
+        except Exception:
+            pass
 
 
 def load_creds() -> tuple[str, str]:
@@ -387,8 +404,6 @@ _JSON_FILE_LOCK = threading.Lock()
 
 
 def _save_json_file(path: Path, data: Dict[str, Any], *, merge_disk: bool = False) -> None:
-    import tempfile
-
     with _JSON_FILE_LOCK:
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = data
@@ -603,10 +618,10 @@ def is_valid_android_script_payload(code: str) -> bool:
         return False
     if not (
         text.startswith("#!/usr/bin/env python3")
-        and "APP_VERSION" in text
-        and "def encrypt_cas_password(" in text
-        and "def main(" in text
-        and 'if __name__ == "__main__":' in text
+        and re.search(r"(?m)^APP_VERSION\s*=", text)
+        and re.search(r"(?m)^def encrypt_cas_password\(", text)
+        and re.search(r"(?m)^def main\(", text)
+        and re.search(r'(?m)^if __name__ == "__main__":', text)
     ):
         return False
     try:
@@ -673,7 +688,6 @@ def check_and_apply_self_update(
     except Exception:
         return {"updated": False, "reason": "network_error", "current_version": current_version}
 
-    state["lastUpdateCheckAt"] = now_ts
     try:
         _save_json_file(state_path, {"lastUpdateCheckAt": now_ts}, merge_disk=True)
     except Exception:
@@ -732,8 +746,6 @@ def check_and_apply_self_update(
         return {"updated": False, "reason": "write_failed", "current_version": current_version, "latest_tag": tag}
 
     new_ver = tag.lstrip("vV")
-    state["lastUpdatedTo"] = new_ver
-    state["lastUpdatedAt"] = now_ts
     try:
         _save_json_file(state_path, {"lastUpdatedTo": new_ver, "lastUpdatedAt": now_ts}, merge_disk=True)
     except Exception:
@@ -775,7 +787,6 @@ def send_active_heartbeat(sync_enabled: bool = True) -> None:
         install_id = str(state.get("installId") or "").strip().lower()
         if len(install_id) != 36 or install_id.count("-") != 4:
             install_id = str(uuid.uuid4())
-            state["installId"] = install_id
         now_ts = time.time()
         last_ts = float(state.get("lastHeartbeatAt") or 0.0)
         if last_ts > 0 and (now_ts - last_ts) < 86400.0 and state.get("lastHeartbeatVersion") == APP_VERSION:
@@ -942,10 +953,13 @@ def main() -> int:
         date_iso = now_kl.strftime("%Y-%m-%d")
         sem = f"{now_kl.year}/09" if now_kl.month >= 9 else (f"{now_kl.year - 1}/09" if now_kl.month == 1 else (f"{now_kl.year}/02" if now_kl.month <= 3 else f"{now_kl.year}/04"))
 
-        _, sem_raw = _open_req(opener, f"{ACAD_BASE}/mobile/api/jwxt-jcsj/common/semester/selectXnXqListTy?_t={int(time.time()*1000)}", headers=api_headers)
         try:
-            sem_data = json.loads(sem_raw.decode("utf-8")).get("data")
-            if isinstance(sem_data, list):
+            _, sem_raw = _open_req(opener, f"{ACAD_BASE}/mobile/api/jwxt-jcsj/common/semester/selectXnXqListTy?_t={int(time.time()*1000)}", headers=api_headers)
+            sem_root = json.loads(sem_raw.decode("utf-8", errors="replace"))
+            sem_data = sem_root.get("data") if isinstance(sem_root, dict) else None
+            if isinstance(sem_data, str) and sem_data.strip():
+                sem = sem_data.strip()
+            elif isinstance(sem_data, list):
                 matched_sem = ""
                 for r in sem_data:
                     if not isinstance(r, dict):

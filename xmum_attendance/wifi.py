@@ -1,23 +1,32 @@
 """Cross-platform Campus Wi-Fi detection and auto-switching (Windows 10/11 & macOS)."""
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import json
 import os
 import re
 import socket
-import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 from xml.sax.saxutils import escape as _xml_escape
 
-from .srun import ensure_srun_portal_login, is_enterprise_campus_ssid, is_open_campus_ssid
+from ._platform import (
+    app_data_path,
+    atomic_write_json,
+    bssid_physical_ap_base,
+    is_campus_ip,
+    normalize_bssid as normalize_bssid_str,
+    parse_bssid_bytes,
+    parse_macos_wifi_device,
+    run_cmd,
+)
+from .srun import ensure_srun_portal_login, is_open_campus_ssid
 
 DEFAULT_STUDENT_SSIDS = ["Student-5G", "student 5g", "Student", "student"]
 CAMPUS_HOST = "acad.xmu.edu.my"
-_FORBIDDEN_MAC_BYTES = (b"\x00" * 6, b"\xff" * 6)
 _MIN_TARGET_RSSI_DBM = -120
 _MIN_TARGET_SIGNAL_PCT = 1
 _WEAK_SIGNAL_RSSI_DBM = -85
@@ -28,11 +37,7 @@ _MACOS_KEYCHAIN_DOMAIN_USER = 1
 
 
 def default_wifi_state_path(platform: Optional[str] = None) -> Path:
-    plat = platform or sys.platform
-    if plat == "win32":
-        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
-        return Path(base) / "XMUM-Attendance" / "wifi_state.json"
-    return Path.home() / ".xmum-attendance-wifi-state.json"
+    return app_data_path("wifi_state.json", ".xmum-attendance-wifi-state.json", platform=platform)
 
 
 def load_last_wifi_user(
@@ -65,14 +70,7 @@ def save_last_wifi_user(
         return None
     target = state_path or default_wifi_state_path(platform=platform)
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps({"wifi_user": clean_u}, indent=2), encoding="utf-8")
-        if (platform or sys.platform) != "win32":
-            try:
-                os.chmod(target, 0o600)
-            except Exception:
-                pass
-        return target
+        return atomic_write_json(target, {"wifi_user": clean_u}, platform=platform)
     except Exception:
         return None
 
@@ -85,31 +83,6 @@ def _is_weak_ap_signal(ap: Dict[str, Any]) -> bool:
     if isinstance(sig_raw, (int, float)) and 0 <= float(sig_raw) <= 100:
         return float(sig_raw) < float(_WEAK_SIGNAL_PCT)
     return False
-
-
-def is_campus_ip(ip: str) -> bool:
-    return str(ip or "").strip().startswith("10.")
-
-
-def parse_bssid_bytes(bssid: Any) -> Optional[bytes]:
-    """Parse a MAC/BSSID string into 6 raw bytes, or None if invalid/zero/broadcast."""
-    text = str(bssid or "").strip()
-    if not text or "redacted" in text.lower():
-        return None
-    hex_only = re.sub(r"[^0-9a-fA-F]", "", text).lower()
-    if len(hex_only) != 12:
-        return None
-    raw = bytes.fromhex(hex_only)
-    if raw in _FORBIDDEN_MAC_BYTES:
-        return None
-    return raw
-
-
-def normalize_bssid_str(bssid: Any) -> str:
-    raw = parse_bssid_bytes(bssid)
-    if raw is None:
-        return ""
-    return ":".join(f"{b:02x}" for b in raw)
 
 
 def parse_windows_bssid_scan(
@@ -154,15 +127,6 @@ def parse_windows_bssid_scan(
                 current_entry["signal_pct"] = max(0, min(100, int(m.group(1))))
 
     return results
-
-
-def bssid_physical_ap_base(bssid: Any) -> str:
-    """Return the 32-MAC physical AP hardware block base (`last_byte & 0xE0`) for dual-band APs."""
-    mac = normalize_bssid_str(bssid)
-    if not mac:
-        return ""
-    parts = mac.split(":")
-    return f"{':'.join(parts[:5])}:{(int(parts[5], 16) & 0xE0):02x}"
 
 
 def select_best_visible_room_ap(
@@ -473,10 +437,9 @@ class _WlanConnectionParameters(ctypes.Structure):
     ]
 
 
-def _wlanapi_trigger_scan(*, sleep_fn: Callable[[float], None] = time.sleep) -> bool:
-    """Ask Windows WLAN AutoConfig for a fresh active BSSID scan when the cache misses the room AP."""
-    if sys.platform != "win32":
-        return False
+@contextlib.contextmanager
+def _wlanapi_session() -> Iterator[tuple[Any, ctypes.c_void_p, _WinGuid, str]]:
+    """Open Windows wlanapi handle, locate preferred Wi-Fi interface GUID, and always clean up."""
     handle = ctypes.c_void_p(0)
     iface_list_ptr = ctypes.c_void_p(0)
     wlanapi: Any = None
@@ -495,14 +458,6 @@ def _wlanapi_trigger_scan(*, sleep_fn: Callable[[float], None] = time.sleep) -> 
             ctypes.POINTER(ctypes.c_void_p),
         ]
         wlanapi.WlanEnumInterfaces.restype = ctypes.c_uint32
-        wlanapi.WlanScan.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(_WinGuid),
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-        ]
-        wlanapi.WlanScan.restype = ctypes.c_uint32
         wlanapi.WlanFreeMemory.argtypes = [ctypes.c_void_p]
         wlanapi.WlanFreeMemory.restype = None
         wlanapi.WlanCloseHandle.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
@@ -511,27 +466,24 @@ def _wlanapi_trigger_scan(*, sleep_fn: Callable[[float], None] = time.sleep) -> 
         negotiated = ctypes.c_uint32(0)
         rc = int(wlanapi.WlanOpenHandle(2, None, ctypes.byref(negotiated), ctypes.byref(handle)))
         if rc != 0 or not handle.value:
-            return False
+            yield None, handle, _WinGuid(), f"WlanOpenHandle error {rc}"
+            return
         rc = int(wlanapi.WlanEnumInterfaces(handle, None, ctypes.byref(iface_list_ptr)))
         if rc != 0 or not iface_list_ptr.value:
-            return False
+            yield None, handle, _WinGuid(), f"WlanEnumInterfaces error {rc}"
+            return
         iface_list = ctypes.cast(iface_list_ptr, ctypes.POINTER(_WlanInterfaceInfoList)).contents
         num_ifaces = int(iface_list.dwNumberOfItems)
         if num_ifaces <= 0:
-            return False
+            yield None, handle, _WinGuid(), "No Wi-Fi interface found"
+            return
         arr_ptr = ctypes.cast(ctypes.addressof(iface_list.InterfaceInfo), ctypes.POINTER(_WlanInterfaceInfo))
         chosen_guid = arr_ptr[0].InterfaceGuid
         for i in range(num_ifaces):
-            if int(arr_ptr[i].isState) == 1:
+            if int(arr_ptr[i].isState) == 1:  # wlan_interface_state_connected
                 chosen_guid = arr_ptr[i].InterfaceGuid
                 break
-        rc = int(wlanapi.WlanScan(handle, ctypes.byref(chosen_guid), None, None, None))
-        if rc != 0:
-            return False
-        sleep_fn(1.8)
-        return True
-    except Exception:
-        return False
+        yield wlanapi, handle, chosen_guid, ""
     finally:
         if wlanapi is not None:
             if iface_list_ptr.value:
@@ -544,6 +496,31 @@ def _wlanapi_trigger_scan(*, sleep_fn: Callable[[float], None] = time.sleep) -> 
                     wlanapi.WlanCloseHandle(handle, None)
                 except Exception:
                     pass
+
+
+def _wlanapi_trigger_scan(*, sleep_fn: Callable[[float], None] = time.sleep) -> bool:
+    """Ask Windows WLAN AutoConfig for a fresh active BSSID scan when the cache misses the room AP."""
+    if sys.platform != "win32":
+        return False
+    try:
+        with _wlanapi_session() as (wlanapi, handle, chosen_guid, err):
+            if wlanapi is None or err:
+                return False
+            wlanapi.WlanScan.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(_WinGuid),
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
+            wlanapi.WlanScan.restype = ctypes.c_uint32
+            rc = int(wlanapi.WlanScan(handle, ctypes.byref(chosen_guid), None, None, None))
+            if rc != 0:
+                return False
+        sleep_fn(1.8)
+        return True
+    except Exception:
+        return False
 
 
 def _wlanapi_connect_bssid(
@@ -559,93 +536,42 @@ def _wlanapi_connect_bssid(
     if bssid_list is None or not str(profile_name or "").strip():
         return False, "invalid_args"
 
-    handle = ctypes.c_void_p(0)
-    iface_list_ptr = ctypes.c_void_p(0)
-    wlanapi: Any = None
     try:
-        wlanapi = ctypes.WinDLL("wlanapi")  # type: ignore[attr-defined]
-        wlanapi.WlanOpenHandle.argtypes = [
-            ctypes.c_uint32,
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_uint32),
-            ctypes.POINTER(ctypes.c_void_p),
-        ]
-        wlanapi.WlanOpenHandle.restype = ctypes.c_uint32
-        wlanapi.WlanEnumInterfaces.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_void_p),
-        ]
-        wlanapi.WlanEnumInterfaces.restype = ctypes.c_uint32
-        wlanapi.WlanDisconnect.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(_WinGuid),
-            ctypes.c_void_p,
-        ]
-        wlanapi.WlanDisconnect.restype = ctypes.c_uint32
-        wlanapi.WlanConnect.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(_WinGuid),
-            ctypes.POINTER(_WlanConnectionParameters),
-            ctypes.c_void_p,
-        ]
-        wlanapi.WlanConnect.restype = ctypes.c_uint32
-        wlanapi.WlanFreeMemory.argtypes = [ctypes.c_void_p]
-        wlanapi.WlanFreeMemory.restype = None
-        wlanapi.WlanCloseHandle.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        wlanapi.WlanCloseHandle.restype = ctypes.c_uint32
+        with _wlanapi_session() as (wlanapi, handle, chosen_guid, err):
+            if wlanapi is None or err:
+                return False, err or "wlanapi_unavailable"
+            wlanapi.WlanDisconnect.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(_WinGuid),
+                ctypes.c_void_p,
+            ]
+            wlanapi.WlanDisconnect.restype = ctypes.c_uint32
+            wlanapi.WlanConnect.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(_WinGuid),
+                ctypes.POINTER(_WlanConnectionParameters),
+                ctypes.c_void_p,
+            ]
+            wlanapi.WlanConnect.restype = ctypes.c_uint32
 
-        negotiated = ctypes.c_uint32(0)
-        rc = int(wlanapi.WlanOpenHandle(2, None, ctypes.byref(negotiated), ctypes.byref(handle)))
-        if rc != 0 or not handle.value:
-            return False, f"WlanOpenHandle error {rc}"
+            # Drop sticky corridor BSSID so the driver honors pDesiredBssidList cleanly
+            wlanapi.WlanDisconnect(handle, ctypes.byref(chosen_guid), None)
+            sleep_fn(0.5)
 
-        rc = int(wlanapi.WlanEnumInterfaces(handle, None, ctypes.byref(iface_list_ptr)))
-        if rc != 0 or not iface_list_ptr.value:
-            return False, f"WlanEnumInterfaces error {rc}"
+            params = _WlanConnectionParameters()
+            params.wlanConnectionMode = 0  # wlan_connection_mode_profile
+            params.strProfile = str(profile_name)
+            params.pDot11Ssid = None
+            params.pDesiredBssidList = ctypes.addressof(bssid_list)
+            params.dot11BssType = 1  # dot11_BSS_type_infrastructure
+            params.dwFlags = 0
 
-        iface_list = ctypes.cast(iface_list_ptr, ctypes.POINTER(_WlanInterfaceInfoList)).contents
-        num_ifaces = int(iface_list.dwNumberOfItems)
-        if num_ifaces <= 0:
-            return False, "No Wi-Fi interface found"
-
-        arr_ptr = ctypes.cast(ctypes.addressof(iface_list.InterfaceInfo), ctypes.POINTER(_WlanInterfaceInfo))
-        chosen_guid = arr_ptr[0].InterfaceGuid
-        for i in range(num_ifaces):
-            if int(arr_ptr[i].isState) == 1:  # wlan_interface_state_connected
-                chosen_guid = arr_ptr[i].InterfaceGuid
-                break
-
-        # Drop sticky corridor BSSID so the driver honors pDesiredBssidList cleanly
-        wlanapi.WlanDisconnect(handle, ctypes.byref(chosen_guid), None)
-        sleep_fn(0.5)
-
-        params = _WlanConnectionParameters()
-        params.wlanConnectionMode = 0  # wlan_connection_mode_profile
-        params.strProfile = str(profile_name)
-        params.pDot11Ssid = None
-        params.pDesiredBssidList = ctypes.addressof(bssid_list)
-        params.dot11BssType = 1  # dot11_BSS_type_infrastructure
-        params.dwFlags = 0
-
-        rc = int(wlanapi.WlanConnect(handle, ctypes.byref(chosen_guid), ctypes.byref(params), None))
-        if rc != 0:
-            return False, f"WlanConnect error {rc}"
-        return True, ""
+            rc = int(wlanapi.WlanConnect(handle, ctypes.byref(chosen_guid), ctypes.byref(params), None))
+            if rc != 0:
+                return False, f"WlanConnect error {rc}"
+            return True, ""
     except Exception as exc:
         return False, str(exc)
-    finally:
-        if wlanapi is not None:
-            if iface_list_ptr.value:
-                try:
-                    wlanapi.WlanFreeMemory(iface_list_ptr)
-                except Exception:
-                    pass
-            if handle.value:
-                try:
-                    wlanapi.WlanCloseHandle(handle, None)
-                except Exception:
-                    pass
 
 
 def _wlanapi_provision_profile(
@@ -666,132 +592,81 @@ def _wlanapi_provision_profile(
     profile_xml = build_windows_open_profile_xml(clean_ssid) if is_open else build_windows_enterprise_profile_xml(clean_ssid)
     user_xml = "" if is_open else build_windows_eap_user_xml(clean_user, clean_pass)
 
-    handle = ctypes.c_void_p(0)
-    iface_list_ptr = ctypes.c_void_p(0)
-    wlanapi: Any = None
     try:
-        wlanapi = ctypes.WinDLL("wlanapi")  # type: ignore[attr-defined]
-        wlanapi.WlanOpenHandle.argtypes = [
-            ctypes.c_uint32,
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_uint32),
-            ctypes.POINTER(ctypes.c_void_p),
-        ]
-        wlanapi.WlanOpenHandle.restype = ctypes.c_uint32
-        wlanapi.WlanEnumInterfaces.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_void_p),
-        ]
-        wlanapi.WlanEnumInterfaces.restype = ctypes.c_uint32
-        wlanapi.WlanSetProfile.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(_WinGuid),
-            ctypes.c_uint32,
-            ctypes.c_wchar_p,
-            ctypes.c_wchar_p,
-            ctypes.c_int,
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_uint32),
-        ]
-        wlanapi.WlanSetProfile.restype = ctypes.c_uint32
-        wlanapi.WlanSetProfileEapXmlUserData.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(_WinGuid),
-            ctypes.c_wchar_p,
-            ctypes.c_uint32,
-            ctypes.c_wchar_p,
-            ctypes.c_void_p,
-        ]
-        wlanapi.WlanSetProfileEapXmlUserData.restype = ctypes.c_uint32
-        wlanapi.WlanFreeMemory.argtypes = [ctypes.c_void_p]
-        wlanapi.WlanFreeMemory.restype = None
-        wlanapi.WlanCloseHandle.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        wlanapi.WlanCloseHandle.restype = ctypes.c_uint32
+        with _wlanapi_session() as (wlanapi, handle, chosen_guid, err):
+            if wlanapi is None or err:
+                return False, err or "wlanapi_unavailable"
+            wlanapi.WlanSetProfile.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(_WinGuid),
+                ctypes.c_uint32,
+                ctypes.c_wchar_p,
+                ctypes.c_wchar_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            wlanapi.WlanSetProfile.restype = ctypes.c_uint32
+            wlanapi.WlanSetProfileEapXmlUserData.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(_WinGuid),
+                ctypes.c_wchar_p,
+                ctypes.c_uint32,
+                ctypes.c_wchar_p,
+                ctypes.c_void_p,
+            ]
+            wlanapi.WlanSetProfileEapXmlUserData.restype = ctypes.c_uint32
 
-        negotiated = ctypes.c_uint32(0)
-        rc = int(wlanapi.WlanOpenHandle(2, None, ctypes.byref(negotiated), ctypes.byref(handle)))
-        if rc != 0 or not handle.value:
-            return False, f"WlanOpenHandle error {rc}"
-
-        rc = int(wlanapi.WlanEnumInterfaces(handle, None, ctypes.byref(iface_list_ptr)))
-        if rc != 0 or not iface_list_ptr.value:
-            return False, f"WlanEnumInterfaces error {rc}"
-
-        iface_list = ctypes.cast(iface_list_ptr, ctypes.POINTER(_WlanInterfaceInfoList)).contents
-        num_ifaces = int(iface_list.dwNumberOfItems)
-        if num_ifaces <= 0:
-            return False, "No Wi-Fi interface found"
-
-        arr_ptr = ctypes.cast(ctypes.addressof(iface_list.InterfaceInfo), ctypes.POINTER(_WlanInterfaceInfo))
-        chosen_guid = arr_ptr[0].InterfaceGuid
-        for i in range(num_ifaces):
-            if int(arr_ptr[i].isState) == 1:
-                chosen_guid = arr_ptr[i].InterfaceGuid
-                break
-
-        reason_code = ctypes.c_uint32(0)
-        rc = int(
-            wlanapi.WlanSetProfile(
-                handle,
-                ctypes.byref(chosen_guid),
-                0,  # All-user profile (matches Windows Wi-Fi flyout default)
-                profile_xml,
-                None,
-                1,  # bOverwrite = TRUE
-                None,
-                ctypes.byref(reason_code),
-            )
-        )
-        if rc != 0:
-            # Non-admin fallback: create a per-user WLAN profile for the current Windows account
             reason_code = ctypes.c_uint32(0)
             rc = int(
                 wlanapi.WlanSetProfile(
                     handle,
                     ctypes.byref(chosen_guid),
-                    _WLAN_PROFILE_USER,
+                    0,  # All-user profile (matches Windows Wi-Fi flyout default)
                     profile_xml,
                     None,
-                    1,
+                    1,  # bOverwrite = TRUE
                     None,
                     ctypes.byref(reason_code),
                 )
             )
-        if rc != 0:
-            return False, f"WlanSetProfile error {rc} (reason {reason_code.value})"
+            if rc != 0:
+                # Non-admin fallback: create a per-user WLAN profile for the current Windows account
+                reason_code = ctypes.c_uint32(0)
+                rc = int(
+                    wlanapi.WlanSetProfile(
+                        handle,
+                        ctypes.byref(chosen_guid),
+                        _WLAN_PROFILE_USER,
+                        profile_xml,
+                        None,
+                        1,
+                        None,
+                        ctypes.byref(reason_code),
+                    )
+                )
+            if rc != 0:
+                return False, f"WlanSetProfile error {rc} (reason {reason_code.value})"
 
-        if is_open:
-            return True, ""
+            if is_open:
+                return True, ""
 
-        # dwFlags=0 stores EAP credentials for the current logged-in Windows user (no admin needed)
-        rc = int(
-            wlanapi.WlanSetProfileEapXmlUserData(
-                handle,
-                ctypes.byref(chosen_guid),
-                clean_ssid,
-                0,
-                user_xml,
-                None,
+            # dwFlags=0 stores EAP credentials for the current logged-in Windows user (no admin needed)
+            rc = int(
+                wlanapi.WlanSetProfileEapXmlUserData(
+                    handle,
+                    ctypes.byref(chosen_guid),
+                    clean_ssid,
+                    0,
+                    user_xml,
+                    None,
+                )
             )
-        )
-        if rc != 0:
-            return False, f"WlanSetProfileEapXmlUserData error {rc}"
-        return True, ""
+            if rc != 0:
+                return False, f"WlanSetProfileEapXmlUserData error {rc}"
+            return True, ""
     except Exception as exc:
         return False, str(exc)
-    finally:
-        if wlanapi is not None:
-            if iface_list_ptr.value:
-                try:
-                    wlanapi.WlanFreeMemory(iface_list_ptr)
-                except Exception:
-                    pass
-            if handle.value:
-                try:
-                    wlanapi.WlanCloseHandle(handle, None)
-                except Exception:
-                    pass
 
 
 def _wlanapi_delete_profile(profile_name: str) -> tuple[bool, str]:
@@ -802,71 +677,23 @@ def _wlanapi_delete_profile(profile_name: str) -> tuple[bool, str]:
     if not clean_name:
         return False, "invalid_args"
 
-    handle = ctypes.c_void_p(0)
-    iface_list_ptr = ctypes.c_void_p(0)
-    wlanapi: Any = None
     try:
-        wlanapi = ctypes.WinDLL("wlanapi")  # type: ignore[attr-defined]
-        wlanapi.WlanOpenHandle.argtypes = [
-            ctypes.c_uint32,
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_uint32),
-            ctypes.POINTER(ctypes.c_void_p),
-        ]
-        wlanapi.WlanOpenHandle.restype = ctypes.c_uint32
-        wlanapi.WlanEnumInterfaces.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_void_p),
-        ]
-        wlanapi.WlanEnumInterfaces.restype = ctypes.c_uint32
-        wlanapi.WlanDeleteProfile.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(_WinGuid),
-            ctypes.c_wchar_p,
-            ctypes.c_void_p,
-        ]
-        wlanapi.WlanDeleteProfile.restype = ctypes.c_uint32
-        wlanapi.WlanFreeMemory.argtypes = [ctypes.c_void_p]
-        wlanapi.WlanFreeMemory.restype = None
-        wlanapi.WlanCloseHandle.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        wlanapi.WlanCloseHandle.restype = ctypes.c_uint32
-
-        negotiated = ctypes.c_uint32(0)
-        rc = int(wlanapi.WlanOpenHandle(2, None, ctypes.byref(negotiated), ctypes.byref(handle)))
-        if rc != 0 or not handle.value:
-            return False, f"WlanOpenHandle error {rc}"
-        rc = int(wlanapi.WlanEnumInterfaces(handle, None, ctypes.byref(iface_list_ptr)))
-        if rc != 0 or not iface_list_ptr.value:
-            return False, f"WlanEnumInterfaces error {rc}"
-        iface_list = ctypes.cast(iface_list_ptr, ctypes.POINTER(_WlanInterfaceInfoList)).contents
-        num_ifaces = int(iface_list.dwNumberOfItems)
-        if num_ifaces <= 0:
-            return False, "No Wi-Fi interface found"
-        arr_ptr = ctypes.cast(ctypes.addressof(iface_list.InterfaceInfo), ctypes.POINTER(_WlanInterfaceInfo))
-        chosen_guid = arr_ptr[0].InterfaceGuid
-        for i in range(num_ifaces):
-            if int(arr_ptr[i].isState) == 1:
-                chosen_guid = arr_ptr[i].InterfaceGuid
-                break
-        rc = int(wlanapi.WlanDeleteProfile(handle, ctypes.byref(chosen_guid), clean_name, None))
-        if rc != 0:
-            return False, f"WlanDeleteProfile error {rc}"
-        return True, ""
+        with _wlanapi_session() as (wlanapi, handle, chosen_guid, err):
+            if wlanapi is None or err:
+                return False, err or "wlanapi_unavailable"
+            wlanapi.WlanDeleteProfile.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(_WinGuid),
+                ctypes.c_wchar_p,
+                ctypes.c_void_p,
+            ]
+            wlanapi.WlanDeleteProfile.restype = ctypes.c_uint32
+            rc = int(wlanapi.WlanDeleteProfile(handle, ctypes.byref(chosen_guid), clean_name, None))
+            if rc != 0:
+                return False, f"WlanDeleteProfile error {rc}"
+            return True, ""
     except Exception as exc:
         return False, str(exc)
-    finally:
-        if wlanapi is not None:
-            if iface_list_ptr.value:
-                try:
-                    wlanapi.WlanFreeMemory(iface_list_ptr)
-                except Exception:
-                    pass
-            if handle.value:
-                try:
-                    wlanapi.WlanCloseHandle(handle, None)
-                except Exception:
-                    pass
 
 
 def _forget_windows_campus_profiles(
@@ -951,17 +778,6 @@ def select_student_ssid(
     return "Student" if "Student" in cands else (cands[-1] if cands else "Student")
 
 
-def parse_macos_wifi_device(stdout: str) -> str:
-    lines = str(stdout or "").splitlines()
-    for i, line in enumerate(lines):
-        if "Hardware Port: Wi-Fi" in line or "Hardware Port: AirPort" in line:
-            for j in range(i + 1, min(i + 4, len(lines))):
-                stripped = lines[j].strip()
-                if stripped.lower().startswith("device:"):
-                    return stripped.split(":", 1)[1].strip() or "en0"
-    return "en0"
-
-
 def parse_macos_preferred(stdout: str) -> List[str]:
     return [line.strip() for line in str(stdout or "").splitlines()[1:] if line.strip()]
 
@@ -987,11 +803,7 @@ def _default_lookup(host: str) -> str:
 
 
 def _default_run(cmd: List[str]) -> tuple[int, str, str]:
-    kwargs: Dict[str, Any] = {"capture_output": True, "text": True, "timeout": 15}
-    if sys.platform == "win32" and hasattr(subprocess, "CREATE_NO_WINDOW"):
-        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-    proc = subprocess.run(cmd, **kwargs)
-    return proc.returncode, proc.stdout or "", proc.stderr or ""
+    return run_cmd(cmd, timeout=15)
 
 
 def _macos_iface_ip(
@@ -1693,10 +1505,14 @@ def _connect_macos_enterprise(
                     except Exception:
                         err_code = 0
                 desc_l = err_desc.lower()
-                transient_err = any(tok in desc_l for tok in ("timeout", "timed out", "not found", "busy", "unreachable"))
+                # Apple CoreWLANTypes.h: -3905 kCWTimeoutErr, -3913 kCWAPFullErr, -3925 kCWSupplicantTimeoutErr;
+                # 1 kCWEAPOLErr, -3912 kCWAuthenticationAlgorithmUnsupportedErr, -3924 kCWInvalidPMKErr.
+                transient_err = err_code in (-3905, -3913, -3925) or any(
+                    tok in desc_l for tok in ("timeout", "timed out", "not found", "busy", "unreachable", "full")
+                )
                 auth_kw = any(tok in desc_l for tok in ("auth", "password", "credential", "802.1x", "eap", "supplicant"))
                 is_auth_fail = (not used_open) and (not transient_err) and (
-                    err_code in (-3907, -3912, -3913) or auth_kw
+                    err_code in (1, -3912, -3924) or auth_kw
                 )
                 return {
                     "connected": False,
@@ -1741,7 +1557,7 @@ def _connect_macos_enterprise(
                     "connected": True,
                     "switched": True,
                     "provisioned": True,
-                    "reauthenticated": bool(forget_first),
+                    "reauthenticated": bool(forget_first) and ((not used_open) or srun_ok),
                     "ssid": actual_ssid,
                     "on_campus": True,
                     "address": last_ip,
@@ -2024,7 +1840,8 @@ def ensure_campus_wifi(
                         out_e.setdefault("switched", True)
                         out_e.setdefault("ssid", target_ssid)
                         out_e["refreshed"] = True
-                        out_e["reauthenticated"] = True
+                        if "reauthenticated" not in out_e:
+                            out_e["reauthenticated"] = (not is_open_campus_ssid(str(out_e["ssid"]))) or bool(out_e.get("srun_authenticated"))
                         out_e["forgotten"] = forgotten_profiles
                         return out_e
                     if isinstance(e_res, dict) and e_res.get("reason") == "no_campus_network_visible":
@@ -2164,8 +1981,11 @@ def ensure_campus_wifi(
                                 "ssid": target_ssid,
                                 "error": s_res.get("error") or f"Portal rejected login on {target_ssid}",
                             }
-                        if isinstance(s_res, dict) and s_res.get("ok"):
+                        srun_ok = bool(isinstance(s_res, dict) and s_res.get("ok"))
+                        if srun_ok:
                             res["srun_authenticated"] = True
+                        if forget_and_reauth:
+                            res["reauthenticated"] = srun_ok
                     return res
                 if was_on_campus_iface and not wrong_net:
                     if has_creds:
@@ -2396,8 +2216,11 @@ def ensure_campus_wifi(
                                 "ssid": cur_ssid_t,
                                 "error": s_res.get("error") or f"Portal rejected login on {cur_ssid_t}",
                             }
-                        if isinstance(s_res, dict) and s_res.get("ok"):
+                        srun_ok = bool(isinstance(s_res, dict) and s_res.get("ok"))
+                        if srun_ok:
                             res_t["srun_authenticated"] = True
+                        if forget_and_reauth:
+                            res_t["reauthenticated"] = srun_ok
                     return res_t
 
             if force_refresh and not forget_and_reauth:
@@ -2450,17 +2273,19 @@ def ensure_campus_wifi(
             if is_open_campus_ssid(target_ssid):
                 ip_now = (poll_iface_fn() or "") if poll_iface_fn is not None else ""
                 s_res = _maybe_ensure_srun(target_ssid, force_srun=bool(forget_and_reauth), ip_hint=ip_now)
-                if isinstance(s_res, dict):
-                    if s_res.get("auth_failed"):
-                        return {
-                            "switched": False,
-                            "auth_failed": True,
-                            "ssid": target_ssid,
-                            "on_campus": False,
-                            "error": s_res.get("error") or f"Portal rejected login on {target_ssid}",
-                        }
-                    if s_res.get("ok"):
-                        res["srun_authenticated"] = True
+                if isinstance(s_res, dict) and s_res.get("auth_failed"):
+                    return {
+                        "switched": False,
+                        "auth_failed": True,
+                        "ssid": target_ssid,
+                        "on_campus": False,
+                        "error": s_res.get("error") or f"Portal rejected login on {target_ssid}",
+                    }
+                srun_ok = bool(isinstance(s_res, dict) and s_res.get("ok"))
+                if srun_ok:
+                    res["srun_authenticated"] = True
+                if forget_and_reauth:
+                    res["reauthenticated"] = srun_ok
             return res
 
         # Final fallback if existing saved profile timed out (e.g. missing/stale 802.1X credentials)

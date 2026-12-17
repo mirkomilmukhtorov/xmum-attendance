@@ -7271,15 +7271,180 @@ assert.strictEqual(mod.formatCompactDateIos("2026-12-17"), "Thu, 17 Dec");
             ac_mod._parse_json_resp(502, b"<html>Bad Gateway</html>", "Class schedule query")
         self.assertIn("HTTP 502", str(ctx_502.exception))
 
-        # 12. Dark Mode CSS cascade ordering & monochrome-only icon inversion
+        # 12. Dark Mode CSS tokenization & monochrome-only icon inversion
         site_html = (repo_root / "docs" / "index.html").read_text(encoding="utf-8")
         self.assertNotIn(".plat-ic, .chip-ic {\n        filter: invert(1)", site_html)
         self.assertIn(".plat-ic--apple,\n      .plat-ic--ios,\n      .chip-ic--apple,\n      .chip-ic--ios {", site_html)
-        self.assertGreater(site_html.rindex(".apple-seg-thumb,\n      .mini-seg-thumb {"), site_html.index(".apple-seg-thumb {"))
+        self.assertIn("--seg-thumb: #3a3a3c;", site_html)
         desk_html = (repo_root / "xmum_attendance" / "ui_assets" / "desktop.html").read_text(encoding="utf-8")
-        self.assertGreater(desk_html.rindex(".copy-toast {"), desk_html.index(".copy-toast.show {"))
+        self.assertIn("--toast-bg: rgba(44, 44, 46, 0.96);", desk_html)
+        self.assertIn("--seg-thumb: #3a3a3c;", desk_html)
         run_html = (repo_root / "docs" / "run.html").read_text(encoding="utf-8")
         self.assertGreater(run_html.rindex("background: #14532d;"), run_html.index("background: #d1f0e1;"))
+
+    def test_wave5_bug_hunt_and_architecture_regressions(self):
+        """Regression suite for Wave 5 bug fixes, dead-code removals, and shared architecture."""
+        import http.client
+        import importlib.util
+        import xmum_attendance._platform as plat_mod
+        import xmum_attendance.app as app_mod
+        import xmum_attendance.autorunner as ar_mod
+        import xmum_attendance.client as client_mod
+        import xmum_attendance.credentials as creds_mod
+        import xmum_attendance.desktop_bridge as bridge_mod
+        import xmum_attendance.notifier as notif_mod
+        import xmum_attendance.updater as upd_mod
+
+        repo_root = Path(__file__).resolve().parent.parent
+
+        # 1. Shared _platform primitives (UTF-8-safe run_cmd, HH:MM:SS parsing, atomic JSON, campus SSID)
+        self.assertEqual(plat_mod.parse_hhmm_minutes("09:30:45"), 570)
+        self.assertTrue(plat_mod.is_campus_ssid("Student-5G"))
+        self.assertFalse(plat_mod.is_campus_ssid("Student@APU"))
+        seen_kw = {}
+        with mock.patch("xmum_attendance._platform.subprocess.run") as m_run:
+            m_run.return_value = mock.Mock(returncode=0, stdout="ok", stderr="")
+            plat_mod.run_cmd(["echo", "hi"], timeout=5)
+            seen_kw.update(m_run.call_args.kwargs)
+        self.assertEqual(seen_kw.get("errors"), "replace")
+        self.assertTrue(seen_kw.get("text"))
+
+        # 2. updater.py: rollback-safe Windows .bat swap + IncompleteRead retry + dead _ps_single_quote removed
+        self.assertFalse(hasattr(upd_mod, "_ps_single_quote"))
+        self.assertTrue(upd_mod.is_transient_network_error(http.client.IncompleteRead(b"abc", 100)))
+        self.assertIn("interrupted", upd_mod.format_update_error(http.client.IncompleteRead(b"abc", 100)).lower())
+        with tempfile.TemporaryDirectory() as td:
+            p_td = Path(td)
+            exe_p = p_td / "XMUM-Attendance-Windows.exe"
+            src_p = p_td / "XMUM-Attendance-Windows.exe.new"
+            exe_p.write_bytes(b"MZ" + b"\x00" * 64)
+            src_p.write_bytes(b"MZ" + b"\x00" * 64)
+            with mock.patch("xmum_attendance.updater.subprocess.Popen"):
+                upd_mod.commit_staged_update(
+                    {"status": "staged", "mode": "windows_exe", "exe_path": str(exe_p), "staged_exe": str(src_p)},
+                    relaunch=True,
+                )
+            bat = (p_td / "_xmum_update.bat").read_text(encoding="utf-8")
+            self.assertIn('if exist "!DST!" if exist "!OLD!" del /F /Q "!OLD!"', bat)
+            self.assertIn('if not exist "!DST!" if exist "!OLD!" move /Y "!OLD!" "!DST!"', bat)
+
+        # 3. client.py: non-dict JSON -> PortalError, teacherMarkedAbsentLocked badge & grace guard, no dead opener
+        self.assertFalse(hasattr(client_mod, "_NoRedirectHandler"))
+        self.assertFalse(hasattr(client_mod.HttpTransport(), "opener"))
+        fake_tr = mock.Mock()
+        fake_tr.request.return_value = (200, {}, b"[]")
+        with self.assertRaises(client_mod.PortalError):
+            client_mod.acad_request({"transport": fake_tr, "auth_token": "tok"}, "/api/test")
+
+        locked_cls = {
+            "arrangeDate": "2026-12-10", "courseCode": "CST102", "startClassTime": "11:00", "endClassTime": "13:00",
+            "attendanceStatus": "0", "signInStatus": "0", "teacherMarkedAbsentLocked": True, "isEnd": False,
+        }
+        self.assertEqual(client_mod.classify_class_badge(locked_cls, 0, today_iso="2026-12-10", now_hhmm="11:30"), ("Absent", "danger", False))
+        # Signed 09:00-11:00 + locked/cancelled 11:00-13:00 at 11:02 -> still reports already_signed_in
+        signed_prev = {"arrangeDate": "2026-12-10", "courseCode": "CST101", "startClassTime": "09:00", "endClassTime": "11:00", "attendanceStatus": "1", "signInStatus": "1"}
+        res_locked = client_mod.run_attendance_checkin(
+            "u", "p",
+            now=dt.datetime(2026, 12, 10, 11, 2, tzinfo=dt.timezone(dt.timedelta(hours=8))),
+            prefetched={"date_iso": "2026-12-10", "semester_id": "2026/09", "classes": [signed_prev, locked_cls], "session": {"auth_token": "t"}},
+        )
+        self.assertEqual(res_locked["status"], "already_signed_in")
+
+        # 4. autorunner & notifier skip teacherMarkedAbsentLocked classes (no tight 8s polling)
+        self.assertEqual(ar_mod.pending_classes([locked_cls], 690, today_iso="2026-12-10", now_hhmm="11:30"), [])
+        delay_locked, _ = notif_mod.compute_next_poll_delay([locked_cls], "11:30", today_iso="2026-12-10", active_interval=8.0, day_done_interval=10800.0)
+        self.assertGreater(delay_locked, 8.0)
+
+        # 5. Server RoomAPStore.lookup_bssid matches dual-band sibling BSSIDs in same 32-MAC physical AP block
+        with tempfile.TemporaryDirectory() as td:
+            store = RoomAPStore(Path(td) / "aps.sqlite3")
+            try:
+                store.report("A1#201", "bc:62:0e:09:fe:55", ssid="Student-5G", band="5 GHz")
+                res_sib = store.lookup_bssid("bc:62:0e:09:fe:41")
+                self.assertEqual(len(res_sib["matches"]), 1)
+                self.assertEqual(res_sib["matches"][0]["roomName"], "A1#201")
+                res_other = store.lookup_bssid("bc:62:0e:09:fe:61")
+                self.assertEqual(res_other["matches"], [])
+            finally:
+                store.close()
+
+        # 6. desktop_bridge & app dead-code removal + _today_idle_status open count
+        self.assertFalse(hasattr(app_mod, "_prepare_campus_connection"))
+        open_cls = {
+            "arrangeDate": client_mod.get_kl_now()[0], "courseCode": "CST101", "startClassTime": "00:01", "endClassTime": "23:59",
+            "settingId": "sid1", "studentCourseSign": "1", "attendanceStatus": "0", "signInStatus": "0",
+        }
+        self.assertEqual(bridge_mod._today_idle_status([open_cls]), "1 open")
+
+        # 7. macOS Keychain load prefers Keychain secret over stale legacy .env file
+        kc_store = {("xmum-attendance", "CST2309001"): "xmum-b64:" + __import__("base64").b64encode(b"NEW_PASS").decode()}
+        def fake_sec(args, stdin_text=None):
+            if args[:2] == ["find-generic-password", "-s"] and "-a" in args:
+                acct = args[args.index("-a") + 1]
+                val = kc_store.get((args[2], acct))
+                return (0, val + "\n", "") if val else (44, "", "not found")
+            return 1, "", "unsupported"
+        with tempfile.TemporaryDirectory() as td:
+            legacy = Path(td) / ".xmum-attendance.env"
+            creds_mod.save_credentials("CST2309001", "OLD_STALE_PASS", platform="darwin", posix_path=legacy, use_keychain=False)
+            u_kc, p_kc = creds_mod.load_credentials(env={}, platform="darwin", posix_path=legacy, use_keychain=True, security_run_fn=fake_sec)
+            self.assertEqual((u_kc, p_kc), ("CST2309001", "NEW_PASS"))
+            self.assertFalse(legacy.exists())
+
+        # 8. docs/index.html Dark Mode hover & Safari compatibility + openSheet rAF guard
+        site_html = (repo_root / "docs" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("box-shadow: var(--shadow-icon);", site_html)
+        self.assertIn("background: var(--win-btn-hover);", site_html)
+        self.assertIn("if (!activeSheetKey) return;", site_html)
+        self.assertNotIn("      @media (hover: hover)", site_html)
+
+        # 9. iOS Scriptable back-to-back grace window does NOT poison Room-AP
+        if shutil.which("node"):
+            ios_script = repo_root / "mobile" / "ios" / "XMUM-Attendance-Scriptable.js"
+            node_w5 = f"""
+const assert = require("assert");
+const mod = require({json.dumps(str(ios_script))});
+(async () => {{
+  const reported = [];
+  const res = await mod.executeAttendanceFlow(
+    {{ ssid: "Student-5G", bssid: "aa:bb:cc:dd:ee:02", signalPct: 90 }},
+    {{
+      creds: {{ username: "CST2309001", password: "pw" }},
+      interactive: false,
+      nowDate: () => new Date("2026-12-10T11:02:00+08:00"),
+      loginCas: async () => ({{ authToken: "t", cookies: new Map(), extraHeaders: {{}} }}),
+      fetchSemester: async () => "2026/09",
+      fetchClasses: async () => [
+        {{ arrangeDate: "2026-12-10", courseCode: "CST101", roomName: "A1#101", startClassTime: "09:00", endClassTime: "11:00", attendanceStatus: "1", signInStatus: "1" }},
+        {{ arrangeDate: "2026-12-10", courseCode: "CST102", roomName: "B1#202", startClassTime: "11:00", endClassTime: "13:00", attendanceStatus: "0", signInStatus: "0", isEnd: false }},
+      ],
+      loadCache: () => ({{}}),
+      saveCache: () => {{}},
+      postRoomAp: async (_u, body) => {{ reported.push(body); return {{ status: 200 }}; }},
+      notify: async () => {{}},
+    }}
+  );
+  assert.strictEqual(res.outcome, "no_open_class");
+  assert.deepStrictEqual(reported, []);
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+            proc5 = subprocess.run(["node", "-e", node_w5], capture_output=True, text=True, check=False)
+            self.assertEqual(proc5.returncode, 0, f"iOS Wave 5 node test failed:\n{proc5.stderr}\n{proc5.stdout}")
+
+        # 10. android_checkin.py termux_notify enforces timeout and never raises on TimeoutExpired
+        ac_spec = importlib.util.spec_from_file_location("android_checkin_w5", repo_root / "mobile" / "android" / "android_checkin.py")
+        ac_mod = importlib.util.module_from_spec(ac_spec)
+        ac_spec.loader.exec_module(ac_mod)
+        timeouts_seen = []
+        def fake_subproc(cmd, **kw):
+            timeouts_seen.append(kw.get("timeout"))
+            raise subprocess.TimeoutExpired(cmd, kw.get("timeout", 4))
+        with (
+            mock.patch.object(ac_mod.shutil, "which", return_value="/usr/bin/termux-notification"),
+            mock.patch.object(ac_mod.subprocess, "run", side_effect=fake_subproc),
+        ):
+            ac_mod.termux_notify("Title", "Body")
+        self.assertTrue(timeouts_seen and all(t == 4 for t in timeouts_seen))
 
 
 if __name__ == "__main__":

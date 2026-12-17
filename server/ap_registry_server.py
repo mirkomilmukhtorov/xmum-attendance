@@ -377,6 +377,21 @@ class RoomAPStore:
                 """,
                 (norm_bssid,),
             ).fetchall()
+            if not rows and norm_bssid:
+                parts = norm_bssid.split(":")
+                base_octet = int(parts[5], 16) & 0xE0
+                prefix = ":".join(parts[:5])
+                lo = f"{prefix}:{base_octet:02x}"
+                hi = f"{prefix}:{(base_octet | 0x1F):02x}"
+                rows = self._conn.execute(
+                    """
+                    SELECT room_name, bssid, ssid, band, max_signal_pct, seen_count, first_seen_at, last_seen_at
+                    FROM room_aps
+                    WHERE bssid >= ? AND bssid <= ?
+                    ORDER BY seen_count DESC, last_seen_at DESC
+                    """,
+                    (lo, hi),
+                ).fetchall()
         return {"bssid": norm_bssid, "matches": [self._row_to_ap(r) for r in rows]}
 
 

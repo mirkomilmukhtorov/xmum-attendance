@@ -9,13 +9,13 @@
       color-scheme: light dark;
       --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", system-ui, sans-serif;
       --font-body: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
-      --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
 
       /* Apple-Craft light grounds + XMUM Forest Emerald primary action */
       --ground: #f5f5f7;
       --surface: #ffffff;
       --surface-alt: #f7f7fa;
       --platter: #ececf0;
+      --seg-thumb: #ffffff;
       --hairline: rgba(0, 0, 0, 0.08);
       --divider: rgba(0, 0, 0, 0.065);
       --input-border: #8e8e93;
@@ -64,6 +64,11 @@
       --stat-mark: rgba(29, 29, 31, 0.36);
       --scroll-thumb: rgba(0, 0, 0, 0.18);
       --ghost-hover: rgba(0, 0, 0, 0.045);
+      --selection-bg: #d1f0e1;
+      --selection-fg: #083823;
+      --modal-scrim-bg: rgba(29, 29, 31, 0.28);
+      --toast-bg: rgba(29, 29, 31, 0.90);
+      --toast-shadow: none;
 
       /* Apple verified cubic curves (mirrors TezDori motion-tokens.ts) */
       --ease-apple-out: cubic-bezier(0.33, 1, 0.68, 1);
@@ -95,6 +100,7 @@
         --surface: #1c1c1e;
         --surface-alt: #2c2c2e;
         --platter: #2c2c2e;
+        --seg-thumb: #3a3a3c;
         --hairline: rgba(255, 255, 255, 0.12);
         --divider: rgba(255, 255, 255, 0.09);
         --input-border: #636366;
@@ -143,6 +149,11 @@
         --stat-mark: rgba(245, 245, 247, 0.44);
         --scroll-thumb: rgba(255, 255, 255, 0.22);
         --ghost-hover: rgba(255, 255, 255, 0.08);
+        --selection-bg: #14532d;
+        --selection-fg: #ecfdf5;
+        --modal-scrim-bg: rgba(0, 0, 0, 0.56);
+        --toast-bg: rgba(44, 44, 46, 0.96);
+        --toast-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12), 0 8px 20px -6px rgba(0, 0, 0, 0.6);
 
         --shadow-card:
           0 0 0 1px rgba(255, 255, 255, 0.10),
@@ -184,8 +195,8 @@
     }
 
     ::selection {
-      background: #d1f0e1;
-      color: #083823;
+      background: var(--selection-bg);
+      color: var(--selection-fg);
     }
 
     :focus-visible {
@@ -646,11 +657,6 @@
       padding: 0 10px;
     }
 
-    .update-actions[hidden],
-    .update-metric[hidden] {
-      display: none;
-    }
-
     .update-metric {
       animation: updMetricIn 200ms var(--ease-apple-out) both;
     }
@@ -941,8 +947,6 @@
       --tab-idx: 1;
     }
 
-    .seg-control[hidden] { display: none; }
-
     .seg-thumb {
       position: absolute;
       top: 3.5px;
@@ -950,7 +954,7 @@
       width: calc((100% - 7px) / 4);
       height: calc(100% - 7px);
       border-radius: 999px;
-      background: var(--surface);
+      background: var(--seg-thumb);
       box-shadow: var(--shadow-thumb);
       transform: translate3d(calc(var(--tab-idx) * 100%), 0, 0);
       transition: transform 300ms var(--ease-apple-out), opacity 180ms var(--ease-apple-out);
@@ -1937,8 +1941,6 @@
       flex-shrink: 0;
     }
 
-    .controls-row[hidden] { display: none; }
-
     .switch-wrap {
       display: inline-flex;
       align-items: center;
@@ -2002,8 +2004,6 @@
       flex-shrink: 0;
     }
 
-    .footer-bar[hidden] { display: none; }
-
     .footer-spacer { flex: 1; }
 
     /* Confirmation sheet modal */
@@ -2014,7 +2014,7 @@
       display: grid;
       place-items: center;
       padding: 20px;
-      background: rgba(29, 29, 31, 0.28);
+      background: var(--modal-scrim-bg);
       backdrop-filter: blur(6px);
       -webkit-backdrop-filter: blur(6px);
       opacity: 0;
@@ -2083,7 +2083,8 @@
       z-index: 50;
       padding: 7px 14px;
       border-radius: 999px;
-      background: rgba(29, 29, 31, 0.90);
+      background: var(--toast-bg);
+      box-shadow: var(--toast-shadow);
       color: #ffffff;
       font-size: 12px;
       font-weight: 600;
@@ -2096,22 +2097,6 @@
     .copy-toast.show {
       opacity: 1;
       transform: translate(-50%, 0) scale(1);
-    }
-
-    @media (prefers-color-scheme: dark) {
-      ::selection {
-        background: #14532d;
-        color: #ecfdf5;
-      }
-
-      .modal-scrim {
-        background: rgba(0, 0, 0, 0.56);
-      }
-
-      .copy-toast {
-        background: rgba(44, 44, 46, 0.96);
-        box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12), 0 8px 20px -6px rgba(0, 0, 0, 0.6);
-      }
     }
 
     @media (pointer: coarse) {
@@ -2161,7 +2146,7 @@
         </div>
         <div class="brand-text">
           <h1 class="brand-title">XMUM Attendance</h1>
-          <p class="brand-meta" id="brand-meta">v1.9.18</p>
+          <p class="brand-meta" id="brand-meta">v1.9.19</p>
         </div>
       </div>
       <div class="wifi-chip" id="wifi-chip" data-state="checking" role="status" aria-live="polite">
@@ -3277,7 +3262,7 @@
           const isOk = v.kind === "signed_in" || v.kind === "already_signed_in";
           const c = v.course || {};
           const statusTxt = isOk ? "" : (v.headline != null ? v.headline : "No open attendance");
-          const statusTone = statusTxt === "All signed in" ? "success" : (v.offline ? "warn" : "neutral");
+          const statusTone = statusTxt === "All signed in" ? "success" : (v.offline || /\bopen$/i.test(statusTxt) ? "warn" : "neutral");
           let body = `<div class="${stageCls}">`;
           body += renderDateStrip(v.dateLabel || v.dateIso || "", statusTxt, statusTone, v.weekLabel || "", v.holiday || "");
           if (isOk) {

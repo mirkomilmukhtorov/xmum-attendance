@@ -12,6 +12,8 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from ._platform import app_data_path, clean_relaunch_env as _clean_relaunch_env, run_cmd
+
 MAC_LAUNCH_AGENT_LABEL = "com.xmum.attendance.watch"
 WIN_RUN_REG_NAME = "XMUM-Attendance-Watch"
 WIN_TASK_NAME = "XMUM-Attendance-Wake"
@@ -19,11 +21,7 @@ _WIN_RUN_SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
 def default_pid_path(platform: Optional[str] = None) -> Path:
-    plat = platform or sys.platform
-    if plat == "win32":
-        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
-        return Path(base) / "XMUM-Attendance" / "watch.pid"
-    return Path.home() / ".xmum-attendance-watch.pid"
+    return app_data_path("watch.pid", ".xmum-attendance-watch.pid", platform=platform)
 
 
 def default_launch_agent_path() -> Path:
@@ -31,11 +29,7 @@ def default_launch_agent_path() -> Path:
 
 
 def default_watch_log_path(platform: Optional[str] = None) -> Path:
-    plat = platform or sys.platform
-    if plat == "win32":
-        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
-        return Path(base) / "XMUM-Attendance" / "watch.log"
-    return Path.home() / "Library" / "Logs" / "xmum-attendance-watch.log"
+    return app_data_path("watch.log", "Library/Logs/xmum-attendance-watch.log", platform=platform)
 
 
 def build_watch_command(
@@ -108,17 +102,6 @@ def build_macos_plist(
     )
 
 
-def _clean_relaunch_env() -> Dict[str, str]:
-    """Strip PyInstaller bootstrap vars so child EXEs extract cleanly after parent exits."""
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith("_PYI_") and not k.startswith("_MEIPASS")
-    }
-    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
-    return env
-
-
 def _is_pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
@@ -186,11 +169,7 @@ def release_watch_lock(pid_path: Optional[Path] = None, *, platform: Optional[st
 
 
 def _default_run(cmd: List[str]) -> tuple[int, str, str]:
-    kwargs: Dict[str, Any] = {"capture_output": True, "text": True, "timeout": 10}
-    if sys.platform == "win32" and hasattr(subprocess, "CREATE_NO_WINDOW"):
-        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-    proc = subprocess.run(cmd, **kwargs)
-    return int(proc.returncode), proc.stdout or "", proc.stderr or ""
+    return run_cmd(cmd, timeout=10)
 
 
 def is_background_watch_installed(

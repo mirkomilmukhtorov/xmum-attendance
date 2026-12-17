@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from . import __version__
+from ._platform import is_campus_ssid, resource_path as _resource_path
 from .background import (
     acquire_watch_lock,
     disable_background_watch,
@@ -24,6 +25,7 @@ from .background import (
 from .client import (
     AuthError,
     PortalError,
+    classify_class_badge,
     fetch_classes_for_date,
     get_kl_now,
     get_status_code,
@@ -32,6 +34,7 @@ from .client import (
     is_signed_in,
     offset_date_iso,
     run_attendance_checkin,
+    select_hud_target_room,
     select_open_classes,
 )
 from .credentials import (
@@ -108,14 +111,7 @@ PALETTE = {
     "NEUTRAL_BG": "#F2F2F5",
     "NEUTRAL_FG": "#5A5A5F",
     "HERO_BG": "#F5F5F7",
-    "HERO_ACCENT": "#E5E5EA",
-    "HERO_SUB": "#6E6E73",
 }
-
-
-def _resource_path(rel: str) -> Path:
-    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
-    return base / rel
 
 
 def _safe_print(msg: str, err: bool = False) -> None:
@@ -615,6 +611,8 @@ def _run_checkin_with_ap_refresh(
                 re_out, re_wifi = _attempt_forget_and_reauth(
                     f"Wi-Fi may be signed in as another student — forgetting Wi-Fi & signing in as {clean_user}..."
                 )
+                if is_cancelled and is_cancelled():
+                    return None, re_wifi
                 if re_out is not None:
                     return re_out, re_wifi
                 if re_wifi.get("error"):
@@ -907,6 +905,8 @@ def _run_checkin_with_ap_refresh(
             re_out, re_wifi = _attempt_forget_and_reauth(
                 f"Sign-in failed on campus Wi-Fi — forgetting Wi-Fi & signing in as {clean_user}..."
             )
+            if is_cancelled and is_cancelled():
+                return None, re_wifi
             if re_out is not None:
                 outcome = re_out
                 fail_msg = str(outcome.get("message") or "")
@@ -925,72 +925,6 @@ def _run_checkin_with_ap_refresh(
         return outcome, wifi
 
     raise AssertionError("unreachable")
-
-
-def _prepare_campus_connection(
-    username: str,
-    password: str,
-    *,
-    do_refresh: bool,
-    sync_on: bool,
-    session: Optional[Dict[str, Any]] = None,
-    semester_id: Optional[str] = None,
-    on_detail: Optional[Callable[[str], None]] = None,
-    on_status: Optional[Callable[[str], None]] = None,
-) -> tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
-    """Ensure campus Wi-Fi, skipping the Wi-Fi drop if already on the right classroom AP."""
-    wifi = _call_ensure_campus_wifi(
-        force_refresh=False,
-        wifi_username=username,
-        wifi_password=password,
-    )
-    prefetched: Optional[Dict[str, Any]] = None
-
-    if wifi.get("already_on_campus") and do_refresh:
-        if on_detail:
-            on_detail("Connected to campus network — checking classroom AP...")
-        try:
-            prefetched = _checkin_with_retry(
-                attempts=2,
-                username=username,
-                password=password,
-                status_only=True,
-                session=session,
-                semester_id=semester_id,
-            )
-            skip, reason = should_skip_wifi_refresh(
-                prefetched.get("classes") or [],
-                sync_enabled=sync_on,
-                check_ap_fn=check_room_ap_match,
-            )
-            if skip:
-                if on_detail and reason:
-                    on_detail(reason)
-                return wifi, prefetched
-        except AuthError:
-            raise
-        except Exception:
-            prefetched = None
-
-    if do_refresh or not wifi.get("already_on_campus"):
-        if do_refresh and on_status:
-            on_status("Refreshing campus Wi-Fi AP...")
-        wifi = _call_ensure_campus_wifi(
-            force_refresh=do_refresh,
-            wifi_username=username,
-            wifi_password=password,
-        )
-        if on_detail:
-            if wifi.get("switched") and wifi.get("on_campus"):
-                verb = "Refreshed Wi-Fi AP on" if wifi.get("refreshed") else "Switched Wi-Fi to"
-                on_detail(f"{verb} {wifi.get('ssid')}")
-            elif not wifi.get("skipped") and not wifi.get("on_campus"):
-                on_detail("Campus Wi-Fi still connecting — checking portal...")
-        return wifi, None
-
-    if on_detail and wifi.get("already_on_campus"):
-        on_detail("Connected to campus network")
-    return wifi, None
 
 
 def run_cli(args: argparse.Namespace) -> int:
@@ -1165,7 +1099,7 @@ def _ui_font() -> str:
     return "DejaVu Sans"
 
 
-def _style_macos_titlebar(root: Any, r: int, g: int, b: int) -> None:
+def _style_macos_titlebar(r: int, g: int, b: int) -> None:
     """Merge content behind macOS traffic lights (FullSizeContentView) and tint titlebar."""
     if sys.platform != "darwin":
         return
@@ -1276,7 +1210,7 @@ def run_gui(args: argparse.Namespace) -> int:
     root.geometry(f"{win_w}x{win_h}+{(sw - win_w) // 2}+{(sh - win_h) // 2}")
 
     def apply_native_chrome() -> None:
-        _style_macos_titlebar(root, 0xF5, 0xF5, 0xF7)
+        _style_macos_titlebar(0xF5, 0xF5, 0xF7)
         _style_windows_titlebar(root, 0xF5, 0xF5, 0xF7)
 
     for delay_ms in (40, 180, 500):
@@ -1457,12 +1391,6 @@ def run_gui(args: argparse.Namespace) -> int:
 
         def set_text(self, text: str) -> None:
             self._text = text
-            self._redraw()
-
-        def set_variant(self, variant: str) -> None:
-            self._variant = variant
-            weight = "bold" if variant in ("primary", "segment_active") else "normal"
-            self._font = (self._font[0], self._font[1], weight)
             self._redraw()
 
         def set_disabled(self, disabled: bool) -> None:
@@ -2000,7 +1928,6 @@ def run_gui(args: argparse.Namespace) -> int:
     schedule_cache: Dict[str, Dict[str, Any]] = {}
     last_today_result: Dict[str, Any] = {}
     active_progress: List[SmoothProgressBar] = []
-    bg_watch_cleaned: List[bool] = [False]
     active_req_id: List[int] = [0]
     auth_error_user_ref: List[str] = [""]
     tray_ref: List[Optional[MacStatusTray]] = [None]
@@ -2018,13 +1945,6 @@ def run_gui(args: argparse.Namespace) -> int:
         root.lift()
         root.attributes("-topmost", True)
         root.after(200, lambda: root.attributes("-topmost", False) if root.winfo_exists() else None)
-
-    def cleanup_legacy_background_watch_once() -> None:
-        if bg_watch_cleaned[0]:
-            return
-        bg_watch_cleaned[0] = True
-        if is_background_watch_installed():
-            threading.Thread(target=disable_background_watch, daemon=True).start()
 
     def on_quit() -> None:
         hud_closed[0] = True
@@ -2045,8 +1965,7 @@ def run_gui(args: argparse.Namespace) -> int:
         if hud_closed[0] or not root.winfo_exists():
             return
         ssid = str(info.get("ssid") or "").strip()
-        low = ssid.lower()
-        on_campus = low in ("student", "student-5g") or low.startswith("student-") or low.startswith("student ")
+        on_campus = is_campus_ssid(ssid)
         bssid = str(info.get("bssid") or "").strip().lower()
         ap_tail = f" · {room_now}" if room_now else (f" · {bssid[-8:]}" if bssid and not info.get("redacted") else "")
         if on_campus:
@@ -2078,8 +1997,7 @@ def run_gui(args: argparse.Namespace) -> int:
             room_now = ""
             try:
                 info = get_current_wifi_info() or {}
-                ssid = str(info.get("ssid") or "").strip().lower()
-                on_campus = ssid in ("student", "student-5g") or ssid.startswith("student-") or ssid.startswith("student ")
+                on_campus = is_campus_ssid(info.get("ssid"))
                 bssid = str(info.get("bssid") or "").strip().lower()
                 if bssid and on_campus:
                     room_now = find_room_for_bssid(bssid, remote=remote_ap)
@@ -2107,18 +2025,7 @@ def run_gui(args: argparse.Namespace) -> int:
             cached = schedule_cache.get(today_iso)
             if isinstance(cached, dict):
                 classes = list(cached.get("classes") or [])
-        for cls in select_open_classes(classes):
-            if cls.get("roomName"):
-                return str(cls["roomName"]).strip()
-        _, now_hhmm, _, _ = get_kl_now()
-        for cls in classes:
-            end_t = str(cls.get("endClassTime") or "")
-            if end_t and end_t >= now_hhmm and cls.get("roomName"):
-                return str(cls["roomName"]).strip()
-        for cls in classes:
-            if cls.get("roomName"):
-                return str(cls["roomName"]).strip()
-        return ""
+        return select_hud_target_room(classes)
 
     def _apply_hud_snapshot(snap: Dict[str, Any]) -> None:
         if hud_closed[0] or not hud_widgets or not root.winfo_exists():
@@ -2252,19 +2159,17 @@ def run_gui(args: argparse.Namespace) -> int:
             btn.pack(side="left", expand=True, fill="x", padx=(0 if idx == 0 else sc(4), 0))
 
     def _class_badge_for_day(c: Dict[str, Any], day_key: str) -> tuple[str, str, str]:
-        if is_signed_in(c):
-            return "Signed In", C["SUCCESS_BG"], C["SUCCESS_FG"]
-        if day_key == "today" and is_open_for_student(c):
-            return "OPEN", C["WARN_BG"], C["WARN_FG"]
-        if get_status_code(c) == "2":
-            return "N/A", C["NEUTRAL_BG"], C["NEUTRAL_FG"]
-        if day_key == "tomorrow":
-            return "Upcoming", C["INFO_BG"], C["INFO_FG"]
-        if day_key == "yesterday":
-            return ("Absent", C["DANGER_BG"], C["DANGER_FG"]) if c.get("settingId") else ("Past", C["NEUTRAL_BG"], C["NEUTRAL_FG"])
-        if is_class_ended(c):
-            return ("Absent", C["DANGER_BG"], C["DANGER_FG"]) if c.get("settingId") else ("Ended", C["NEUTRAL_BG"], C["NEUTRAL_FG"])
-        return "Not Open", C["NEUTRAL_BG"], C["NEUTRAL_FG"]
+        offset = -1 if day_key == "yesterday" else (1 if day_key == "tomorrow" else 0)
+        label, tone, _ = classify_class_badge(c, offset)
+        tone_map = {
+            "success": (C["SUCCESS_BG"], C["SUCCESS_FG"]),
+            "warn": (C["WARN_BG"], C["WARN_FG"]),
+            "danger": (C["DANGER_BG"], C["DANGER_FG"]),
+            "info": (C["INFO_BG"], C["INFO_FG"]),
+            "neutral": (C["NEUTRAL_BG"], C["NEUTRAL_FG"]),
+        }
+        bg, fg = tone_map.get(tone, (C["NEUTRAL_BG"], C["NEUTRAL_FG"]))
+        return ("OPEN" if label == "Open" else label), bg, fg
 
     def render_classes_list(classes: List[Dict[str, Any]], *, day_key: str = "today", max_rows: int = 4) -> None:
         if not classes:
@@ -2330,7 +2235,7 @@ def run_gui(args: argparse.Namespace) -> int:
                 return
             if current_screen[0] in ("loading", "login") or auth_error_user_ref[0]:
                 return
-            _safe_after(lambda c=newly_opened[0], a=all_classes: (restore_window(), show_open_alert(c, a)))
+            _safe_after(lambda c=newly_opened[0]: (restore_window(), show_open_alert(c)))
 
         w = AttendanceWatcher(u, p, on_open_classes=on_open, notify_fn=send_notification)
         watcher_ref[0] = w
@@ -2575,39 +2480,43 @@ def run_gui(args: argparse.Namespace) -> int:
                     session=session_ref[0],
                     semester_id=sem_ref[0],
                 )
-                if req_id != active_req_id[0]:
-                    return
-                session_ref[0] = res.get("session")
-                sem_ref[0] = res.get("semester_id")
-                schedule_cache[target_iso] = res
-                if day_key == "today":
-                    same_day = (
-                        bool(last_today_result)
-                        and last_today_result.get("fetched_day", last_today_result.get("date_iso")) == today_iso
-                    )
-                    if same_day:
-                        last_today_result["classes"] = res["classes"]
-                    else:
-                        last_today_result.clear()
-                        last_today_result.update({
-                            "kind": "none_open",
-                            "headline": f"Today's Classes ({target_iso})",
-                            "date_iso": target_iso,
-                            "fetched_day": today_iso,
-                            "classes": res["classes"],
-                            "username": username,
-                        })
-                _safe_after(lambda r_id=req_id: (
+                def _apply_day(r_id: int = req_id, payload: Dict[str, Any] = res) -> None:
+                    if r_id != active_req_id[0]:
+                        return
+                    session_ref[0] = payload.get("session")
+                    sem_ref[0] = payload.get("semester_id")
+                    schedule_cache[target_iso] = payload
+                    if day_key == "today":
+                        open_now = select_open_classes(payload["classes"])
+                        same_day = (
+                            bool(last_today_result)
+                            and last_today_result.get("fetched_day", last_today_result.get("date_iso")) == today_iso
+                        )
+                        if same_day:
+                            last_today_result["classes"] = payload["classes"]
+                            if last_today_result.get("kind") == "none_open" and open_now:
+                                last_today_result["headline"] = f"{len(open_now)} Attendance Open"
+                        else:
+                            last_today_result.clear()
+                            last_today_result.update({
+                                "kind": "none_open",
+                                "headline": f"{len(open_now)} Attendance Open" if open_now else f"Today's Classes ({target_iso})",
+                                "date_iso": target_iso,
+                                "fetched_day": today_iso,
+                                "classes": payload["classes"],
+                                "username": username,
+                            })
                     show_schedule_date(day_key, force_refresh=False)
-                    if r_id == active_req_id[0] else None
-                ))
+
+                _safe_after(_apply_day)
             except AuthError as exc:
-                if req_id == active_req_id[0]:
+                def _apply_auth_err(r_id: int = req_id, ex: AuthError = exc, u: str = username) -> None:
+                    if r_id != active_req_id[0]:
+                        return
                     session_ref[0] = None
-                _safe_after(lambda r_id=req_id, ex=exc, u=username: (
                     show_auth_error(ex, u)
-                    if r_id == active_req_id[0] else None
-                ))
+
+                _safe_after(_apply_auth_err)
             except Exception as exc:
                 _safe_after(lambda r_id=req_id, e=str(exc): (
                     show_error_card("Schedule Error", e)
@@ -2735,7 +2644,7 @@ def run_gui(args: argparse.Namespace) -> int:
         else:
             start_watcher_if_enabled()
 
-    def show_open_alert(course: Dict[str, Any], all_classes: Optional[List[Dict[str, Any]]] = None) -> None:
+    def show_open_alert(course: Dict[str, Any]) -> None:
         current_screen[0] = "open_alert"
         clear_content()
         render_day_tabs("today")
@@ -2879,93 +2788,91 @@ def run_gui(args: argparse.Namespace) -> int:
                 )
                 if outcome is None or req_id != active_req_id[0]:
                     return
-                session_ref[0] = outcome.get("session")
-                sem_ref[0] = outcome.get("semester_id")
-                date_iso = outcome.get("date_iso") or get_kl_now()[0]
-                classes = outcome.get("classes") or []
-                schedule_cache[date_iso] = {
-                    "date_iso": date_iso,
-                    "classes": classes,
-                    "semester_id": sem_ref[0],
-                    "session": session_ref[0],
-                }
 
-                st = outcome["status"]
-                fetched_day = get_kl_now()[0]
-                if st == "signed_in":
-                    first = outcome["results"][0]
-                    last_today_result.clear()
-                    last_today_result.update({
-                        "kind": "signed_in",
-                        "headline": "Attendance Confirmed!",
-                        "course": first,
-                        "classes": classes,
+                def _apply_outcome(r_id: int = req_id, out: Dict[str, Any] = outcome) -> None:
+                    if r_id != active_req_id[0]:
+                        return
+                    session_ref[0] = out.get("session")
+                    sem_ref[0] = out.get("semester_id")
+                    date_iso = out.get("date_iso") or get_kl_now()[0]
+                    classes = out.get("classes") or []
+                    schedule_cache[date_iso] = {
                         "date_iso": date_iso,
-                        "fetched_day": fetched_day,
-                        "username": username,
-                    })
-                    root.after(0, lambda r_id=req_id, f=first: (
-                        (render_today_outcome(last_today_result), launch_ap_report(f), start_watcher_if_enabled())
-                        if r_id == active_req_id[0] and root.winfo_exists() else None
-                    ))
-                elif st == "already_signed_in":
-                    c = outcome["course"]
-                    last_today_result.clear()
-                    last_today_result.update({
-                        "kind": "already_signed_in",
-                        "headline": "Already Signed In",
-                        "course": c,
                         "classes": classes,
-                        "date_iso": date_iso,
-                        "fetched_day": fetched_day,
-                        "username": username,
-                    })
-                    root.after(0, lambda r_id=req_id, course_obj=c: (
-                        (render_today_outcome(last_today_result), launch_ap_report(course_obj), start_watcher_if_enabled())
-                        if r_id == active_req_id[0] and root.winfo_exists() else None
-                    ))
-                elif st == "none_open":
-                    last_today_result.clear()
-                    last_today_result.update({
-                        "kind": "none_open",
-                        "headline": "No Open Attendance Right Now",
-                        "classes": classes,
-                        "date_iso": date_iso,
-                        "fetched_day": fetched_day,
-                        "username": username,
-                    })
-                    root.after(0, lambda r_id=req_id: (
-                        (render_today_outcome(last_today_result), start_watcher_if_enabled())
-                        if r_id == active_req_id[0] and root.winfo_exists() else None
-                    ))
-                elif st == "status_only":
-                    last_today_result.clear()
-                    last_today_result.update({
-                        "kind": "status_only",
-                        "headline": "Today's Classes",
-                        "classes": classes,
-                        "date_iso": date_iso,
-                        "fetched_day": fetched_day,
-                        "username": username,
-                    })
-                    root.after(0, lambda r_id=req_id: (
-                        (render_today_outcome(last_today_result), start_watcher_if_enabled())
-                        if r_id == active_req_id[0] and root.winfo_exists() else None
-                    ))
-                else:
-                    msg = outcome.get("message") or "Ensure you are connected to Student / Student-5G Wi-Fi in class."
-                    needs_pin = _is_pin_error(msg)
-                    root.after(0, lambda r_id=req_id, m=msg, p=needs_pin, sid=target_setting_id: (
-                        show_error_card("Sign-In Failed", m, ask_pin=p, target_setting_id=sid)
-                        if r_id == active_req_id[0] and root.winfo_exists() else None
-                    ))
+                        "semester_id": sem_ref[0],
+                        "session": session_ref[0],
+                    }
+                    st = out["status"]
+                    fetched_day = get_kl_now()[0]
+                    if st == "signed_in":
+                        first = out["results"][0]
+                        last_today_result.clear()
+                        last_today_result.update({
+                            "kind": "signed_in",
+                            "headline": "Attendance Confirmed!",
+                            "course": first,
+                            "classes": classes,
+                            "date_iso": date_iso,
+                            "fetched_day": fetched_day,
+                            "username": username,
+                        })
+                        render_today_outcome(last_today_result)
+                        launch_ap_report(first)
+                        start_watcher_if_enabled()
+                    elif st == "already_signed_in":
+                        c = out["course"]
+                        last_today_result.clear()
+                        last_today_result.update({
+                            "kind": "already_signed_in",
+                            "headline": "Already Signed In",
+                            "course": c,
+                            "classes": classes,
+                            "date_iso": date_iso,
+                            "fetched_day": fetched_day,
+                            "username": username,
+                        })
+                        render_today_outcome(last_today_result)
+                        launch_ap_report(c)
+                        start_watcher_if_enabled()
+                    elif st == "none_open":
+                        open_now = select_open_classes(classes)
+                        last_today_result.clear()
+                        last_today_result.update({
+                            "kind": "none_open",
+                            "headline": f"{len(open_now)} Attendance Open" if open_now else "No Open Attendance Right Now",
+                            "classes": classes,
+                            "date_iso": date_iso,
+                            "fetched_day": fetched_day,
+                            "username": username,
+                        })
+                        render_today_outcome(last_today_result)
+                        start_watcher_if_enabled()
+                    elif st == "status_only":
+                        last_today_result.clear()
+                        last_today_result.update({
+                            "kind": "status_only",
+                            "headline": "Today's Classes",
+                            "classes": classes,
+                            "date_iso": date_iso,
+                            "fetched_day": fetched_day,
+                            "username": username,
+                        })
+                        render_today_outcome(last_today_result)
+                        start_watcher_if_enabled()
+                    else:
+                        msg = out.get("message") or "Ensure you are connected to Student / Student-5G Wi-Fi in class."
+                        needs_pin = _is_pin_error(msg)
+                        show_error_card("Sign-In Failed", msg, ask_pin=needs_pin, target_setting_id=target_setting_id)
+
+                _safe_after(_apply_outcome)
             except AuthError as exc:
-                if req_id == active_req_id[0]:
+                def _apply_status_auth(r_id: int = req_id, ex: AuthError = exc, u: str = username) -> None:
+                    if r_id != active_req_id[0]:
+                        return
                     session_ref[0] = None
-                _safe_after(lambda r_id=req_id, ex=exc, u=username: (
                     show_auth_error(ex, u)
-                    if r_id == active_req_id[0] else None
-                ))
+
+                _safe_after(_apply_status_auth)
             except Exception as exc:
                 if req_id == active_req_id[0]:
                     session_ref[0] = None

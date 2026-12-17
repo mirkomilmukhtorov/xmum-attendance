@@ -5,7 +5,6 @@ import ctypes
 import itertools
 import queue
 import sys
-from pathlib import Path
 from typing import Any, Callable, List, Optional
 
 from .desktop_bridge import DesktopBridgeServer, DesktopController, _resource_path
@@ -393,98 +392,98 @@ def run_macos_webview(args: Any) -> int:
     msg_obj(main_menu, sel(b"addItem:"), edit_menu_item)
     msg_obj(nsapp, sel(b"setMainMenu:"), main_menu)
 
-    # Native macOS menu bar tray icon (NSStatusItem)
     try:
-        sb = msg_void(cls(b"NSStatusBar"), sel(b"systemStatusBar"))
-        si = msg_dbl(sb, sel(b"statusItemWithLength:"), -1.0)
-        msg_void(si, sel(b"retain"))
-        status_bar_ref[0] = sb
-        status_item_ref[0] = si
+        # Native macOS menu bar tray icon (NSStatusItem)
+        try:
+            sb = msg_void(cls(b"NSStatusBar"), sel(b"systemStatusBar"))
+            si = msg_dbl(sb, sel(b"statusItemWithLength:"), -1.0)
+            msg_void(si, sel(b"retain"))
+            status_bar_ref[0] = sb
+            status_item_ref[0] = si
 
-        tray_menu = msg_void(msg_void(cls(b"NSMenu"), sel(b"alloc")), sel(b"init"))
-        msg_bool(tray_menu, sel(b"setAutoenablesItems:"), False)
-        refs.append(tray_menu)
+            tray_menu = msg_void(msg_void(cls(b"NSMenu"), sel(b"alloc")), sel(b"init"))
+            msg_bool(tray_menu, sel(b"setAutoenablesItems:"), False)
+            refs.append(tray_menu)
 
-        status_mi = make_menu_item("XMUM Attendance", None, "")
-        msg_bool(status_mi, sel(b"setEnabled:"), False)
-        menu_status_ref[0] = status_mi
-        msg_obj(tray_menu, sel(b"addItem:"), status_mi)
-        msg_obj(tray_menu, sel(b"addItem:"), msg_void(cls(b"NSMenuItem"), sel(b"separatorItem")))
-        msg_obj(tray_menu, sel(b"addItem:"), make_menu_item("Open Attendance", b"onTrayOpen:", "", target=delegate))
-        msg_obj(tray_menu, sel(b"addItem:"), make_menu_item("Check In Now", b"onTrayCheckIn:", "", target=delegate))
-        msg_obj(tray_menu, sel(b"addItem:"), make_menu_item("Open Portal", b"onTrayPortal:", "", target=delegate))
-        msg_obj(tray_menu, sel(b"addItem:"), msg_void(cls(b"NSMenuItem"), sel(b"separatorItem")))
-        msg_obj(tray_menu, sel(b"addItem:"), make_menu_item("Quit", b"onTrayQuit:", "", target=delegate))
-        msg_obj(si, sel(b"setMenu:"), tray_menu)
-        apply_tray_status_main("XMUM Attendance", "checkmark.circle")
-    except Exception:
-        pass
+            status_mi = make_menu_item("XMUM Attendance", None, "")
+            msg_bool(status_mi, sel(b"setEnabled:"), False)
+            menu_status_ref[0] = status_mi
+            msg_obj(tray_menu, sel(b"addItem:"), status_mi)
+            msg_obj(tray_menu, sel(b"addItem:"), msg_void(cls(b"NSMenuItem"), sel(b"separatorItem")))
+            msg_obj(tray_menu, sel(b"addItem:"), make_menu_item("Open Attendance", b"onTrayOpen:", "", target=delegate))
+            msg_obj(tray_menu, sel(b"addItem:"), make_menu_item("Check In Now", b"onTrayCheckIn:", "", target=delegate))
+            msg_obj(tray_menu, sel(b"addItem:"), make_menu_item("Open Portal", b"onTrayPortal:", "", target=delegate))
+            msg_obj(tray_menu, sel(b"addItem:"), msg_void(cls(b"NSMenuItem"), sel(b"separatorItem")))
+            msg_obj(tray_menu, sel(b"addItem:"), make_menu_item("Quit", b"onTrayQuit:", "", target=delegate))
+            msg_obj(si, sel(b"setMenu:"), tray_menu)
+            apply_tray_status_main("XMUM Attendance", "checkmark.circle")
+        except Exception:
+            pass
 
-    # Start local bridge & controller
-    from .room_ap import request_macos_location_access
+        # Start local bridge & controller
+        from .room_ap import request_macos_location_access
 
-    controller = DesktopController(
-        args,
-        on_tray_status=lambda t, s: dispatch_main(lambda txt=t, sym=s: apply_tray_status_main(txt, sym)),
-        on_restore_window=lambda: dispatch_main(restore_window_main),
-        on_quit=lambda: dispatch_main(stop_runloop),
-        on_request_location=lambda: dispatch_main(request_macos_location_access),
-    )
-    controller_ref[0] = controller
-    bridge = DesktopBridgeServer(controller)
-    bridge_ref[0] = bridge
-    url_str = bridge.start()
+        controller = DesktopController(
+            args,
+            on_tray_status=lambda t, s: dispatch_main(lambda txt=t, sym=s: apply_tray_status_main(txt, sym)),
+            on_restore_window=lambda: dispatch_main(restore_window_main),
+            on_quit=lambda: dispatch_main(stop_runloop),
+            on_request_location=lambda: dispatch_main(request_macos_location_access),
+        )
+        controller_ref[0] = controller
+        bridge = DesktopBridgeServer(controller)
+        bridge_ref[0] = bridge
+        url_str = bridge.start()
 
-    # Window geometry (compact native utility sheet)
-    win_w = 500.0
-    win_h = 560.0 + (58.0 if controller.hud_enabled else 0.0)
-    rect = _NSRect(_NSPoint(0.0, 0.0), _NSSize(win_w, win_h))
+        # Window geometry (compact native utility sheet)
+        win_w = 500.0
+        win_h = 560.0 + (58.0 if controller.hud_enabled else 0.0)
+        rect = _NSRect(_NSPoint(0.0, 0.0), _NSSize(win_w, win_h))
 
-    # Seamless Apple FullSizeContentView window tinted #F5F5F7
-    style_mask = 1 | 2 | 4 | (1 << 15)  # Titled | Closable | Miniaturizable | FullSizeContentView
-    win = msg_win_init(
-        msg_void(cls(b"NSWindow"), sel(b"alloc")),
-        sel(b"initWithContentRect:styleMask:backing:defer:"),
-        rect,
-        style_mask,
-        2,  # NSBackingStoreBuffered
-        False,
-    )
-    refs.append(win)
-    window_ref[0] = win
+        # Seamless Apple FullSizeContentView window tinted #F5F5F7
+        style_mask = 1 | 2 | 4 | (1 << 15)  # Titled | Closable | Miniaturizable | FullSizeContentView
+        win = msg_win_init(
+            msg_void(cls(b"NSWindow"), sel(b"alloc")),
+            sel(b"initWithContentRect:styleMask:backing:defer:"),
+            rect,
+            style_mask,
+            2,  # NSBackingStoreBuffered
+            False,
+        )
+        refs.append(win)
+        window_ref[0] = win
 
-    msg_obj(win, sel(b"setTitle:"), nsstr("XMUM Attendance"))
-    msg_bool(win, sel(b"setTitlebarAppearsTransparent:"), True)
-    msg_long(win, sel(b"setTitleVisibility:"), 1)  # NSWindowTitleHidden
-    apply_window_appearance_bg(win)
-    msg_bool(win, sel(b"setReleasedWhenClosed:"), False)
-    msg_obj(win, sel(b"setDelegate:"), delegate)
-    msg_none(win, sel(b"center"))
+        msg_obj(win, sel(b"setTitle:"), nsstr("XMUM Attendance"))
+        msg_bool(win, sel(b"setTitlebarAppearsTransparent:"), True)
+        msg_long(win, sel(b"setTitleVisibility:"), 1)  # NSWindowTitleHidden
+        apply_window_appearance_bg(win)
+        msg_bool(win, sel(b"setReleasedWhenClosed:"), False)
+        msg_obj(win, sel(b"setDelegate:"), delegate)
+        msg_none(win, sel(b"center"))
 
-    # WKWebView setup with script message bridge for native header drag
-    wk_cfg = msg_void(msg_void(cls(b"WKWebViewConfiguration"), sel(b"alloc")), sel(b"init"))
-    refs.append(wk_cfg)
-    ucc = msg_void(wk_cfg, sel(b"userContentController"))
-    msg_obj2(ucc, sel(b"addScriptMessageHandler:name:"), delegate, nsstr("xmum"))
+        # WKWebView setup with script message bridge for native header drag
+        wk_cfg = msg_void(msg_void(cls(b"WKWebViewConfiguration"), sel(b"alloc")), sel(b"init"))
+        refs.append(wk_cfg)
+        ucc = msg_void(wk_cfg, sel(b"userContentController"))
+        msg_obj2(ucc, sel(b"addScriptMessageHandler:name:"), delegate, nsstr("xmum"))
 
-    webview = msg_rect_obj(
-        msg_void(cls(b"WKWebView"), sel(b"alloc")),
-        sel(b"initWithFrame:configuration:"),
-        rect,
-        wk_cfg,
-    )
-    refs.append(webview)
-    ns_no = msg_num_bool(cls(b"NSNumber"), sel(b"numberWithBool:"), False)
-    msg_obj2(webview, sel(b"setValue:forKey:"), ns_no, nsstr("drawsBackground"))
+        webview = msg_rect_obj(
+            msg_void(cls(b"WKWebView"), sel(b"alloc")),
+            sel(b"initWithFrame:configuration:"),
+            rect,
+            wk_cfg,
+        )
+        refs.append(webview)
+        ns_no = msg_num_bool(cls(b"NSNumber"), sel(b"numberWithBool:"), False)
+        msg_obj2(webview, sel(b"setValue:forKey:"), ns_no, nsstr("drawsBackground"))
 
-    ns_url = msg_obj(cls(b"NSURL"), sel(b"URLWithString:"), nsstr(url_str))
-    ns_req = msg_obj(cls(b"NSURLRequest"), sel(b"requestWithURL:"), ns_url)
-    msg_obj(webview, sel(b"loadRequest:"), ns_req)
-    msg_obj(win, sel(b"setContentView:"), webview)
+        ns_url = msg_obj(cls(b"NSURL"), sel(b"URLWithString:"), nsstr(url_str))
+        ns_req = msg_obj(cls(b"NSURLRequest"), sel(b"requestWithURL:"), ns_url)
+        msg_obj(webview, sel(b"loadRequest:"), ns_req)
+        msg_obj(win, sel(b"setContentView:"), webview)
 
-    controller.start()
-    restore_window_main()
-    try:
+        controller.start()
+        restore_window_main()
         msg_none(nsapp, sel(b"run"))
     finally:
         cleanup_once()

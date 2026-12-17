@@ -6,7 +6,7 @@
 // Runs directly on your iPhone over Campus Wi-Fi (Student / Student-5G) with iOS Keychain credentials.
 // Supports Smart Wi-Fi AP Refresh + post-refresh Room-AP Recheck via Apple Shortcuts.
 
-const SCRIPT_VERSION = "1.9.18";
+const SCRIPT_VERSION = "1.9.19";
 const REPO_SLUG = "mirkomilmukhtorov/xmum-attendance";
 const RELEASES_API_URL = `https://api.github.com/repos/${REPO_SLUG}/releases/latest`;
 const CAS_BASE = "https://cas.xmu.edu.my/lyuapServer";
@@ -1768,6 +1768,36 @@ function offsetDateISO(dateISO, deltaDays) {
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
 }
 
+function assertAcadMetaOk(json, label, { allowListData = false } = {}) {
+  const meta = json && typeof json.meta === "object" ? json.meta : {};
+  if (meta.success === false) {
+    throw new Error(meta.message || `${label} returned success=false`);
+  }
+  const sc = meta.statusCode != null ? String(meta.statusCode).trim() : "";
+  if (sc && sc !== "200") {
+    throw new Error(meta.message || `${label} statusCode ${sc}`);
+  }
+  const d = json && json.data;
+  if (allowListData) {
+    if (!d || (typeof d !== "object" && !Array.isArray(d))) {
+      throw new Error(`Network error: invalid data payload on ${label}`);
+    }
+    const records = Array.isArray(d) ? d : (d.records || d.list || []);
+    if (!Array.isArray(records)) {
+      throw new Error(`Network error: non-list records on ${label}`);
+    }
+    return records;
+  }
+  if (!d || typeof d !== "object" || Array.isArray(d)) {
+    throw new Error(`Network error: invalid data payload on ${label}`);
+  }
+  const records = d.records || d.list || d.rows || [];
+  if (!Array.isArray(records)) {
+    throw new Error(`Network error: non-list records on ${label}`);
+  }
+  return records;
+}
+
 async function fetchClassesForDate(session, semesterId, dateISO) {
   const targetISO = dateISO || getMytParts().dateISO;
   const json = await acadApi(session, "/mobile/api/jwxt-ktkq/mobile/attendanceStudent/query/opt", "POST", {
@@ -1775,22 +1805,7 @@ async function fetchClassesForDate(session, semesterId, dateISO) {
     pageSize: 1000,
     param: { menuType: "4", arrangeDate: targetISO, semesterId },
   });
-  const meta = json && typeof json.meta === "object" ? json.meta : {};
-  if (meta.success === false) {
-    throw new Error(meta.message || "Academic API returned success=false");
-  }
-  const statusCode = meta.statusCode;
-  if (statusCode != null && statusCode !== "" && String(statusCode) !== "200") {
-    throw new Error(meta.message || `Academic API statusCode ${statusCode}`);
-  }
-  if (!json || !json.data || typeof json.data !== "object") {
-    throw new Error("Network error: invalid data payload on attendance query/opt");
-  }
-  const records = json.data.records || json.data.list || json.data.rows || [];
-  if (!Array.isArray(records)) {
-    throw new Error("Network error: non-list records on attendance query/opt");
-  }
-  return records;
+  return assertAcadMetaOk(json, "attendance query/opt");
 }
 
 async function fetchTodayClasses(session, semesterId) {
@@ -1930,19 +1945,7 @@ async function fetchSemesterClasses(session, semesterId) {
     pageSize: 1000,
     param: { menuType: "4", semesterId },
   });
-  const meta = json && json.meta;
-  if (meta && meta.success === false) {
-    throw new Error(meta.message || "Academic API returned success=false");
-  }
-  const sc = meta && meta.statusCode != null ? String(meta.statusCode).trim() : "";
-  if (sc && sc !== "200") {
-    throw new Error((meta && meta.message) || `Academic API statusCode ${sc}`);
-  }
-  const d = json && json.data;
-  if (!d || typeof d !== "object") {
-    throw new Error("Academic API returned invalid semester schedule payload");
-  }
-  return d.records || d.list || d.rows || [];
+  return assertAcadMetaOk(json, "semester query/opt");
 }
 
 async function fetchCourseAttendanceRecords(session, semesterId) {
@@ -1951,8 +1954,7 @@ async function fetchCourseAttendanceRecords(session, semesterId) {
     pageSize: 500,
     param: { termId: semesterId },
   });
-  const d = json && json.data;
-  const records = Array.isArray(d) ? d : (d && (d.records || d.list)) || [];
+  const records = assertAcadMetaOk(json, "queryStudentCourse", { allowListData: true });
   return records.filter((r) => {
     if (!r || typeof r !== "object") return false;
     const term = String(r.termId || r.semesterId || "").trim();
@@ -2944,8 +2946,23 @@ async function executeAttendanceFlow(opts, deps) {
     };
 
     if (open.length === 0) {
-      const { timeHHMM } = nowParts;
-      const activeSigned = classes.find((c) => isClassActiveNow(c, timeHHMM) && isSignedIn(c));
+      const { dateISO: todayISO, timeHHMM } = nowParts;
+      const nowM = toMinutes(timeHHMM);
+      const isSameDay = (c) => {
+        const arr = String((c && c.arrangeDate) || "").trim().slice(0, 10);
+        return !arr || arr === todayISO;
+      };
+      const hasUnsignedNow = classes.some((c) => {
+        if (!isSameDay(c) || isSignedIn(c) || isClassEnded(c, todayISO, timeHHMM) || getStatusCode(c) === "2" || isTruthyFlag(c.teacherMarkedAbsentLocked)) {
+          return false;
+        }
+        const sM = toMinutes(c.startClassTime || c.startTime || "");
+        const eM = toMinutes(c.endClassTime || c.endTime || "");
+        return nowM >= 0 && sM >= 0 && eM >= 0 && sM <= nowM && nowM <= eM;
+      });
+      const activeSigned = hasUnsignedNow
+        ? null
+        : classes.find((c) => isSameDay(c) && isClassActiveNow(c, timeHHMM) && isSignedIn(c));
       if (activeSigned) {
         await reportVerifiedRoomAp(activeSigned.roomName || "", wifi, apDeps).catch(() => {});
         const hudMatch = hudEnabled && hasWifiInfo ? await checkRoomApMatch(activeSigned.roomName || "", wifi, apDeps).catch(() => null) : null;
@@ -3319,7 +3336,6 @@ if (typeof module !== "undefined" && module.exports) {
     formatCompactDateIos,
     computeAttendanceSummary,
     createKeychainAccountStore,
-    absorbResponseCookies,
     ensureCredentials,
     executeAttendanceFlow,
   };

@@ -488,4 +488,16 @@ class AttendanceEngineTest {
         assertFalse(AttendanceClient.isLatin1Clean("bad\u007Fdel"))
         assertFalse(AttendanceClient.isLatin1Clean("line1\r\nline2"))
     }
+
+    @Test
+    fun wave5ThemePaletteTokensMatchAppleCraftLightAndDark() {
+        assertFalse(ThemePalette.LIGHT.isDarkMode)
+        assertTrue(ThemePalette.DARK.isDarkMode)
+        assertEquals(0xFFF5F5F7.toInt(), ThemePalette.LIGHT.bg)
+        assertEquals(0xFF000000.toInt(), ThemePalette.DARK.bg)
+        assertEquals(0xFF3A3A3C.toInt(), ThemePalette.DARK.thumbBg)
+        assertEquals(Pair(ThemePalette.DARK.successBg, ThemePalette.DARK.successFg), ThemePalette.DARK.toneColors("success"))
+        assertEquals(Pair(ThemePalette.LIGHT.dangerBg, ThemePalette.LIGHT.dangerFg), ThemePalette.LIGHT.toneColors("danger"))
+        assertEquals(Pair(ThemePalette.LIGHT.neutralBg, ThemePalette.LIGHT.neutralFg), ThemePalette.LIGHT.toneColors("other"))
+    }
 }
