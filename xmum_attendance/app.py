@@ -103,6 +103,8 @@ PALETTE = {
     "DANGER_BG": "#FDECEC",
     "DANGER_BORDER": "#F5BFBF",
     "DANGER_FG": "#B91C1C",
+    "INFO_BG": "#EAF3FF",
+    "INFO_FG": "#0057B8",
     "NEUTRAL_BG": "#F2F2F5",
     "NEUTRAL_FG": "#5A5A5F",
     "HERO_BG": "#F5F5F7",
@@ -2222,7 +2224,7 @@ def run_gui(args: argparse.Namespace) -> int:
         if get_status_code(c) == "2":
             return "N/A", C["NEUTRAL_BG"], C["NEUTRAL_FG"]
         if day_key == "tomorrow":
-            return "Upcoming", C["NEUTRAL_BG"], C["NEUTRAL_FG"]
+            return "Upcoming", C["INFO_BG"], C["INFO_FG"]
         if day_key == "yesterday":
             return ("Absent", C["DANGER_BG"], C["DANGER_FG"]) if c.get("settingId") else ("Past", C["NEUTRAL_BG"], C["NEUTRAL_FG"])
         if is_class_ended(c):

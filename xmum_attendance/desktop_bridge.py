@@ -166,7 +166,7 @@ def _serialize_class(cls: Dict[str, Any], day_key: str, *, day_offset: Optional[
     elif code_st == "2":
         badge, tone = "N/A", "neutral"
     elif day_offset > 0:
-        badge, tone = "Upcoming", "neutral"
+        badge, tone = "Upcoming", "info"
     elif day_offset < 0:
         badge, tone = ("Absent", "danger") if cls.get("settingId") else ("Past", "neutral")
     elif ended:

@@ -6,7 +6,7 @@
 // Runs directly on your iPhone over Campus Wi-Fi (Student / Student-5G) with iOS Keychain credentials.
 // Supports Smart Wi-Fi AP Refresh + post-refresh Room-AP Recheck via Apple Shortcuts.
 
-const SCRIPT_VERSION = "1.9.9";
+const SCRIPT_VERSION = "1.9.10";
 const REPO_SLUG = "mirkomilmukhtorov/xmum-attendance";
 const RELEASES_API_URL = `https://api.github.com/repos/${REPO_SLUG}/releases/latest`;
 const CAS_BASE = "https://cas.xmu.edu.my/lyuapServer";
@@ -1975,6 +1975,7 @@ async function presentIosSheet(
   const muted = dyn("#5A5A5F", "#A1A1A6");
   const warn = dyn("#9A5700", "#FBBF24");
   const danger = dyn("#B91C1C", "#F87171");
+  const info = dyn("#0057B8", "#60A5FA");
   const okTintBg = dyn("#E8F5EE", "#123022");
   const errTintBg = dyn("#FDECEC", "#331717");
   const segBg = dyn("#F5F5F7", "#1C1C1E");
@@ -1985,7 +1986,7 @@ async function presentIosSheet(
   let statsLoading = false;
   let statsError = "";
 
-  const toneColor = (t) => (t === "success" ? accent : t === "warn" ? warn : t === "danger" ? danger : muted);
+  const toneColor = (t) => (t === "success" ? accent : t === "warn" ? warn : t === "danger" ? danger : t === "info" ? info : muted);
 
   const rebuild = () => {
     table.removeAllRows();
@@ -2209,7 +2210,7 @@ async function presentIosSheet(
           badgeCell.widthWeight = 28;
           badgeCell.rightAligned();
           badgeCell.titleFont = Font.semiboldSystemFont(13);
-          badgeCell.titleColor = signed ? accent : open ? warn : badge === "Absent" ? danger : muted;
+          badgeCell.titleColor = signed ? accent : open ? warn : badge === "Absent" ? danger : badge === "Upcoming" ? info : muted;
           table.addRow(row);
         }
       }

@@ -47,6 +47,10 @@
       --danger-border: #f4bebe;
       --danger-fg: #b91c1c;
 
+      --info-bg: #eaf3ff;
+      --info-border: #c6ddfb;
+      --info-fg: #0057b8;
+
       --neutral-bg: #f1f1f5;
       --neutral-fg: #545459;
 
@@ -1251,7 +1255,7 @@
 
     .cd-tag[data-kind="live"] { color: var(--success-fg); }
     .cd-tag[data-kind="soon"] { color: var(--warn-fg); }
-    .cd-tag[data-kind="later"] { color: var(--subtle); font-weight: 500; }
+    .cd-tag[data-kind="later"] { color: var(--info-fg); font-weight: 500; }
 
     .cd-dot {
       width: 6px;
@@ -1276,6 +1280,7 @@
     .pill[data-tone="success"] { background: var(--success-bg); color: var(--success-fg); }
     .pill[data-tone="warn"] { background: var(--warn-bg); color: var(--warn-fg); }
     .pill[data-tone="danger"] { background: var(--danger-bg); color: var(--danger-fg); }
+    .pill[data-tone="info"] { background: var(--info-bg); color: var(--info-fg); }
     .pill[data-tone="neutral"] { background: var(--neutral-bg); color: var(--neutral-fg); }
 
     /* Attendance % & Safe skips tracker */
@@ -1846,7 +1851,7 @@
         </div>
         <div class="brand-text">
           <h1 class="brand-title">XMUM Attendance</h1>
-          <p class="brand-meta" id="brand-meta">v1.9.9</p>
+          <p class="brand-meta" id="brand-meta">v1.9.10</p>
         </div>
       </div>
       <div class="wifi-chip" id="wifi-chip" data-state="checking" role="status" aria-live="polite">

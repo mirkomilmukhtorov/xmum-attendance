@@ -103,6 +103,8 @@ class MainActivity : AppCompatActivity() {
     private val cDangerBg = Color.parseColor("#FDECEC")
     private val cDangerBorder = Color.parseColor("#F5BFBF")
     private val cDangerFg = Color.parseColor("#B91C1C")
+    private val cInfoBg = Color.parseColor("#EAF3FF")
+    private val cInfoFg = Color.parseColor("#0057B8")
     private val cNeutralBg = Color.parseColor("#F2F2F5")
     private val cNeutralFg = Color.parseColor("#5A5A5F")
 
@@ -162,9 +164,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun currentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.9.9"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.9.10"
         } catch (_: Exception) {
-            "1.9.9"
+            "1.9.10"
         }
     }
 
@@ -1368,6 +1370,7 @@ class MainActivity : AppCompatActivity() {
         "success" -> Pair(cSuccessBg, cSuccessFg)
         "warn" -> Pair(cWarnBg, cWarnFg)
         "danger" -> Pair(cDangerBg, cDangerFg)
+        "info" -> Pair(cInfoBg, cInfoFg)
         else -> Pair(cNeutralBg, cNeutralFg)
     }
 
@@ -1763,7 +1766,7 @@ class MainActivity : AppCompatActivity() {
                     cls.isSignedIn -> Triple("Signed In", cSuccessBg, cSuccessFg)
                     dayOffset == 0L && cls.isOpenForStudent -> Triple("Open", cWarnBg, cWarnFg)
                     cls.statusCode == "2" -> Triple("N/A", cNeutralBg, cNeutralFg)
-                    dayOffset > 0L -> Triple("Upcoming", cNeutralBg, cNeutralFg)
+                    dayOffset > 0L -> Triple("Upcoming", cInfoBg, cInfoFg)
                     dayOffset < 0L -> if (!cls.settingId.isNullOrBlank()) Triple("Absent", cDangerBg, cDangerFg) else Triple("Past", cNeutralBg, cNeutralFg)
                     cls.isEnded() -> if (!cls.settingId.isNullOrBlank()) Triple("Absent", cDangerBg, cDangerFg) else Triple("Ended", cNeutralBg, cNeutralFg)
                     else -> Triple("Not Open", cNeutralBg, cNeutralFg)
