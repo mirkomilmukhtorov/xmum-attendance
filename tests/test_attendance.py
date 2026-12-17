@@ -1446,6 +1446,10 @@ class TestAttendance(unittest.TestCase):
             return {"status": "status_only", "date_iso": date_iso, "semester_id": "2026/09", "classes": sample_cls, "session": {"tok": 1}}
 
         def driver_1(root):
+            # Launching with 2 saved accounts opens Choose Account first
+            self.assertIn("Choose Account", label_texts(root))
+            click_button(root, "Sign in as CST2309001")
+
             # Lands on CAS Login Rejected with inline password field & Update Password & Retry primary CTA
             labels = label_texts(root)
             self.assertIn("CAS Login Rejected", labels)
@@ -1519,7 +1523,7 @@ class TestAttendance(unittest.TestCase):
             bg_installed=True,
             initial_prefs={"refresh_wifi": True, "watch_enabled": True, "sync_room_ap": False},
         )
-        self.assertEqual(len(confirms_1), 1)  # Asked only during normal Switch Account, not AuthError
+        self.assertEqual(len(confirms_1), 0)  # Back button makes opening Switch Account non-destructive (no modal gate)
         self.assertTrue(saved_prefs_1 and saved_prefs_1[-1].get("sync_room_ap") is True)
         self.assertIn(("A1#G08", True), ap_reports_1)
         self.assertIn(("CAS Login Rejected", "exclamationmark.triangle"), trays_1)
@@ -1598,6 +1602,8 @@ class TestAttendance(unittest.TestCase):
             return {"status": "none_open", "date_iso": "2026-12-02", "semester_id": "2026/09", "classes": sample_cls, "session": {"tok": 3}}
 
         def driver_3(root):
+            self.assertIn("Choose Account", label_texts(root))
+            click_button(root, "Sign in as CST2309001")
             self.assertIn("Connection Error", label_texts(root))
             btns = {b._text: b._variant for b in find_buttons(root)}
             self.assertEqual(btns["Check Again"], "primary")
@@ -4393,12 +4399,6 @@ const expectedRsa = process.argv[2];
                 self.assertEqual(resp.status, 200)
                 self.assertTrue(resp.read().startswith(b"\x89PNG"))
 
-            # 3. Initial PASSERROR lands on inline auth-error recovery; never exposes password in /api/state
-            st_err = wait_screen("error")
-            self.assertTrue(st_err["view"]["isAuthError"])
-            self.assertTrue(st_err["view"]["canInlinePw"])
-            self.assertNotIn("wrong_pw", json.dumps(st_err))
-
             def post_action(payload: dict) -> dict:
                 req = urllib.request.Request(
                     f"{base}/api/action",
@@ -4412,6 +4412,16 @@ const expectedRsa = process.argv[2];
                 )
                 with urllib.request.urlopen(req) as r:
                     return json.loads(r.read().decode("utf-8"))
+
+            # 3. Multiple saved accounts launch into Account Chooser; picking CST2309001 hits PASSERROR inline recovery
+            st_choose = wait_screen("login")
+            self.assertTrue(st_choose["view"]["chooserMode"])
+            self.assertFalse(st_choose["view"]["canGoBack"])
+            post_action({"action": "use_saved_account", "username": "CST2309001"})
+            st_err = wait_screen("error")
+            self.assertTrue(st_err["view"]["isAuthError"])
+            self.assertTrue(st_err["view"]["canInlinePw"])
+            self.assertNotIn("wrong_pw", json.dumps(st_err))
 
             # 4. Inline password update recovers -> signed_in with skipped morning class badged Absent!
             post_action({"action": "update_password", "username": "CST2309001", "password": "good_pw"})
@@ -5961,6 +5971,147 @@ console.log("IOS_PARITY_OK");
             self.assertTrue(ctrl2.handle_action({"action": "dismiss_install_prompt"})["ok"])
             self.assertIsNone(ctrl2.get_state()["installPrompt"])
             self.assertTrue(saved_prefs.get("dismiss_install_prompt"))
+
+    def test_multi_account_launch_chooser_back_button_delete_and_ios_store(self):
+        from xmum_attendance.desktop_bridge import DesktopController
+
+        store = {
+            "active": "CST2309001",
+            "accounts": {"CST2309001": "pw1", "AIT2309002": "pw2"},
+        }
+        checkin_users = []
+
+        def fake_load():
+            act = store["active"]
+            return (act, store["accounts"][act]) if act in store["accounts"] else ("", "")
+
+        def fake_save(u, p):
+            store["accounts"][u] = p
+            store["active"] = u
+
+        def fake_list():
+            act = store["active"]
+            rest = [k for k in store["accounts"] if k != act]
+            return ([act] + rest) if act in store["accounts"] else rest
+
+        def fake_switch(u):
+            if u in store["accounts"]:
+                store["active"] = u
+
+        def fake_remove(u):
+            store["accounts"].pop(u, None)
+            if store["active"] == u:
+                store["active"] = next(iter(store["accounts"]), "")
+
+        def fake_runner(u, p, **_kw):
+            checkin_users.append(u)
+            return (
+                {
+                    "status": "none_open",
+                    "classes": [{"courseCode": "CST101", "courseName": f"Class for {u}", "startClassTime": "10:00", "endClassTime": "12:00"}],
+                    "date_iso": "2026-12-16",
+                    "semester_id": "2026/09",
+                    "session": object(),
+                },
+                {},
+            )
+
+        args = argparse.Namespace(reset=False, no_ap_sync=True, no_wifi_refresh=True, no_wifi_switch=True, status=False, code="", ap_hud=False)
+        ctrl = DesktopController(
+            args,
+            load_creds_fn=fake_load,
+            save_creds_fn=fake_save,
+            list_accounts_fn=fake_list,
+            switch_account_fn=fake_switch,
+            remove_account_fn=fake_remove,
+            checkin_runner=fake_runner,
+            load_prefs_fn=lambda: {"refresh_wifi": True, "auto_checkin_ap": False},
+            save_prefs_fn=lambda _p: None,
+            load_schedule_cache_fn=lambda _u: None,
+            save_schedule_cache_fn=lambda _u, _s: None,
+            clear_schedule_cache_fn=lambda _u=None: None,
+            install_prompt_fn=lambda: None,
+            enable_background_threads=False,
+        )
+
+        # 1. Launching with >1 saved accounts opens the Account Chooser instead of silently auto-signing in
+        ctrl.start()
+        v0 = ctrl.get_state()["view"]
+        self.assertEqual(v0["screen"], "login")
+        self.assertTrue(v0["chooserMode"])
+        self.assertFalse(v0["canGoBack"])
+        self.assertEqual(v0["heading"], "Choose account")
+        self.assertEqual(v0["savedAccounts"], ["CST2309001", "AIT2309002"])
+        self.assertEqual(checkin_users, [])
+
+        # 2. Selecting an account runs check-in for that account
+        self.assertTrue(ctrl.handle_action({"action": "use_saved_account", "username": "AIT2309002"})["ok"])
+        deadline = time.time() + 3.0
+        while time.time() < deadline and ctrl.get_state()["view"].get("screen") != "today":
+            time.sleep(0.02)
+        self.assertEqual(checkin_users, ["AIT2309002"])
+        self.assertEqual(ctrl.get_state()["view"]["screen"], "today")
+        self.assertEqual(ctrl.get_state()["activeUser"], "AIT2309002")
+
+        # 3. Clicking Account opens Accounts screen with canGoBack=True without wiping cached Today state
+        self.assertTrue(ctrl.handle_action({"action": "switch_account_open"})["ok"])
+        v_acct = ctrl.get_state()["view"]
+        self.assertEqual(v_acct["screen"], "login")
+        self.assertTrue(v_acct["canGoBack"])
+        self.assertTrue(v_acct["chooserMode"])
+        self.assertEqual(v_acct["activeAccount"], "AIT2309002")
+
+        # 4. Deleting a non-active account preserves canGoBack=True
+        self.assertTrue(ctrl.handle_action({"action": "forget_account", "username": "CST2309001"})["ok"])
+        v_after_del_other = ctrl.get_state()["view"]
+        self.assertEqual(v_after_del_other["savedAccounts"], ["AIT2309002"])
+        self.assertTrue(v_after_del_other["canGoBack"])
+
+        # 5. Clicking Back restores Today immediately without triggering a fresh check-in
+        self.assertTrue(ctrl.handle_action({"action": "cancel_account_switch"})["ok"])
+        v_back = ctrl.get_state()["view"]
+        self.assertEqual(v_back["screen"], "today")
+        self.assertEqual(checkin_users, ["AIT2309002"])
+
+        # 6. Deleting the active account clears canGoBack and shows fresh Sign in when none remain
+        self.assertTrue(ctrl.handle_action({"action": "switch_account_open"})["ok"])
+        self.assertTrue(ctrl.handle_action({"action": "forget_account", "username": "AIT2309002"})["ok"])
+        v_empty = ctrl.get_state()["view"]
+        self.assertEqual(v_empty["screen"], "login")
+        self.assertFalse(v_empty["canGoBack"])
+        self.assertFalse(v_empty["chooserMode"])
+        self.assertEqual(v_empty["savedAccounts"], [])
+
+        # 7. Verify iOS multi-account Keychain store via Node (legacy migration + switch + delete)
+        if shutil.which("node"):
+            ios_script = Path(__file__).resolve().parents[1] / "mobile" / "ios" / "XMUM-Attendance-Scriptable.js"
+            node_code = f"""
+const assert = require("assert");
+const mod = require({json.dumps(str(ios_script))});
+const kv = new Map([["xmum_att_user", "CST2309001"], ["xmum_att_pass", "pw1"]]);
+const fakeKc = {{
+  contains: (k) => kv.has(k),
+  get: (k) => kv.get(k),
+  set: (k, v) => kv.set(k, v),
+  remove: (k) => kv.delete(k),
+}};
+const s = mod.createKeychainAccountStore(fakeKc);
+assert.deepStrictEqual(s.listAccounts(), ["CST2309001"]);
+assert.deepStrictEqual(s.loadActive(), {{ username: "CST2309001", password: "pw1" }});
+s.saveAccount("ait2309002", "pw2");
+assert.deepStrictEqual(s.listAccounts(), ["AIT2309002", "CST2309001"]);
+assert.strictEqual(s.activeUser(), "AIT2309002");
+assert.deepStrictEqual(s.switchAccount("CST2309001"), {{ username: "CST2309001", password: "pw1" }});
+assert.deepStrictEqual(s.listAccounts(), ["CST2309001", "AIT2309002"]);
+s.removeAccount("CST2309001");
+assert.deepStrictEqual(s.listAccounts(), ["AIT2309002"]);
+assert.deepStrictEqual(s.loadActive(), {{ username: "AIT2309002", password: "pw2" }});
+s.removeAccount("AIT2309002");
+assert.deepStrictEqual(s.listAccounts(), []);
+assert.strictEqual(s.loadActive(), null);
+"""
+            res = subprocess.run(["node", "-e", node_code], capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, f"iOS store test failed:\n{res.stderr}\n{res.stdout}")
 
 
 if __name__ == "__main__":

@@ -2351,17 +2351,14 @@ def run_gui(args: argparse.Namespace) -> int:
 
     def request_switch_account() -> None:
         saved_u, saved_p = load_credentials()
-        if saved_u and saved_p and not auth_error_user_ref[0]:
-            ok = messagebox.askyesno(
-                "Switch Account",
-                f"Switch away from {saved_u}?\n\n{saved_u} stays saved so you can switch back anytime.",
-                parent=root,
-            )
-            if not ok:
-                return
         prefill = auth_error_user_ref[0] or ""
         stop_inproc_watcher()
-        show_login_screen(previous_user=saved_u, prefill_user=prefill, focus_password=bool(prefill))
+        show_login_screen(
+            previous_user=saved_u,
+            prefill_user=prefill,
+            focus_password=bool(prefill),
+            allow_back=bool(saved_u and saved_p),
+        )
 
     def build_controls_and_footer(*, primary_check: bool = True) -> None:
         ctrl_row = tk.Frame(controls_slot, bg=C["BG"])
@@ -2917,14 +2914,16 @@ def run_gui(args: argparse.Namespace) -> int:
         *,
         prefill_user: str = "",
         focus_password: bool = False,
+        allow_back: bool = False,
     ) -> None:
         active_req_id[0] += 1
         auth_error_user_ref[0] = ""
         clear_content()
-        session_ref[0] = None
-        sem_ref[0] = None
-        schedule_cache.clear()
-        last_today_result.clear()
+        if not allow_back:
+            session_ref[0] = None
+            sem_ref[0] = None
+            schedule_cache.clear()
+            last_today_result.clear()
 
         clean_prefill = str(prefill_user or "").strip().upper()
         saved_accounts = list_saved_accounts()
@@ -2932,7 +2931,24 @@ def run_gui(args: argparse.Namespace) -> int:
         if priority_user and priority_user in saved_accounts:
             saved_accounts = [priority_user] + [a for a in saved_accounts if a != priority_user]
 
-        heading_txt = "Update XMUM CAS Login" if clean_prefill else "Sign in with XMUM CAS"
+        if allow_back:
+            top_row = tk.Frame(card, bg=C["SURFACE"])
+            top_row.pack(fill="x", pady=(0, sc(6)))
+            RoundedButton(
+                top_row,
+                text="‹ Back",
+                command=lambda: show_status_screen(),
+                variant="secondary",
+                width=82,
+                height=30,
+                radius=15,
+                font_size=10,
+                bg_parent=C["SURFACE"],
+            ).pack(side="left")
+
+        heading_txt = "Update XMUM CAS Login" if clean_prefill else (
+            "Choose Account" if (not allow_back and len(saved_accounts) > 1) else "Sign in with XMUM CAS"
+        )
         subtitle_txt = (
             f"Enter updated credentials for {clean_prefill}."
             if clean_prefill
@@ -3090,7 +3106,9 @@ def run_gui(args: argparse.Namespace) -> int:
     if args.reset:
         clear_credentials()
     u, p = load_credentials()
-    if u and p:
+    if len(list_saved_accounts()) > 1:
+        show_login_screen(previous_user=u, allow_back=False)
+    elif u and p:
         show_status_screen()
     else:
         show_login_screen()

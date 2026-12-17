@@ -385,6 +385,9 @@ class DesktopController:
             "activeDay": "today",
             "dayOffset": 0,
         }
+        self._previous_view: Optional[Dict[str, Any]] = None
+        self._previous_offset: int = 0
+        self._previous_user: str = ""
         self._wifi_chip: Dict[str, Any] = {
             "state": "checking",
             "label": "Campus Wi-Fi",
@@ -766,7 +769,9 @@ class DesktopController:
                 threading.Timer(0.6, request_macos_location_access).start()
 
         u, p = self._refresh_account_cache()
-        if u and p:
+        if len(self._saved_accounts_cache) > 1 and not getattr(self.args, "status", False):
+            self.show_login(previous_user=u, allow_back=False, chooser_mode=True)
+        elif u and p:
             self._hydrate_offline_cache(u)
             self.start_checkin()
         else:
@@ -1456,34 +1461,67 @@ class DesktopController:
         prefill_user: str = "",
         focus_password: bool = False,
         error: str = "",
+        allow_back: bool = False,
+        chooser_mode: bool = False,
     ) -> None:
         self._stop_watcher()
         clean_prefill = str(prefill_user or "").strip().upper()
-        self._refresh_account_cache()
+        saved_u, _ = self._refresh_account_cache()
         saved = list(self._saved_accounts_cache)
-        priority = clean_prefill or str(previous_user or "").strip().upper()
+        priority = clean_prefill or str(previous_user or saved_u or "").strip().upper()
         if priority and priority in saved:
             saved = [priority] + [a for a in saved if a != priority]
         with self._cond:
             self._active_req_id += 1
-            self._active_offset = 0
             self._checkin_in_flight = False
             self._pause_auto_restart_countdown_locked("Will update after sign-in · or on quit")
-            self._auto_checked_ids.clear()
-            self._session = None
-            self._semester_id = None
-            self._schedule_cache.clear()
-            self._stats_cache = None
-            self._calendar_cache = None
-            self._prewarm_running = False
-            self._last_today.clear()
+            if allow_back:
+                if self._view.get("screen") != "login":
+                    self._previous_view = dict(self._view)
+                    self._previous_offset = self._active_offset
+                    self._previous_user = self._active_user_cache
+                can_go_back = bool(
+                    self._previous_view is not None
+                    and self._active_user_cache
+                    and (not self._previous_user or self._previous_user in saved)
+                )
+            else:
+                self._previous_view = None
+                self._previous_offset = 0
+                self._previous_user = ""
+                can_go_back = False
+                self._auto_checked_ids.clear()
+                self._session = None
+                self._semester_id = None
+                self._schedule_cache.clear()
+                self._stats_cache = None
+                self._calendar_cache = None
+                self._prewarm_running = False
+                self._last_today.clear()
+            self._active_offset = 0
+            use_chooser = bool(chooser_mode) and bool(saved) and not clean_prefill and not error
+            if clean_prefill:
+                heading = "Update password"
+                subtitle = clean_prefill
+            elif use_chooser and can_go_back:
+                heading = "Accounts"
+                subtitle = "Switch, add, or remove saved accounts"
+            elif use_chooser:
+                heading = "Choose account"
+                subtitle = "Select an account to sign in"
+            else:
+                heading = "Sign in"
+                subtitle = "Login credentials · Saved locally"
             self._view = {
                 "screen": "login",
-                "heading": "Update password" if clean_prefill else "Sign in",
-                "subtitle": clean_prefill if clean_prefill else "XMUM CAS · Saved locally",
+                "heading": heading,
+                "subtitle": subtitle,
                 "prefillUser": clean_prefill,
                 "focusPassword": bool(focus_password),
                 "savedAccounts": saved,
+                "activeAccount": self._active_user_cache if self._active_user_cache in saved else "",
+                "canGoBack": can_go_back,
+                "chooserMode": use_chooser,
                 "error": error,
                 "activeDay": "today",
                 "dayOffset": 0,
@@ -2190,6 +2228,20 @@ class DesktopController:
                 return {"ok": False, "error": "Enter Student ID and password."}
             self._save_creds(u, p)
             self._refresh_account_cache()
+            with self._cond:
+                self._previous_view = None
+                self._previous_offset = 0
+                self._previous_user = ""
+                self._auto_checked_ids.clear()
+                self._session = None
+                self._semester_id = None
+                self._schedule_cache.clear()
+                self._stats_cache = None
+                self._calendar_cache = None
+                self._prewarm_running = False
+                self._hydrated_user = ""
+                self._last_today.clear()
+            self._hydrate_offline_cache(u)
             self.start_checkin()
             return {"ok": True}
 
@@ -2197,17 +2249,23 @@ class DesktopController:
             u = str(payload.get("username") or "").strip().upper()
             p = str(payload.get("password") or "")
             if not u or not p:
-                return {"ok": False, "error": "Enter CAS password."}
+                return {"ok": False, "error": "Enter password."}
             self._save_creds(u, p)
             self._refresh_account_cache()
             with self._cond:
+                self._previous_view = None
+                self._previous_offset = 0
+                self._previous_user = ""
+                self._auto_checked_ids.clear()
                 self._session = None
                 self._semester_id = None
                 self._schedule_cache.clear()
                 self._stats_cache = None
                 self._calendar_cache = None
                 self._prewarm_running = False
+                self._hydrated_user = ""
                 self._last_today.clear()
+            self._hydrate_offline_cache(u)
             self.start_checkin()
             return {"ok": True}
 
@@ -2215,7 +2273,44 @@ class DesktopController:
             saved_u, _ = self._refresh_account_cache()
             prefill = str(payload.get("prefillUser") or "").strip().upper()
             focus_pw = bool(payload.get("focusPassword", False))
-            self.show_login(previous_user=saved_u, prefill_user=prefill, focus_password=focus_pw)
+            with self._cond:
+                can_back = bool(saved_u) and (
+                    self._view.get("screen") != "login" or self._previous_view is not None
+                )
+            self.show_login(
+                previous_user=saved_u,
+                prefill_user=prefill,
+                focus_password=focus_pw,
+                allow_back=can_back,
+                chooser_mode=not bool(prefill),
+            )
+            return {"ok": True}
+
+        if action == "cancel_account_switch":
+            with self._cond:
+                prev = dict(self._previous_view) if isinstance(self._previous_view, dict) else None
+                prev_offset = self._previous_offset
+                prev_user = self._previous_user
+                cur_user = self._active_user_cache
+                self._previous_view = None
+                self._previous_offset = 0
+                self._previous_user = ""
+                restored = False
+                if (
+                    prev is not None
+                    and prev.get("screen") not in (None, "login", "loading")
+                    and (not prev_user or prev_user == cur_user)
+                ):
+                    self._view = prev
+                    self._active_offset = prev_offset
+                    self._emit_locked()
+                    restored = True
+            if restored:
+                self._start_watcher()
+                return {"ok": True}
+            u, p = self._refresh_account_cache()
+            if u and p:
+                self.start_checkin()
             return {"ok": True}
 
         if action == "use_saved_account":
@@ -2224,11 +2319,16 @@ class DesktopController:
                 self._switch_account(acct)
                 self._refresh_account_cache()
                 with self._cond:
+                    self._previous_view = None
+                    self._previous_offset = 0
+                    self._previous_user = ""
+                    self._auto_checked_ids.clear()
                     self._session = None
                     self._semester_id = None
                     self._schedule_cache.clear()
                     self._stats_cache = None
                     self._calendar_cache = None
+                    self._prewarm_running = False
                     self._hydrated_user = ""
                     self._last_today.clear()
                 self._hydrate_offline_cache(acct)
@@ -2239,17 +2339,28 @@ class DesktopController:
         if action == "forget_account":
             acct = str(payload.get("username") or "").strip().upper()
             if acct:
+                with self._cond:
+                    prev_user = self._previous_user
+                    had_prev = self._previous_view is not None
                 self._remove_account(acct)
                 try:
                     self._clear_schedule_cache(acct)
                 except Exception:
                     pass
-                self._refresh_account_cache()
-                if not self._saved_accounts_cache:
+                saved_u, _ = self._refresh_account_cache()
+                remaining = list(self._saved_accounts_cache)
+                if not remaining:
                     self._stop_watcher()
                     if self._enable_bg and is_background_watch_installed():
                         threading.Thread(target=disable_background_watch, daemon=True).start()
-                self.show_login()
+                    self.show_login(allow_back=False, chooser_mode=False)
+                else:
+                    keep_back = bool(had_prev and prev_user and prev_user != acct and prev_user in remaining)
+                    self.show_login(
+                        previous_user=prev_user if keep_back else saved_u,
+                        allow_back=keep_back,
+                        chooser_mode=True,
+                    )
                 return {"ok": True}
             return {"ok": False, "error": "Missing account"}
 

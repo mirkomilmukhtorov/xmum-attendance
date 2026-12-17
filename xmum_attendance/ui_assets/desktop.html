@@ -147,6 +147,14 @@
       padding-top: 30px;
     }
 
+    body[data-platform="win32"] .app-shell {
+      padding: 0 18px 16px;
+    }
+
+    body[data-platform="win32"] .app-header {
+      padding: 14px 0 12px;
+    }
+
     .brand-group {
       display: flex;
       align-items: center;
@@ -1670,26 +1678,139 @@
       text-align: left;
     }
 
-    /* Saved accounts list */
+    /* Saved accounts list & Apple Account Chooser */
+    .login-topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+
+    .back-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 30px;
+      padding: 0 10px 0 6px;
+      margin-left: -6px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--action);
+      transition: background-color 140ms var(--ease-apple-out), transform 110ms var(--ease-apple-out);
+    }
+
+    .back-link:active {
+      transform: scale(0.96);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .back-link:hover {
+        background: var(--success-bg);
+      }
+    }
+
     .saved-section {
+      margin-top: 4px;
+      text-align: left;
+    }
+
+    .saved-section.below-form {
       margin-top: 16px;
       padding-top: 12px;
       border-top: 1px solid var(--divider);
-      text-align: left;
+    }
+
+    .saved-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: 8px;
     }
 
     .saved-row {
       display: flex;
       align-items: center;
-      gap: 8px;
-      margin-top: 8px;
+      gap: 6px;
+      padding: 6px 6px 6px 8px;
+      border-radius: 14px;
+      background: var(--surface-alt);
+      border: 1px solid var(--hairline);
+      transition: border-color 150ms var(--ease-apple-out), background-color 150ms var(--ease-apple-out);
+    }
+
+    .saved-row[data-active="true"] {
+      background: var(--success-bg);
+      border-color: var(--success-border);
     }
 
     .saved-use {
       flex: 1;
+      min-width: 0;
+      display: inline-flex;
+      align-items: center;
       justify-content: flex-start;
-      padding: 0 14px;
+      gap: 8px;
+      height: 34px;
+      padding: 0 6px;
+      border-radius: 10px;
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--ink);
       font-variant-numeric: tabular-nums;
+      text-align: left;
+      transition: opacity 140ms var(--ease-apple-out), transform 110ms var(--ease-apple-out);
+    }
+
+    .saved-use:active {
+      transform: scale(0.98);
+    }
+
+    .saved-id {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .saved-badge {
+      display: inline-flex;
+      align-items: center;
+      height: 20px;
+      padding: 0 7px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--success-border);
+      color: var(--success-fg);
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+      flex-shrink: 0;
+    }
+
+    .add-acct-btn {
+      width: 100%;
+      margin-top: 12px;
+    }
+
+    .login-form-wrap {
+      margin-top: 6px;
+    }
+
+    .login-form-wrap.is-secondary {
+      margin-top: 14px;
+      padding-top: 14px;
+      border-top: 1px solid var(--divider);
+    }
+
+    .login-form-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .login-form-actions .btn-primary {
+      flex: 1;
     }
 
     /* Bottom controls (compact iOS switches + action footer) */
@@ -1898,7 +2019,7 @@
         </div>
         <div class="brand-text">
           <h1 class="brand-title">XMUM Attendance</h1>
-          <p class="brand-meta" id="brand-meta">v1.9.11</p>
+          <p class="brand-meta" id="brand-meta">v1.9.12</p>
         </div>
       </div>
       <div class="wifi-chip" id="wifi-chip" data-state="checking" role="status" aria-live="polite">
@@ -2100,17 +2221,9 @@
       elCheckAgain.addEventListener("click", () => sendAction("checkin"));
       elPortal.addEventListener("click", () => sendAction("open_portal"));
 
-      elSwitchAcct.addEventListener("click", async () => {
+      elSwitchAcct.addEventListener("click", () => {
         const v = state.view || {};
         const isAuthErr = v.screen === "error" && v.isAuthError;
-        if (state.activeUser && !isAuthErr) {
-          const ok = await confirmSheet(
-            "Switch account",
-            `${state.activeUser} stays saved on this device.`,
-            "Switch"
-          );
-          if (!ok) return;
-        }
         sendAction("switch_account_open", {
           prefillUser: isAuthErr ? (v.authUser || "") : "",
           focusPassword: isAuthErr,
@@ -2134,6 +2247,11 @@
         if (elModal.classList.contains("open")) {
           if (e.key === "Escape") { e.preventDefault(); closeModal(false); }
           if (e.key === "Enter") { e.preventDefault(); closeModal(true); }
+          return;
+        }
+        if (e.key === "Escape" && state.view && state.view.screen === "login" && state.view.canGoBack) {
+          e.preventDefault();
+          sendAction("cancel_account_switch");
           return;
         }
         const mod = state.platform === "darwin" ? e.metaKey : e.ctrlKey;
@@ -2879,6 +2997,11 @@
           statsKey: (v.courses || []).map((c) => `${c.courseCode}:${c.ratePercent}:${c.skipLabel}`).join("|"),
           overallRate: v.overallRatePercent,
           savedKey: (v.savedAccounts || []).join(","),
+          activeAccount: v.activeAccount || "",
+          canGoBack: Boolean(v.canGoBack),
+          chooserMode: Boolean(v.chooserMode),
+          heading: v.heading || "",
+          subtitle: v.subtitle || "",
           prefill: v.prefillUser,
         });
         if (sig === lastScreenSig) return;
@@ -3097,23 +3220,36 @@
 
         if (screen === "login") {
           const saved = Array.isArray(v.savedAccounts) ? v.savedAccounts : [];
-          let savedHtml = "";
-          if (saved.length > 0) {
-            savedHtml = `
-              <div class="saved-section">
-                <p class="schedule-label">Saved accounts</p>
-                ${saved.slice(0, 4).map((acct) => `
-                  <div class="saved-row">
-                    <button type="button" class="btn btn-secondary btn-sm saved-use" data-use-acct="${esc(acct)}">${esc(acct)}</button>
-                    <button type="button" class="btn btn-secondary btn-sm" data-edit-acct="${esc(acct)}">Edit</button>
-                    <button type="button" class="btn btn-danger-ghost btn-sm" data-forget-acct="${esc(acct)}">Forget</button>
-                  </div>`).join("")}
-              </div>`;
-          }
-          elCardBody.innerHTML = `
-            <div class="view-stage">
-              <h2 class="section-head" style="font-size:17px">${esc(v.heading || "Sign in")}</h2>
-              <p class="section-sub" id="login-sub">${esc(v.subtitle || "XMUM CAS · Saved locally")}</p>
+          const activeAcct = String(v.activeAccount || "").toUpperCase();
+          const canGoBack = Boolean(v.canGoBack);
+          const chooserMode = Boolean(v.chooserMode) && saved.length > 0 && !v.prefillUser && !v.error;
+          const backSvg = `<svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M8.75 2.75L4.5 7l4.25 4.25" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+          const topBarHtml = canGoBack
+            ? `<div class="login-topbar"><button type="button" class="back-link" id="btn-login-back">${backSvg}<span>Back</span></button></div>`
+            : "";
+
+          const savedHtml = saved.length > 0 ? `
+            <div class="saved-section${chooserMode ? "" : " below-form"}">
+              ${chooserMode ? "" : `<p class="schedule-label">Saved accounts</p>`}
+              <div class="saved-list">
+                ${saved.map((acct) => {
+                  const isActive = Boolean(activeAcct && acct.toUpperCase() === activeAcct);
+                  return `
+                    <div class="saved-row" data-active="${isActive ? "true" : "false"}">
+                      <button type="button" class="saved-use" data-use-acct="${esc(acct)}" title="Sign in as ${esc(acct)}">
+                        <span class="saved-id">${esc(acct)}</span>
+                        ${isActive ? `<span class="saved-badge">Active</span>` : ""}
+                      </button>
+                      <button type="button" class="btn btn-secondary btn-sm" data-edit-acct="${esc(acct)}">Edit</button>
+                      <button type="button" class="btn btn-danger-ghost btn-sm" data-forget-acct="${esc(acct)}">Delete</button>
+                    </div>`;
+                }).join("")}
+              </div>
+              ${chooserMode ? `<button type="button" class="btn btn-secondary btn-md add-acct-btn" id="btn-toggle-add">+ Add another account</button>` : ""}
+            </div>` : "";
+
+          const formHtml = `
+            <div class="login-form-wrap${chooserMode ? " is-secondary" : ""}" id="login-form-wrap"${chooserMode ? " hidden" : ""}>
               <form id="login-form">
                 <div class="field-group">
                   <label class="field-label" for="login-user">Student ID</label>
@@ -3122,23 +3258,81 @@
                   </div>
                 </div>
                 <div class="field-group" style="margin-bottom:6px">
-                  <label class="field-label" for="login-pass">CAS password</label>
+                  <label class="field-label" for="login-pass">Password</label>
                   <div class="input-shell">
-                    <input id="login-pass" type="password" placeholder="Enter CAS password" autocomplete="current-password" />
+                    <input id="login-pass" type="password" placeholder="Enter password" autocomplete="current-password" />
                     <button type="button" class="reveal-btn" data-toggle-pw="login-pass">Show</button>
                   </div>
                 </div>
                 <div class="form-error" id="login-err">${esc(v.error || "")}</div>
-                <button type="submit" class="btn btn-primary btn-lg">Save & check in</button>
+                <div class="login-form-actions">
+                  ${chooserMode ? `<button type="button" class="btn btn-secondary btn-lg" id="btn-cancel-add" style="width:auto;padding:0 16px">Cancel</button>` : ""}
+                  <button type="submit" class="btn btn-primary btn-lg">Save & check in</button>
+                </div>
               </form>
-              ${savedHtml}
+            </div>`;
+
+          elCardBody.innerHTML = `
+            <div class="view-stage">
+              ${topBarHtml}
+              <h2 class="section-head" id="login-head" style="font-size:17px">${esc(v.heading || "Sign in")}</h2>
+              <p class="section-sub" id="login-sub">${esc(v.subtitle || "Login credentials · Saved locally")}</p>
+              ${chooserMode ? (savedHtml + formHtml) : (formHtml + savedHtml)}
             </div>`;
           wirePasswordToggles(elCardBody);
           const uInp = document.getElementById("login-user");
           const pInp = document.getElementById("login-pass");
           const errEl = document.getElementById("login-err");
           const subEl = document.getElementById("login-sub");
-          setTimeout(() => (v.prefillUser && v.focusPassword ? pInp : uInp).focus(), 40);
+          const headEl = document.getElementById("login-head");
+          const formWrap = document.getElementById("login-form-wrap");
+          const btnToggleAdd = document.getElementById("btn-toggle-add");
+          const btnCancelAdd = document.getElementById("btn-cancel-add");
+          const btnBack = document.getElementById("btn-login-back");
+
+          if (btnBack) {
+            btnBack.addEventListener("click", () => sendAction("cancel_account_switch"));
+          }
+
+          function openLoginForm(prefill, focusPw) {
+            if (formWrap) formWrap.hidden = false;
+            if (btnToggleAdd) btnToggleAdd.hidden = true;
+            if (typeof prefill === "string") uInp.value = prefill;
+            pInp.value = "";
+            errEl.textContent = "";
+            if (prefill) {
+              if (headEl) headEl.textContent = "Update password";
+              if (subEl) subEl.textContent = `Enter the updated password for ${prefill}`;
+            } else if (chooserMode) {
+              if (headEl) headEl.textContent = "Add account";
+              if (subEl) subEl.textContent = "Login credentials · Saved locally";
+            }
+            setTimeout(() => {
+              if (formWrap && formWrap.scrollIntoView) {
+                formWrap.scrollIntoView({ behavior: "smooth", block: "nearest" });
+              }
+              (focusPw ? pInp : uInp).focus();
+            }, 30);
+          }
+
+          if (!chooserMode) {
+            setTimeout(() => (v.prefillUser && v.focusPassword ? pInp : uInp).focus(), 40);
+          }
+
+          if (btnToggleAdd) {
+            btnToggleAdd.addEventListener("click", () => openLoginForm("", false));
+          }
+          if (btnCancelAdd) {
+            btnCancelAdd.addEventListener("click", () => {
+              if (formWrap) formWrap.hidden = true;
+              if (btnToggleAdd) btnToggleAdd.hidden = false;
+              uInp.value = "";
+              pInp.value = "";
+              errEl.textContent = "";
+              if (headEl) headEl.textContent = v.heading || "Accounts";
+              if (subEl) subEl.textContent = v.subtitle || "Select an account to sign in";
+            });
+          }
 
           document.getElementById("login-form").addEventListener("submit", async (e) => {
             e.preventDefault();
@@ -3158,20 +3352,16 @@
           elCardBody.querySelectorAll("[data-edit-acct]").forEach((b) => {
             b.addEventListener("click", () => {
               const acct = b.getAttribute("data-edit-acct") || "";
-              uInp.value = acct;
-              pInp.value = "";
-              errEl.textContent = "";
-              if (subEl) subEl.textContent = `Update password for ${acct}`;
-              pInp.focus();
+              openLoginForm(acct, true);
             });
           });
           elCardBody.querySelectorAll("[data-forget-acct]").forEach((b) => {
             b.addEventListener("click", async () => {
               const acct = b.getAttribute("data-forget-acct") || "";
               const ok = await confirmSheet(
-                "Forget account",
-                `Remove ${acct} from this device?`,
-                "Forget"
+                "Delete account",
+                `Remove ${acct} and its saved credentials from this device?`,
+                "Delete"
               );
               if (ok) sendAction("forget_account", { username: acct });
             });

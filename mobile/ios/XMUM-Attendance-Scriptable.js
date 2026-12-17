@@ -6,7 +6,7 @@
 // Runs directly on your iPhone over Campus Wi-Fi (Student / Student-5G) with iOS Keychain credentials.
 // Supports Smart Wi-Fi AP Refresh + post-refresh Room-AP Recheck via Apple Shortcuts.
 
-const SCRIPT_VERSION = "1.9.11";
+const SCRIPT_VERSION = "1.9.12";
 const REPO_SLUG = "mirkomilmukhtorov/xmum-attendance";
 const RELEASES_API_URL = `https://api.github.com/repos/${REPO_SLUG}/releases/latest`;
 const CAS_BASE = "https://cas.xmu.edu.my/lyuapServer";
@@ -32,6 +32,8 @@ const ROOM_RE = /^[A-Z0-9#._/\- ]{2,40}$/;
 const PIN_ERROR_RE = /code|pin|验证码|签到码|口令/i;
 const KEY_USER = "xmum_att_user";
 const KEY_PASS = "xmum_att_pass";
+const KEY_ACCOUNTS = "xmum_att_accounts_v1";
+const KEY_PASS_PREFIX = "xmum_att_pass_";
 const KEY_AP_HUD = "xmum_att_ap_hud";
 const UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
@@ -1345,31 +1347,234 @@ function buildCookieHeader(cookieMap) {
   return pairs.join("; ");
 }
 
-async function promptCredentials(existingUser = "") {
+function createKeychainAccountStore(kc = typeof Keychain !== "undefined" ? Keychain : null) {
+  const passKeyFor = (u) => `${KEY_PASS_PREFIX}${u}`;
+  const safeGet = (k) => {
+    try {
+      return kc && kc.contains(k) ? String(kc.get(k) || "") : "";
+    } catch {
+      return "";
+    }
+  };
+  const safeSet = (k, v) => {
+    if (!kc) return;
+    try {
+      kc.set(k, String(v));
+    } catch {}
+  };
+  const safeRemove = (k) => {
+    if (!kc) return;
+    try {
+      if (kc.contains(k)) kc.remove(k);
+    } catch {}
+  };
+
+  const readAccounts = () => {
+    const out = [];
+    const seen = new Set();
+    const raw = safeGet(KEY_ACCOUNTS);
+    if (raw) {
+      try {
+        const arr = JSON.parse(raw);
+        if (Array.isArray(arr)) {
+          for (const item of arr) {
+            const u = String(item || "").trim().toUpperCase();
+            if (u && !seen.has(u) && safeGet(passKeyFor(u))) {
+              seen.add(u);
+              out.push(u);
+            }
+          }
+        }
+      } catch {}
+    }
+    const legacyU = safeGet(KEY_USER).trim().toUpperCase();
+    const legacyP = safeGet(KEY_PASS);
+    if (legacyU && legacyP) {
+      if (!safeGet(passKeyFor(legacyU))) {
+        safeSet(passKeyFor(legacyU), legacyP);
+      }
+      if (!seen.has(legacyU)) {
+        seen.add(legacyU);
+        out.unshift(legacyU);
+      }
+    }
+    return out;
+  };
+
+  const writeOrder = (list) => {
+    const clean = [];
+    const seen = new Set();
+    for (const item of list) {
+      const u = String(item || "").trim().toUpperCase();
+      if (u && !seen.has(u)) {
+        seen.add(u);
+        clean.push(u);
+      }
+    }
+    if (clean.length === 0) {
+      safeRemove(KEY_ACCOUNTS);
+      safeRemove(KEY_USER);
+      safeRemove(KEY_PASS);
+    } else {
+      safeSet(KEY_ACCOUNTS, JSON.stringify(clean));
+      const active = clean[0];
+      const activePass = safeGet(passKeyFor(active));
+      if (activePass) {
+        safeSet(KEY_USER, active);
+        safeSet(KEY_PASS, activePass);
+      }
+    }
+    return clean;
+  };
+
+  const listAccounts = () => readAccounts();
+  const activeUser = () => {
+    const list = readAccounts();
+    return list.length > 0 ? list[0] : "";
+  };
+  const loadAccount = (username) => {
+    const u = String(username || "").trim().toUpperCase();
+    if (!u) return null;
+    const p = safeGet(passKeyFor(u));
+    return p ? { username: u, password: p } : null;
+  };
+  const loadActive = () => {
+    const u = activeUser();
+    return u ? loadAccount(u) : null;
+  };
+  const saveAccount = (username, password) => {
+    const u = String(username || "").trim().toUpperCase();
+    const p = String(password || "");
+    if (!u || !p) return null;
+    safeSet(passKeyFor(u), p);
+    const existing = readAccounts().filter((x) => x !== u);
+    writeOrder([u, ...existing]);
+    return { username: u, password: p };
+  };
+  const switchAccount = (username) => {
+    const u = String(username || "").trim().toUpperCase();
+    const rec = loadAccount(u);
+    if (!rec) return null;
+    const existing = readAccounts().filter((x) => x !== u);
+    writeOrder([u, ...existing]);
+    return rec;
+  };
+  const removeAccount = (username) => {
+    const u = String(username || "").trim().toUpperCase();
+    if (!u) return listAccounts();
+    const prev = readAccounts();
+    safeRemove(passKeyFor(u));
+    const remaining = prev.filter((x) => x !== u);
+    return writeOrder(remaining);
+  };
+
+  return {
+    listAccounts,
+    activeUser,
+    loadAccount,
+    loadActive,
+    saveAccount,
+    switchAccount,
+    removeAccount,
+  };
+}
+
+async function promptCredentials(existingUser = "", store = createKeychainAccountStore()) {
   const alert = new Alert();
-  alert.title = "XMUM Attendance";
-  alert.message = "Saved locally in iOS Keychain.";
+  alert.title = existingUser ? `Update ${existingUser}` : "Sign in";
+  alert.message = "Login credentials · Saved locally in iOS Keychain.";
   alert.addTextField("Student ID (e.g. CST2309001)", existingUser);
-  alert.addSecureTextField("CAS Password", "");
-  alert.addAction("Save");
+  alert.addSecureTextField("Password", "");
+  alert.addAction("Save & Check In");
   alert.addCancelAction("Cancel");
   const idx = await alert.presentAlert();
   if (idx === -1) return null;
   const u = (alert.textFieldValue(0) || "").trim().toUpperCase();
   const p = alert.textFieldValue(1) || "";
   if (!u || !p) return null;
-  Keychain.set(KEY_USER, u);
-  Keychain.set(KEY_PASS, p);
-  return { username: u, password: p };
+  return store.saveAccount(u, p);
 }
 
-async function ensureCredentials(forceReset = false) {
-  const savedUser = Keychain.contains(KEY_USER) ? Keychain.get(KEY_USER) : "";
-  const savedPass = Keychain.contains(KEY_PASS) ? Keychain.get(KEY_PASS) : "";
-  if (!forceReset && savedUser && savedPass) {
-    return { username: savedUser, password: savedPass };
+async function presentAccountManager({ allowCancel = true, store = createKeychainAccountStore() } = {}) {
+  while (true) {
+    const accounts = store.listAccounts();
+    const active = store.activeUser();
+    if (accounts.length === 0) {
+      const created = await promptCredentials("", store);
+      if (created) return { action: "switched", creds: created };
+      return { action: allowCancel ? "signed_out" : "cancel", creds: null };
+    }
+
+    const sheet = new Alert();
+    sheet.title = allowCancel ? "Accounts" : "Choose Account";
+    sheet.message = allowCancel
+      ? "Select an account to sign in, add another, or delete a saved account."
+      : "Select an account to sign in.";
+
+    for (const u of accounts) {
+      sheet.addAction(u === active ? `✓ ${u}` : u);
+    }
+    const addIdx = accounts.length;
+    sheet.addAction("+ Add / Update Account");
+    const delIdx = accounts.length + 1;
+    sheet.addDestructiveAction("Delete Account…");
+    sheet.addCancelAction(allowCancel ? "Back" : "Cancel");
+
+    const choice = await sheet.presentSheet();
+    if (choice === -1) {
+      return { action: allowCancel ? "back" : "cancel", creds: null };
+    }
+    if (choice < accounts.length) {
+      const picked = store.switchAccount(accounts[choice]);
+      if (picked) return { action: "switched", creds: picked };
+      continue;
+    }
+    if (choice === addIdx) {
+      const created = await promptCredentials("", store);
+      if (created) return { action: "switched", creds: created };
+      continue;
+    }
+    if (choice === delIdx) {
+      let target = accounts[0];
+      if (accounts.length > 1) {
+        const pickDel = new Alert();
+        pickDel.title = "Delete Account";
+        pickDel.message = "Choose a saved account to remove from this iPhone.";
+        for (const u of accounts) pickDel.addDestructiveAction(u);
+        pickDel.addCancelAction("Cancel");
+        const dChoice = await pickDel.presentSheet();
+        if (dChoice === -1) continue;
+        target = accounts[dChoice];
+      }
+      const confirmDel = new Alert();
+      confirmDel.title = `Delete ${target}?`;
+      confirmDel.message = "Saved login credentials for this account will be removed from iOS Keychain.";
+      confirmDel.addDestructiveAction("Delete");
+      confirmDel.addCancelAction("Cancel");
+      if ((await confirmDel.presentAlert()) === 0) {
+        const remaining = store.removeAccount(target);
+        if (remaining.length === 0) {
+          allowCancel = false;
+        } else if (target === active) {
+          allowCancel = false;
+        }
+      }
+    }
   }
-  return promptCredentials(savedUser);
+}
+
+async function ensureCredentials(forceReset = false, { interactive = true, store = createKeychainAccountStore() } = {}) {
+  const accounts = store.listAccounts();
+  if (forceReset) {
+    return promptCredentials(store.activeUser(), store);
+  }
+  if (interactive && accounts.length > 1) {
+    const picked = await presentAccountManager({ allowCancel: false, store });
+    return picked && picked.action === "switched" ? picked.creds : null;
+  }
+  const active = store.loadActive();
+  if (active) return active;
+  return promptCredentials("", store);
 }
 
 async function loginCasScriptable(username, password) {
@@ -1985,6 +2190,7 @@ async function presentIosSheet(
   let statsCache = null;
   let statsLoading = false;
   let statsError = "";
+  let requestedAccountAction = false;
 
   const toneColor = (t) => (t === "success" ? accent : t === "warn" ? warn : t === "danger" ? danger : t === "info" ? info : muted);
 
@@ -2026,20 +2232,19 @@ async function presentIosSheet(
     // Apple Day + Stats Switcher Row
     if (typeof loadDay === "function" || typeof loadStats === "function") {
       const tabRow = new UITableRow();
-      tabRow.height = 46;
+      tabRow.height = 48;
       tabRow.backgroundColor = segBg;
       const days = [
-        ["yesterday", "Yesterday"],
-        ["today", "Today"],
-        ["tomorrow", "Tomorrow"],
+        ["yesterday", "Yesterday", 27],
+        ["today", "Today", 23],
+        ["tomorrow", "Tomorrow", 27],
       ];
-      if (typeof loadStats === "function") days.push(["stats", "Stats"]);
-      const weight = Math.floor(100 / days.length);
-      for (const [key, label] of days) {
+      if (typeof loadStats === "function") days.push(["stats", "Stats", 23]);
+      for (const [key, label, weight] of days) {
         const isSel = activeDay === key;
         const btn = tabRow.addButton(isSel ? `● ${label}` : label);
         btn.centerAligned();
-        btn.widthWeight = weight;
+        btn.widthWeight = days.length === 4 ? weight : Math.floor(100 / days.length);
         btn.onTap = async () => {
           if (activeDay === key) return;
           activeDay = key;
@@ -2175,12 +2380,12 @@ async function presentIosSheet(
         const nowParts = getMytParts();
         for (const c of activeClasses) {
           const row = new UITableRow();
-          row.height = 64;
+          row.height = 66;
           const courseTitle = `${c.courseCode || ""} ${c.courseName || "Class"}`.trim();
           const timeRange = `${c.startClassTime || "--:--"} – ${c.endClassTime || "--:--"}`;
           const room = c.roomName || c.roomNumber || "Campus";
           const mainCell = row.addText(courseTitle, `${timeRange}  ·  ${room}`);
-          mainCell.widthWeight = 72;
+          mainCell.widthWeight = 70;
           mainCell.titleFont = Font.semiboldSystemFont(15);
           mainCell.subtitleFont = Font.systemFont(12);
           mainCell.titleColor = ink;
@@ -2207,7 +2412,7 @@ async function presentIosSheet(
               : "Ended"
             : "Not Open";
           const badgeCell = row.addText(badge);
-          badgeCell.widthWeight = 28;
+          badgeCell.widthWeight = 30;
           badgeCell.rightAligned();
           badgeCell.titleFont = Font.semiboldSystemFont(13);
           badgeCell.titleColor = signed ? accent : open ? warn : badge === "Absent" ? danger : badge === "Upcoming" ? info : muted;
@@ -2242,18 +2447,32 @@ async function presentIosSheet(
 
     if (typeof onSwitchAccount === "function") {
       const acctRow = new UITableRow();
-      acctRow.height = 52;
+      acctRow.height = 54;
       acctRow.dismissOnSelect = true;
-      const acctCell = acctRow.addText("Switch Account");
-      acctCell.titleFont = Font.systemFont(15);
-      acctCell.titleColor = muted;
-      acctRow.onSelect = () => { onSwitchAccount(); };
+      const acctCell = acctRow.addText("Accounts", "Switch, add, or delete saved accounts");
+      acctCell.titleFont = Font.semiboldSystemFont(15);
+      acctCell.subtitleFont = Font.systemFont(12);
+      acctCell.titleColor = ink;
+      acctCell.subtitleColor = muted;
+      acctRow.onSelect = () => {
+        requestedAccountAction = true;
+      };
       table.addRow(acctRow);
     }
   };
 
-  rebuild();
-  await table.present(false);
+  while (true) {
+    rebuild();
+    await table.present(false);
+    if (requestedAccountAction && typeof onSwitchAccount === "function") {
+      requestedAccountAction = false;
+      const res = await onSwitchAccount();
+      if (res && res.action === "back") {
+        continue;
+      }
+    }
+    break;
+  }
   return true;
 }
 
@@ -2657,8 +2876,9 @@ async function runScriptable() {
   }
 
   const hudEnabled = Keychain.contains(KEY_AP_HUD) && Keychain.get(KEY_AP_HUD) === "1";
+  const accountStore = createKeychainAccountStore();
 
-  const creds = await ensureCredentials(opts.reset);
+  let creds = await ensureCredentials(opts.reset, { interactive, store: accountStore });
   if (!creds) {
     if (interactive) await notifyAndOutput("XMUM Attendance", "Setup cancelled.", false);
     else setShortcutOutput("CANCELLED");
@@ -2667,52 +2887,66 @@ async function runScriptable() {
   }
 
   const apCache = createScriptableApCache();
-  const flowResult = await executeAttendanceFlow(opts, {
-    creds,
-    interactive,
-    hudEnabled,
-    loginCas: loginCasScriptable,
-    fetchSemester: fetchSemesterId,
-    fetchClasses: fetchTodayClasses,
-    fetchClassesForDate,
-    fetchAttendanceSummary: fetchAttendanceSummaryScriptable,
-    fetchAcademicCalendar,
-    submitAttendance: (session, payload) =>
-      acadApi(session, "/mobile/api/jwxt-ktkq/mobile/attendanceStudent/updateStuAttendance", "POST", payload),
-    promptPin: async (courseLabel) => {
-      const pinAlert = new Alert();
-      pinAlert.title = "Attendance PIN";
-      pinAlert.message = courseLabel;
-      pinAlert.addTextField("PIN", "");
-      pinAlert.addAction("Sign In");
-      pinAlert.addCancelAction("Cancel");
-      if ((await pinAlert.presentAlert()) === -1) return "";
-      return (pinAlert.textFieldValue(0) || "").trim();
-    },
-    promptUpdateCreds: async (username) => {
-      const retry = new Alert();
-      retry.title = "CAS Login Failed";
-      retry.message = "Update saved Keychain login?";
-      retry.addAction("Update");
-      retry.addCancelAction("Close");
-      if ((await retry.presentAlert()) === 0) {
-        await promptCredentials(username);
-      }
-    },
-    onSwitchAccount: () => {
-      promptCredentials(creds.username).catch(() => {});
-    },
-    notify: (title, body, isInteractive, extra = {}) =>
-      notifyAndOutput(title, body, isInteractive, {
-        ...extra,
-        skipLocalNotification: !isInteractive && Boolean(opts.shortcutNotifies),
-      }),
-    setShortcutOutput,
-    loadCache: () => apCache.load(),
-    saveCache: (data) => apCache.save(data),
-    fetchRoomAps: fetchRoomApsScriptable,
-    postRoomAp: postRoomApScriptable,
-  });
+  let flowResult = null;
+  while (creds) {
+    let nextCreds = null;
+    flowResult = await executeAttendanceFlow(opts, {
+      creds,
+      interactive,
+      hudEnabled,
+      loginCas: loginCasScriptable,
+      fetchSemester: fetchSemesterId,
+      fetchClasses: fetchTodayClasses,
+      fetchClassesForDate,
+      fetchAttendanceSummary: fetchAttendanceSummaryScriptable,
+      fetchAcademicCalendar,
+      submitAttendance: (session, payload) =>
+        acadApi(session, "/mobile/api/jwxt-ktkq/mobile/attendanceStudent/updateStuAttendance", "POST", payload),
+      promptPin: async (courseLabel) => {
+        const pinAlert = new Alert();
+        pinAlert.title = "Attendance PIN";
+        pinAlert.message = courseLabel;
+        pinAlert.addTextField("PIN", "");
+        pinAlert.addAction("Sign In");
+        pinAlert.addCancelAction("Cancel");
+        if ((await pinAlert.presentAlert()) === -1) return "";
+        return (pinAlert.textFieldValue(0) || "").trim();
+      },
+      promptUpdateCreds: async (username) => {
+        const retry = new Alert();
+        retry.title = "Login Failed";
+        retry.message = "Update saved Keychain login?";
+        retry.addAction("Update");
+        retry.addCancelAction("Close");
+        if ((await retry.presentAlert()) === 0) {
+          const updated = await promptCredentials(username, accountStore);
+          if (updated) nextCreds = updated;
+        }
+      },
+      onSwitchAccount: async () => {
+        const picked = await presentAccountManager({ allowCancel: true, store: accountStore });
+        if (picked && picked.action === "switched" && picked.creds) {
+          nextCreds = picked.creds;
+        }
+        return picked;
+      },
+      notify: (title, body, isInteractive, extra = {}) =>
+        notifyAndOutput(title, body, isInteractive, {
+          ...extra,
+          skipLocalNotification: !isInteractive && Boolean(opts.shortcutNotifies),
+        }),
+      setShortcutOutput,
+      loadCache: () => apCache.load(),
+      saveCache: (data) => apCache.save(data),
+      fetchRoomAps: fetchRoomApsScriptable,
+      postRoomAp: postRoomApScriptable,
+    });
+    if (nextCreds) {
+      creds = nextCreds;
+      continue;
+    }
+    break;
+  }
 
   // Never slow down or interfere with intermediate REFRESH_WIFI passes
   if (!flowResult || flowResult.outcome !== "refresh_wifi") {
@@ -2777,6 +3011,7 @@ if (typeof module !== "undefined" && module.exports) {
     parseAcademicCalendar,
     getDateCalendarInfo,
     computeAttendanceSummary,
+    createKeychainAccountStore,
     executeAttendanceFlow,
   };
 }

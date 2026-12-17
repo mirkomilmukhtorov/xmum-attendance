@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.InputType
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -30,11 +31,14 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -85,6 +89,10 @@ class MainActivity : AppCompatActivity() {
     private var updateBannerDismissed = false
     private var checkinInFlight = false
     private var isLoginScreen = false
+    private var loginCanGoBack = false
+    private var loginPrevUser: String = ""
+    private var loginPrevDayKey: String = "today"
+    private var loginPrevDayOffset: Long = 0L
 
     private val cBg = Color.parseColor("#F5F5F7")
     private val cSurface = Color.parseColor("#FFFFFF")
@@ -167,9 +175,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun currentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.9.11"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.9.12"
         } catch (_: Exception) {
-            "1.9.11"
+            "1.9.12"
         }
     }
 
@@ -190,18 +198,23 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
 
         // Seamless Apple Craft Light Top Bar (matches xmum-att.vercel.app & macOS app)
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(cBg)
-            setPadding(dp(20), dp(18), dp(20), dp(12))
+            setPadding(dp(16), dp(14), dp(16), dp(10))
         }
         val logoWrap = FrameLayout(this).apply {
             background = roundedBg(cSurface, 12, cBorder, 1)
             setPadding(dp(4), dp(4), dp(4), dp(4))
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginEnd = dp(12) }
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply { marginEnd = dp(10) }
         }
         val logo = ImageView(this).apply {
             setImageResource(R.drawable.ic_xmum_logo)
@@ -214,19 +227,25 @@ class MainActivity : AppCompatActivity() {
 
         val titleStack = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
         }
         val titleView = TextView(this).apply {
             text = "XMUM Attendance"
             setTextColor(cText)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17.5f)
             setTypeface(Typeface.DEFAULT_BOLD)
             letterSpacing = -0.025f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
         headerMeta = TextView(this).apply {
             text = "v${currentVersionName()}"
             setTextColor(cSubtle)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
         titleStack.addView(titleView)
         titleStack.addView(headerMeta)
@@ -247,6 +266,8 @@ class MainActivity : AppCompatActivity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTypeface(null, Typeface.BOLD)
             maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            maxWidth = dp(132)
         }
         wifiChipWrap.addView(wifiDotView)
         wifiChipWrap.addView(wifiChipText)
@@ -263,7 +284,7 @@ class MainActivity : AppCompatActivity() {
         }
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(4), dp(18), dp(22))
+            setPadding(dp(16), dp(4), dp(16), dp(20))
         }
 
         updateBannerSlot = LinearLayout(this).apply {
@@ -277,7 +298,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             background = roundedBg(cSurface, 20, cBorder, 1)
             elevation = dp(2).toFloat()
-            setPadding(dp(18), dp(16), dp(18), dp(16))
+            setPadding(dp(16), dp(14), dp(16), dp(16))
         }
 
         segContainer = buildAppleSegmentedControl()
@@ -312,6 +333,18 @@ class MainActivity : AppCompatActivity() {
         scroll.addView(body)
         root.addView(scroll)
         setContentView(root)
+        ViewCompat.requestApplyInsets(root)
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (isLoginScreen && loginCanGoBack) {
+                    restoreFromLoginScreen()
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                }
+            }
+        })
 
         refreshWifiChipAsync()
 
@@ -353,6 +386,9 @@ class MainActivity : AppCompatActivity() {
 
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            // Must sit above segThumb (elevation 1dp) so Android Z-order never draws the white pill over the selected tab text.
+            elevation = dp(2).toFloat()
+            outlineProvider = null
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -365,6 +401,10 @@ class MainActivity : AppCompatActivity() {
             val tab = TextView(this).apply {
                 text = label
                 gravity = Gravity.CENTER
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                includeFontPadding = false
+                setPadding(dp(2), 0, dp(2), 0)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                 setTextColor(if (key == activeDayKey) cText else cMuted)
                 setTypeface(null, if (key == activeDayKey) Typeface.BOLD else Typeface.NORMAL)
@@ -779,8 +819,9 @@ class MainActivity : AppCompatActivity() {
         btn = makeButton("Update", primary = true) {
             startInAppUpdate(autoMode = false)
         }.apply {
-            setPadding(dp(14), dp(6), dp(14), dp(6))
-            minHeight = dp(34)
+            setPadding(dp(14), 0, dp(14), 0)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34))
         }
 
         topRow.addView(copyCol)
@@ -803,13 +844,29 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun resetSessionCaches() {
+        currentSession = null
+        currentSemester = null
+        scheduleCache.clear()
+        statsCache = null
+        calendarCache = null
+        prewarmRunning = false
+        lastTodayOutcome = null
+    }
+
     private fun startInitialFlow() {
+        val accounts = credStore.listAccounts()
+        val autoFromWidget = intent?.getBooleanExtra(EXTRA_AUTO_CHECKIN, false) == true
+        if (accounts.size > 1 && !autoFromWidget) {
+            showLoginScreen(allowBack = false, chooserMode = true)
+            return
+        }
         val saved = credStore.load()
         if (saved != null) {
             headerMeta.text = "v${currentVersionName()} · ${saved.first}"
             runCheckinFlow()
         } else {
-            showLoginScreen()
+            showLoginScreen(allowBack = false, chooserMode = false)
         }
     }
 
@@ -818,11 +875,19 @@ class MainActivity : AppCompatActivity() {
             text = label
             isAllCaps = false
             stateListAnimator = null
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            includeFontPadding = false
             setTextColor(if (primary) Color.WHITE else cText)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setTypeface(null, Typeface.BOLD)
             background = roundedBg(if (primary) cPrimary else cSecBg, 22)
-            setPadding(dp(18), dp(10), dp(18), dp(10))
+            setPadding(dp(14), dp(8), dp(14), dp(8))
             attachApplePressScale(this)
             setOnClickListener { onClick() }
         }
@@ -831,11 +896,15 @@ class MainActivity : AppCompatActivity() {
     private fun makePill(label: String, bg: Int, fg: Int): TextView {
         return TextView(this).apply {
             text = label
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            includeFontPadding = false
             setTextColor(fg)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTypeface(null, Typeface.BOLD)
             background = roundedBg(bg, 999)
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setPadding(dp(10), dp(5), dp(10), dp(5))
         }
     }
 
@@ -849,18 +918,17 @@ class MainActivity : AppCompatActivity() {
     private fun renderFooter() {
         footerContainer.removeAllViews()
         val checkBtn = makeButton("Check in", primary = true) { runCheckinFlow() }.apply {
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setPadding(dp(10), 0, dp(10), 0)
             layoutParams = LinearLayout.LayoutParams(0, dp(46), 1.2f).apply { marginEnd = dp(8) }
         }
         val portalBtn = makeButton("Portal", primary = false) { openPortalInBrowser() }.apply {
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setPadding(dp(10), 0, dp(10), 0)
             layoutParams = LinearLayout.LayoutParams(0, dp(46), 0.9f).apply { marginEnd = dp(8) }
         }
         val switchBtn = makeButton("Account", primary = false) {
-            val saved = credStore.load()
-            showLoginScreen(prefillUser = saved?.first.orEmpty())
+            showLoginScreen(allowBack = true, chooserMode = true)
         }.apply {
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setPadding(dp(10), 0, dp(10), 0)
             layoutParams = LinearLayout.LayoutParams(0, dp(46), 0.95f)
         }
         footerContainer.addView(checkBtn)
@@ -941,9 +1009,9 @@ class MainActivity : AppCompatActivity() {
             } catch (_: Exception) {
             }
         }.apply {
-            setPadding(dp(12), dp(6), dp(12), dp(6))
-            minHeight = dp(34)
+            setPadding(dp(12), 0, dp(12), 0)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34))
         }
         row.addView(copy)
         row.addView(hideTv)
@@ -952,70 +1020,153 @@ class MainActivity : AppCompatActivity() {
         widgetPromptSlot.visibility = View.VISIBLE
     }
 
-    private fun showLoginScreen(prefillUser: String = "", errorMessage: String = "") {
+    private fun restoreFromLoginScreen() {
+        val active = credStore.activeUsername()
+        if (active.isEmpty() || (loginPrevUser.isNotEmpty() && active != loginPrevUser)) {
+            if (active.isNotEmpty()) {
+                runCheckinFlow()
+            } else {
+                showLoginScreen(allowBack = false, chooserMode = false)
+            }
+            return
+        }
+        isLoginScreen = false
+        loginCanGoBack = false
+        headerMeta.text = "v${currentVersionName()} · $active"
+        segContainer.visibility = View.VISIBLE
+        when {
+            loginPrevDayKey == "stats" && statsCache != null -> {
+                updateSegmentedSelection("stats", animate = false)
+                renderStatsScreen(statsCache!!)
+            }
+            loginPrevDayOffset == 0L && lastTodayOutcome != null -> {
+                activeDayOffset = 0L
+                updateSegmentedSelection("today", animate = false)
+                renderTodayOutcome(lastTodayOutcome!!, active, RoomApManager.readCurrentWifiInfo(this), null)
+            }
+            else -> {
+                val iso = AttendanceClient.getMytDateIso(loginPrevDayOffset)
+                val cached = scheduleCache[iso]
+                if (cached != null) {
+                    activeDayOffset = loginPrevDayOffset
+                    updateSegmentedSelection(dayKeyForOffset(loginPrevDayOffset), animate = false)
+                    renderScheduleOnly(loginPrevDayOffset, iso, cached)
+                } else {
+                    runCheckinFlow()
+                }
+            }
+        }
+    }
+
+    private fun showLoginScreen(
+        prefillUser: String = "",
+        errorMessage: String = "",
+        allowBack: Boolean = false,
+        chooserMode: Boolean = false
+    ) {
+        val cleanPrefill = prefillUser.trim().uppercase()
+        val accounts = credStore.listAccounts()
+        val activeAcct = credStore.activeUsername()
+        if (allowBack && !isLoginScreen) {
+            loginPrevUser = activeAcct
+            loginPrevDayKey = activeDayKey
+            loginPrevDayOffset = activeDayOffset
+        }
         activeReqId++
         checkinInFlight = false
         isLoginScreen = true
-        activeDayOffset = 0L
-        currentSession = null
-        currentSemester = null
-        scheduleCache.clear()
-        statsCache = null
-        calendarCache = null
-        prewarmRunning = false
-        lastTodayOutcome = null
+        if (!allowBack) {
+            loginCanGoBack = false
+            loginPrevUser = ""
+            activeDayOffset = 0L
+            resetSessionCaches()
+        } else {
+            loginCanGoBack = activeAcct.isNotEmpty() && (loginPrevUser.isEmpty() || accounts.contains(loginPrevUser))
+        }
+
         segContainer.visibility = View.GONE
         headerMeta.text = "v${currentVersionName()}"
         cardContainer.removeAllViews()
         footerContainer.removeAllViews()
         refreshWidgetPrompt()
 
-        cardContainer.addView(TextView(this).apply {
-            text = "Sign in"
+        val useChooser = chooserMode && accounts.isNotEmpty() && cleanPrefill.isEmpty() && errorMessage.isEmpty()
+
+        if (loginCanGoBack) {
+            val topBar = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(6) }
+            }
+            val backBtn = TextView(this).apply {
+                text = "‹ Back"
+                setTextColor(cPrimary)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                setTypeface(null, Typeface.BOLD)
+                setPadding(dp(8), dp(6), dp(12), dp(6))
+                background = roundedBg(cSuccessBg, 999)
+                attachApplePressScale(this)
+                setOnClickListener { restoreFromLoginScreen() }
+            }
+            topBar.addView(backBtn)
+            cardContainer.addView(topBar)
+        }
+
+        val defaultHeading = when {
+            cleanPrefill.isNotEmpty() -> "Update password"
+            useChooser && loginCanGoBack -> "Accounts"
+            useChooser -> "Choose account"
+            else -> "Sign in"
+        }
+        val defaultSubtitle = when {
+            cleanPrefill.isNotEmpty() -> cleanPrefill
+            useChooser && loginCanGoBack -> "Switch, add, or remove saved accounts"
+            useChooser -> "Select an account to sign in"
+            else -> "Login credentials · Saved locally"
+        }
+
+        val headView = TextView(this).apply {
+            text = defaultHeading
             setTextColor(cText)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
             setTypeface(Typeface.DEFAULT_BOLD)
             letterSpacing = -0.025f
-        })
-        cardContainer.addView(TextView(this).apply {
-            text = "XMUM CAS · Saved locally"
+        }
+        val subView = TextView(this).apply {
+            text = defaultSubtitle
             setTextColor(cMuted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setPadding(0, dp(4), 0, dp(18))
-        })
+            setPadding(0, dp(4), 0, dp(14))
+        }
+        cardContainer.addView(headView)
+        cardContainer.addView(subView)
 
-        cardContainer.addView(TextView(this).apply {
-            text = "Student ID"
-            setTextColor(cText)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setTypeface(null, Typeface.BOLD)
-            setPadding(0, 0, 0, dp(6))
-        })
+        val formWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (useChooser) View.GONE else View.VISIBLE
+        }
+        var addAccountBtn: Button? = null
+
         val userInput = EditText(this).apply {
             hint = "CST2309001"
             setHintTextColor(cSubtle)
-            setText(prefillUser)
+            setText(cleanPrefill)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
             background = roundedBg(cSurface, 12, cInputBorder, 1)
-            setPadding(dp(14), dp(13), dp(14), dp(13))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
             setTextColor(cText)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(14) }
+            ).apply { bottomMargin = dp(12) }
             setOnFocusChangeListener { v, hasFocus ->
                 v.background = roundedBg(cSurface, 12, if (hasFocus) cPrimary else cInputBorder, if (hasFocus) 2 else 1)
             }
         }
-
-        cardContainer.addView(TextView(this).apply {
-            text = "CAS Password"
-            setTextColor(cText)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setTypeface(null, Typeface.BOLD)
-            setPadding(0, 0, 0, dp(6))
-        })
         val passWrap = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1024,15 +1175,15 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(10) }
+            ).apply { bottomMargin = dp(8) }
         }
         var passVisible = false
         val passInput = EditText(this).apply {
-            hint = "Enter CAS password"
+            hint = "Enter password"
             setHintTextColor(cSubtle)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             background = null
-            setPadding(0, dp(11), dp(8), dp(11))
+            setPadding(0, dp(10), dp(8), dp(10))
             setTextColor(cText)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -1067,6 +1218,215 @@ class MainActivity : AppCompatActivity() {
             visibility = if (errorMessage.isNotEmpty()) View.VISIBLE else View.GONE
             setPadding(0, dp(2), 0, dp(10))
         }
+
+        fun revealForm(prefill: String, focusPassword: Boolean) {
+            formWrap.visibility = View.VISIBLE
+            addAccountBtn?.visibility = View.GONE
+            userInput.setText(prefill)
+            passInput.setText("")
+            errView.text = ""
+            errView.visibility = View.GONE
+            if (prefill.isNotEmpty()) {
+                headView.text = "Update password"
+                subView.text = "Enter the updated password for $prefill"
+            } else if (useChooser) {
+                headView.text = "Add account"
+                subView.text = "Login credentials · Saved locally"
+            }
+            (if (focusPassword) passInput else userInput).requestFocus()
+        }
+
+        val savedSection = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            if (!useChooser) {
+                setPadding(0, dp(14), 0, 0)
+            }
+        }
+        if (accounts.isNotEmpty()) {
+            if (!useChooser) {
+                savedSection.addView(View(this).apply {
+                    setBackgroundColor(cDivider)
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        dp(1)
+                    ).apply { bottomMargin = dp(12) }
+                })
+                savedSection.addView(TextView(this).apply {
+                    text = "Saved accounts"
+                    setTextColor(cSubtle)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setTypeface(null, Typeface.BOLD)
+                    setPadding(0, 0, 0, dp(8))
+                })
+            }
+            for (acct in accounts) {
+                val isActive = acct == activeAcct
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = roundedBg(
+                        if (isActive) cSuccessBg else cBg,
+                        14,
+                        if (isActive) cSuccessBorder else cBorder,
+                        1
+                    )
+                    setPadding(dp(12), dp(8), dp(8), dp(8))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(8) }
+                }
+                val leftTap = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        marginEnd = dp(6)
+                    }
+                    setPadding(0, dp(4), 0, dp(4))
+                    attachApplePressScale(this)
+                    setOnClickListener {
+                        if (credStore.switchTo(acct) != null) {
+                            loginCanGoBack = false
+                            loginPrevUser = ""
+                            resetSessionCaches()
+                            headerMeta.text = "v${currentVersionName()} · $acct"
+                            runCheckinFlow()
+                        }
+                    }
+                }
+                leftTap.addView(TextView(this).apply {
+                    text = acct
+                    fontFeatureSettings = "tnum"
+                    setTextColor(cText)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    setTypeface(null, Typeface.BOLD)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                if (isActive) {
+                    leftTap.addView(makePill("Active", cSurface, cSuccessFg).apply {
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                        setPadding(dp(7), dp(3), dp(7), dp(3))
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { marginStart = dp(6) }
+                    })
+                }
+                val editBtn = makeButton("Edit", primary = false) {
+                    revealForm(acct, focusPassword = true)
+                }.apply {
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setPadding(dp(10), 0, dp(10), 0)
+                    background = roundedBg(cSurface, 999, cBorder, 1)
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        dp(32)
+                    ).apply { marginEnd = dp(6) }
+                }
+                val delBtn = makeButton("Delete", primary = false) {
+                    AlertDialog.Builder(this)
+                        .setTitle("Delete account")
+                        .setMessage("Remove $acct and its saved credentials from this device?")
+                        .setPositiveButton("Delete") { _, _ ->
+                            val hadBack = loginCanGoBack
+                            val prevU = loginPrevUser
+                            credStore.removeAccount(acct)
+                            val remaining = credStore.listAccounts()
+                            if (remaining.isEmpty()) {
+                                showLoginScreen(allowBack = false, chooserMode = false)
+                            } else {
+                                val keepBack = hadBack && prevU.isNotEmpty() && prevU != acct && remaining.contains(prevU)
+                                showLoginScreen(allowBack = keepBack, chooserMode = true)
+                            }
+                        }
+                        .setNegativeButton("Cancel", null)
+                        .show()
+                }.apply {
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setTextColor(cDangerFg)
+                    setPadding(dp(10), 0, dp(10), 0)
+                    background = roundedBg(cDangerBg, 999, cDangerBorder, 1)
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        dp(32)
+                    )
+                }
+                row.addView(leftTap)
+                row.addView(editBtn)
+                row.addView(delBtn)
+                savedSection.addView(row)
+            }
+            if (useChooser) {
+                addAccountBtn = makeButton("+ Add another account", primary = false) {
+                    revealForm("", focusPassword = false)
+                }.apply {
+                    setPadding(dp(14), 0, dp(14), 0)
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        dp(44)
+                    ).apply { topMargin = dp(4) }
+                }
+                savedSection.addView(addAccountBtn)
+            }
+        }
+
+        if (useChooser) {
+            formWrap.addView(View(this).apply {
+                setBackgroundColor(cDivider)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    dp(1)
+                ).apply {
+                    topMargin = dp(12)
+                    bottomMargin = dp(12)
+                }
+            })
+        }
+        formWrap.addView(TextView(this).apply {
+            text = "Student ID"
+            setTextColor(cText)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, 0, 0, dp(6))
+        })
+        formWrap.addView(userInput)
+        formWrap.addView(TextView(this).apply {
+            text = "Password"
+            setTextColor(cText)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, 0, 0, dp(6))
+        })
+        formWrap.addView(passWrap)
+        formWrap.addView(errView)
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(4) }
+        }
+        if (useChooser) {
+            btnRow.addView(makeButton("Cancel", primary = false) {
+                formWrap.visibility = View.GONE
+                addAccountBtn?.visibility = View.VISIBLE
+                userInput.setText("")
+                passInput.setText("")
+                errView.text = ""
+                errView.visibility = View.GONE
+                headView.text = defaultHeading
+                subView.text = defaultSubtitle
+            }.apply {
+                setPadding(dp(16), 0, dp(16), 0)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    dp(46)
+                ).apply { marginEnd = dp(8) }
+            })
+        }
         val saveBtn = makeButton("Save & Check In", primary = true) {
             val u = userInput.text.toString().trim().uppercase()
             val p = passInput.text.toString()
@@ -1076,16 +1436,25 @@ class MainActivity : AppCompatActivity() {
                 return@makeButton
             }
             credStore.save(u, p)
+            loginCanGoBack = false
+            loginPrevUser = ""
+            resetSessionCaches()
             headerMeta.text = "v${currentVersionName()} · $u"
             runCheckinFlow()
         }.apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48))
+            setPadding(dp(14), 0, dp(14), 0)
+            layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f)
         }
+        btnRow.addView(saveBtn)
+        formWrap.addView(btnRow)
 
-        cardContainer.addView(userInput)
-        cardContainer.addView(passWrap)
-        cardContainer.addView(errView)
-        cardContainer.addView(saveBtn)
+        if (useChooser) {
+            cardContainer.addView(savedSection)
+            cardContainer.addView(formWrap)
+        } else {
+            cardContainer.addView(formWrap)
+            if (accounts.isNotEmpty()) cardContainer.addView(savedSection)
+        }
         animateContentReveal(cardContainer)
     }
 
@@ -1301,10 +1670,11 @@ class MainActivity : AppCompatActivity() {
         val prevBtn = TextView(this).apply {
             text = "‹"
             gravity = Gravity.CENTER
+            includeFontPadding = false
             setTextColor(cMuted)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
             background = roundedBg(cPlatter, 999)
-            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
+            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32))
             attachApplePressScale(this)
             setOnClickListener { loadScheduleOffset(activeDayOffset - 1L) }
         }
@@ -1313,15 +1683,18 @@ class MainActivity : AppCompatActivity() {
             setTextColor(cText)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             setTypeface(null, Typeface.BOLD)
-            setPadding(dp(8), 0, dp(8), 0)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(7), 0, dp(7), 0)
         }
         val nextBtn = TextView(this).apply {
             text = "›"
             gravity = Gravity.CENTER
+            includeFontPadding = false
             setTextColor(cMuted)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
             background = roundedBg(cPlatter, 999)
-            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
+            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32))
             attachApplePressScale(this)
             setOnClickListener { loadScheduleOffset(activeDayOffset + 1L) }
         }
@@ -1359,6 +1732,11 @@ class MainActivity : AppCompatActivity() {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 setPadding(dp(8), dp(3), dp(8), dp(3))
                 maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(6) }
             })
         } else if (statusText.isNotBlank()) {
             bar.addView(TextView(this).apply {
@@ -1366,6 +1744,12 @@ class MainActivity : AppCompatActivity() {
                 setTextColor(if (statusSuccess) cSuccessFg else cSubtle)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 setTypeface(null, if (statusSuccess) Typeface.BOLD else Typeface.NORMAL)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(6) }
             })
         }
         return bar
@@ -1491,7 +1875,11 @@ class MainActivity : AppCompatActivity() {
             setTextColor(cText)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTypeface(null, Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
         }
         head.addView(semText)
         val avg = summary.overallRatePercent
@@ -1512,10 +1900,11 @@ class MainActivity : AppCompatActivity() {
         val refreshBtn = TextView(this).apply {
             text = "↻"
             gravity = Gravity.CENTER
+            includeFontPadding = false
             setTextColor(cMuted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             background = roundedBg(cPlatter, 999)
-            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
+            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32))
             attachApplePressScale(this)
             setOnClickListener { loadStatsTab(forceRefresh = true) }
         }
@@ -1556,6 +1945,7 @@ class MainActivity : AppCompatActivity() {
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                     setTypeface(null, Typeface.BOLD)
                     maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                         marginEnd = dp(8)
                     }
@@ -1805,7 +2195,7 @@ class MainActivity : AppCompatActivity() {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(11), 0, dp(11))
+                setPadding(0, dp(12), 0, dp(12))
             }
             val left = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -1818,6 +2208,8 @@ class MainActivity : AppCompatActivity() {
                 setTextColor(cText)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                 setTypeface(null, Typeface.BOLD)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
             })
             val room = cls.roomName.ifBlank { "Campus" }
             val timeRange = "${cls.startClassTime.ifBlank { "--:--" }} – ${cls.endClassTime.ifBlank { "--:--" }}"
@@ -1831,6 +2223,8 @@ class MainActivity : AppCompatActivity() {
                 fontFeatureSettings = "tnum"
                 setTextColor(cMuted)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
             })
             if (dayOffset == 0L) {
                 val cd = AttendanceClient.formatCountdown(cls, nowHHmm)
@@ -1843,11 +2237,12 @@ class MainActivity : AppCompatActivity() {
                             when (cdKind) {
                                 "live" -> cSuccessFg
                                 "soon" -> cWarnFg
-                                else -> cSubtle
+                                else -> cInfoFg
                             }
                         )
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                         setTypeface(null, if (cdKind == "later") Typeface.NORMAL else Typeface.BOLD)
+                        maxLines = 1
                     })
                 }
             }
@@ -1857,8 +2252,8 @@ class MainActivity : AppCompatActivity() {
             if (dayOffset == 0L && cls.isOpenForStudent) {
                 row.addView(makeButton("Check in", primary = true) { runCheckinFlow(targetSettingId = cls.settingId) }.apply {
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                    setPadding(dp(14), dp(6), dp(14), dp(6))
-                    minHeight = dp(34)
+                    setPadding(dp(12), 0, dp(12), 0)
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34))
                 })
             } else {
                 val (badgeTxt, bBg, bFg) = when {

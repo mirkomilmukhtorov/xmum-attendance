@@ -304,4 +304,47 @@ class AttendanceEngineTest {
         assertFalse(UpdateChecker.isTransientNetworkError(SecurityException("Refusing untrusted")))
         assertTrue(UpdateChecker.formatUpdateError(dnsErr).contains("Couldn't reach GitHub"))
     }
+
+    @Test
+    fun credentialVaultMigratesLegacySwitchesAndRemovesAccounts() {
+        // Legacy single-account migration
+        val migrated = CredentialStore.parseVault(
+            vaultJson = null,
+            legacyUser = "cst2309001",
+            legacyCt = "ct1",
+            legacyIv = "iv1"
+        )
+        assertEquals("CST2309001", migrated.active)
+        assertEquals(listOf("CST2309001"), migrated.orderedUsernames())
+
+        // Add second account -> becomes active & first in order
+        val added = CredentialStore.upsertVaultAccount(
+            migrated,
+            "ait2309002",
+            EncryptedAccountRecord("ct2", "iv2")
+        )
+        assertEquals("AIT2309002", added.active)
+        assertEquals(listOf("AIT2309002", "CST2309001"), added.orderedUsernames())
+
+        // Round-trip JSON serialization
+        val serialized = CredentialStore.serializeVault(added)
+        val reparsed = CredentialStore.parseVault(serialized, null, null, null)
+        assertEquals("AIT2309002", reparsed.active)
+        assertEquals(listOf("AIT2309002", "CST2309001"), reparsed.orderedUsernames())
+
+        // Switch back to first account
+        val switched = CredentialStore.switchVaultAccount(reparsed, "CST2309001")!!
+        assertEquals("CST2309001", switched.active)
+        assertEquals(listOf("CST2309001", "AIT2309002"), switched.orderedUsernames())
+
+        // Remove non-active preserves active
+        val removedOther = CredentialStore.removeVaultAccount(switched, "AIT2309002")
+        assertEquals("CST2309001", removedOther.active)
+        assertEquals(listOf("CST2309001"), removedOther.orderedUsernames())
+
+        // Remove active promotes remaining (or empties cleanly)
+        val removedLast = CredentialStore.removeVaultAccount(removedOther, "CST2309001")
+        assertEquals("", removedLast.active)
+        assertTrue(removedLast.orderedUsernames().isEmpty())
+    }
 }

@@ -4,15 +4,35 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import org.json.JSONArray
+import org.json.JSONObject
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+data class EncryptedAccountRecord(val ct: String, val iv: String)
+
+data class AccountVaultState(
+    val active: String,
+    val accounts: LinkedHashMap<String, EncryptedAccountRecord>
+) {
+    fun orderedUsernames(): List<String> {
+        val out = ArrayList<String>(accounts.size)
+        if (active.isNotEmpty() && accounts.containsKey(active)) {
+            out.add(active)
+        }
+        for (u in accounts.keys) {
+            if (u != active) out.add(u)
+        }
+        return out
+    }
+}
+
 /**
- * Local-only credential storage encrypted with hardware-backed Android Keystore (AES-256-GCM).
- * Preserved automatically across APK updates.
+ * Local-only multi-account credential storage encrypted with hardware-backed Android Keystore (AES-256-GCM).
+ * Preserved automatically across APK updates and migrates legacy single-account entries seamlessly.
  */
 class CredentialStore(context: Context) {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -23,7 +43,123 @@ class CredentialStore(context: Context) {
         private const val KEY_USER = "user"
         private const val KEY_PASS_CT = "pass_ct"
         private const val KEY_PASS_IV = "pass_iv"
+        private const val KEY_VAULT_JSON = "accounts_vault_v1"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
+
+        fun parseVault(
+            vaultJson: String?,
+            legacyUser: String?,
+            legacyCt: String?,
+            legacyIv: String?
+        ): AccountVaultState {
+            val accounts = LinkedHashMap<String, EncryptedAccountRecord>()
+            var active = ""
+            if (!vaultJson.isNullOrBlank()) {
+                try {
+                    val obj = JSONObject(vaultJson)
+                    active = obj.optString("active", "").trim().uppercase()
+                    val order = obj.optJSONArray("order")
+                    val map = obj.optJSONObject("accounts")
+                    if (map != null) {
+                        if (order != null) {
+                            for (i in 0 until order.length()) {
+                                val u = order.optString(i, "").trim().uppercase()
+                                if (u.isEmpty()) continue
+                                val rec = map.optJSONObject(u) ?: continue
+                                val ct = rec.optString("ct", "")
+                                val iv = rec.optString("iv", "")
+                                if (ct.isNotEmpty() && iv.isNotEmpty()) {
+                                    accounts[u] = EncryptedAccountRecord(ct, iv)
+                                }
+                            }
+                        }
+                        val keys = map.keys()
+                        while (keys.hasNext()) {
+                            val rawKey = keys.next()
+                            val u = rawKey.trim().uppercase()
+                            if (u.isEmpty() || accounts.containsKey(u)) continue
+                            val rec = map.optJSONObject(rawKey) ?: continue
+                            val ct = rec.optString("ct", "")
+                            val iv = rec.optString("iv", "")
+                            if (ct.isNotEmpty() && iv.isNotEmpty()) {
+                                accounts[u] = EncryptedAccountRecord(ct, iv)
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            val cleanLegacyUser = legacyUser?.trim()?.uppercase().orEmpty()
+            if (cleanLegacyUser.isNotEmpty() && !legacyCt.isNullOrEmpty() && !legacyIv.isNullOrEmpty()) {
+                if (!accounts.containsKey(cleanLegacyUser)) {
+                    accounts[cleanLegacyUser] = EncryptedAccountRecord(legacyCt, legacyIv)
+                }
+                if (active.isEmpty()) active = cleanLegacyUser
+            }
+            if (active.isEmpty() || !accounts.containsKey(active)) {
+                active = accounts.keys.firstOrNull().orEmpty()
+            }
+            return AccountVaultState(active = active, accounts = accounts)
+        }
+
+        fun serializeVault(state: AccountVaultState): String {
+            val root = JSONObject()
+            root.put("active", state.active)
+            val order = JSONArray()
+            val map = JSONObject()
+            for ((u, rec) in state.accounts) {
+                order.put(u)
+                map.put(
+                    u,
+                    JSONObject()
+                        .put("ct", rec.ct)
+                        .put("iv", rec.iv)
+                )
+            }
+            root.put("order", order)
+            root.put("accounts", map)
+            return root.toString()
+        }
+
+        fun upsertVaultAccount(
+            state: AccountVaultState,
+            username: String,
+            record: EncryptedAccountRecord
+        ): AccountVaultState {
+            val cleanUser = username.trim().uppercase()
+            if (cleanUser.isEmpty()) return state
+            val next = LinkedHashMap<String, EncryptedAccountRecord>()
+            next[cleanUser] = record
+            for ((u, rec) in state.accounts) {
+                if (u != cleanUser) next[u] = rec
+            }
+            return AccountVaultState(active = cleanUser, accounts = next)
+        }
+
+        fun switchVaultAccount(state: AccountVaultState, username: String): AccountVaultState? {
+            val cleanUser = username.trim().uppercase()
+            val target = state.accounts[cleanUser] ?: return null
+            val next = LinkedHashMap<String, EncryptedAccountRecord>()
+            next[cleanUser] = target
+            for ((u, rec) in state.accounts) {
+                if (u != cleanUser) next[u] = rec
+            }
+            return AccountVaultState(active = cleanUser, accounts = next)
+        }
+
+        fun removeVaultAccount(state: AccountVaultState, username: String): AccountVaultState {
+            val cleanUser = username.trim().uppercase()
+            val next = LinkedHashMap<String, EncryptedAccountRecord>()
+            for ((u, rec) in state.accounts) {
+                if (u != cleanUser) next[u] = rec
+            }
+            val nextActive = if (state.active != cleanUser && next.containsKey(state.active)) {
+                state.active
+            } else {
+                next.keys.firstOrNull().orEmpty()
+            }
+            return AccountVaultState(active = nextActive, accounts = next)
+        }
     }
 
     private fun getOrCreateKey(): SecretKey {
@@ -43,33 +179,81 @@ class CredentialStore(context: Context) {
         return gen.generateKey()
     }
 
-    fun save(username: String, password: String) {
-        val cleanUser = username.trim().uppercase()
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
-        val ct = cipher.doFinal(password.toByteArray(Charsets.UTF_8))
-        val iv = cipher.iv
-        prefs.edit()
-            .putString(KEY_USER, cleanUser)
-            .putString(KEY_PASS_CT, Base64.encodeToString(ct, Base64.NO_WRAP))
-            .putString(KEY_PASS_IV, Base64.encodeToString(iv, Base64.NO_WRAP))
-            .apply()
+    private fun readVault(): AccountVaultState {
+        return parseVault(
+            vaultJson = prefs.getString(KEY_VAULT_JSON, null),
+            legacyUser = prefs.getString(KEY_USER, null),
+            legacyCt = prefs.getString(KEY_PASS_CT, null),
+            legacyIv = prefs.getString(KEY_PASS_IV, null)
+        )
     }
 
-    fun load(): Pair<String, String>? {
-        val u = prefs.getString(KEY_USER, null)?.trim().orEmpty()
-        val ctB64 = prefs.getString(KEY_PASS_CT, null) ?: return null
-        val ivB64 = prefs.getString(KEY_PASS_IV, null) ?: return null
-        if (u.isEmpty()) return null
+    private fun writeVault(state: AccountVaultState) {
+        val editor = prefs.edit()
+        if (state.accounts.isEmpty()) {
+            editor.remove(KEY_VAULT_JSON)
+                .remove(KEY_USER)
+                .remove(KEY_PASS_CT)
+                .remove(KEY_PASS_IV)
+        } else {
+            val activeRec = state.accounts[state.active]
+            editor.putString(KEY_VAULT_JSON, serializeVault(state))
+            if (activeRec != null) {
+                editor.putString(KEY_USER, state.active)
+                    .putString(KEY_PASS_CT, activeRec.ct)
+                    .putString(KEY_PASS_IV, activeRec.iv)
+            }
+        }
+        editor.apply()
+    }
+
+    private fun decrypt(rec: EncryptedAccountRecord): String? {
         return try {
             val cipher = Cipher.getInstance(TRANSFORMATION)
-            val spec = GCMParameterSpec(128, Base64.decode(ivB64, Base64.NO_WRAP))
+            val spec = GCMParameterSpec(128, Base64.decode(rec.iv, Base64.NO_WRAP))
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), spec)
-            val plain = cipher.doFinal(Base64.decode(ctB64, Base64.NO_WRAP)).toString(Charsets.UTF_8)
-            if (plain.isEmpty()) null else Pair(u, plain)
+            val plain = cipher.doFinal(Base64.decode(rec.ct, Base64.NO_WRAP)).toString(Charsets.UTF_8)
+            plain.ifEmpty { null }
         } catch (_: Exception) {
             null
         }
+    }
+
+    fun save(username: String, password: String) {
+        val cleanUser = username.trim().uppercase()
+        if (cleanUser.isEmpty() || password.isEmpty()) return
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        val ct = Base64.encodeToString(cipher.doFinal(password.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
+        val iv = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
+        val next = upsertVaultAccount(readVault(), cleanUser, EncryptedAccountRecord(ct = ct, iv = iv))
+        writeVault(next)
+    }
+
+    fun load(): Pair<String, String>? {
+        val vault = readVault()
+        if (vault.active.isEmpty()) return null
+        val rec = vault.accounts[vault.active] ?: return null
+        val plain = decrypt(rec) ?: return null
+        return Pair(vault.active, plain)
+    }
+
+    fun listAccounts(): List<String> = readVault().orderedUsernames()
+
+    fun activeUsername(): String = readVault().active
+
+    fun switchTo(username: String): Pair<String, String>? {
+        val next = switchVaultAccount(readVault(), username) ?: return null
+        val rec = next.accounts[next.active] ?: return null
+        val plain = decrypt(rec) ?: return null
+        writeVault(next)
+        return Pair(next.active, plain)
+    }
+
+    fun removeAccount(username: String): String {
+        val next = removeVaultAccount(readVault(), username)
+        writeVault(next)
+        return next.active
     }
 
     fun clear() {
