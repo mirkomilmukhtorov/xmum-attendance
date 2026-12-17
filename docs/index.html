@@ -168,6 +168,146 @@
       opacity: 0.85;
     }
 
+    /* In-app browser notice (Telegram / Instagram / etc. on iOS) */
+    .inapp-banner {
+      background: #eaf3ff;
+      border-bottom: 1px solid #c6ddfb;
+      color: #004494;
+      font-size: 0.84rem;
+      line-height: 1.4;
+    }
+
+    .inapp-banner[hidden] {
+      display: none;
+    }
+
+    .inapp-banner-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-block: 8px;
+    }
+
+    .inapp-banner-copy {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+    }
+
+    .inapp-banner-copy svg {
+      width: 17px;
+      height: 17px;
+      flex-shrink: 0;
+      color: #0057b8;
+    }
+
+    .inapp-banner-close {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      color: #004494;
+      min-width: 44px;
+      min-height: 44px;
+      margin: -6px -10px -6px 0;
+      border-radius: 999px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    /* Post-download inline guidance card */
+    .dl-hint {
+      margin-top: 16px;
+      max-width: 520px;
+      width: 100%;
+      text-align: left;
+      border-radius: 16px;
+      background: var(--apple-band);
+      box-shadow: inset 0 0 0 1px var(--apple-hair-strong);
+      padding: 13px 16px;
+      font-size: 0.85rem;
+      line-height: 1.48;
+      color: var(--apple-ink);
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      animation: dlHintIn 220ms var(--ease-apple-out) both;
+    }
+
+    .dl-hint[hidden] {
+      display: none;
+    }
+
+    @keyframes dlHintIn {
+      from { opacity: 0; transform: translateY(-4px) scale(0.985); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+
+    .dl-hint-body {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .dl-hint-title {
+      font-family: var(--font-display);
+      font-weight: 600;
+      font-size: 0.875rem;
+      color: var(--apple-ink);
+      margin-bottom: 3px;
+    }
+
+    .dl-hint-text {
+      color: var(--apple-muted);
+    }
+
+    .dl-hint-text strong {
+      color: var(--apple-ink);
+      font-weight: 600;
+    }
+
+    .dl-hint-actions {
+      margin-top: 8px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+    }
+
+    .dl-hint-close {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      color: var(--apple-muted);
+      min-width: 36px;
+      min-height: 36px;
+      margin: -6px -8px 0 0;
+      border-radius: 999px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .sheet-tip {
+      border-radius: 12px;
+      background: var(--apple-band);
+      padding: 12px 14px;
+      font-size: 0.8125rem;
+      line-height: 1.45;
+      color: var(--apple-muted);
+    }
+
+    .sheet-tip strong {
+      color: var(--apple-ink);
+      font-weight: 600;
+    }
+
     /* GPU-only Apple-grade layered parallax planes */
     .parallax-layer {
       will-change: transform;
@@ -190,6 +330,8 @@
       align-items: center;
       min-height: 36px;
       gap: 10px;
+      white-space: nowrap;
+      flex-shrink: 0;
       text-decoration: none;
       font-family: var(--font-display);
       font-weight: 600;
@@ -1320,21 +1462,83 @@
 
       .sheet-panel {
         max-width: 100%;
+        max-height: 85dvh;
+        overflow-y: auto;
+        -webkit-overflow-scrolling: touch;
         border-radius: 24px 24px 0 0;
-        padding: 12px 20px 28px;
+        padding: 12px 18px calc(24px + env(safe-area-inset-bottom));
         transform: translateY(100%);
       }
 
       .sheet-handle {
         display: block;
       }
+
+      .dl-hint-close {
+        min-width: 44px;
+        min-height: 44px;
+      }
+    }
+
+    @media (max-width: 480px) {
+      .globalnav-inner {
+        gap: 8px;
+      }
+
+      .nav-brand {
+        gap: 8px;
+        font-size: 0.92rem;
+      }
+
+      .nav-brand img {
+        width: 26px;
+        height: 26px;
+        border-radius: 6.5px;
+      }
+
+      #version-label {
+        display: none;
+      }
+
+      .apple-seg {
+        grid-template-columns: auto auto auto auto;
+        width: 100%;
+      }
+
+      .apple-seg-btn {
+        padding: 0 7px;
+        gap: 4px;
+        font-size: 0.79rem;
+      }
+
+      .hero-actions {
+        width: 100%;
+      }
+
+      .action-group {
+        gap: 10px 16px;
+      }
+
+      .device-frame[data-form="phone"] .device-chrome {
+        padding: 12px 14px 10px;
+        gap: 6px;
+      }
+
+      .device-title {
+        font-size: 0.8rem;
+      }
+
+      .wifi-chip {
+        font-size: 0.72rem;
+      }
     }
 
     @media (prefers-reduced-motion: reduce) {
       .apple-seg-btn, .apple-pill, .btn-dl-ic, .apple-link svg, .device-frame,
       .mac-dot svg, .win-btn, .mini-seg-btn, .preview-cta, .sheet-backdrop, .sheet-panel, .globalnav,
-      .scroll-progress {
+      .scroll-progress, .dl-hint {
         transition: none;
+        animation: none;
       }
       .apple-seg-btn:active, .apple-pill:active, .apple-pill:hover .btn-dl-ic,
       .mini-seg-btn:active, .preview-cta:active,
@@ -1372,6 +1576,21 @@
     </div>
     <div class="scroll-progress" id="scroll-progress" aria-hidden="true"></div>
   </header>
+
+  <div class="inapp-banner" id="inapp-banner" role="status" hidden>
+    <div class="wrap inapp-banner-inner">
+      <div class="inapp-banner-copy">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="10"></circle>
+          <polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"></polygon>
+        </svg>
+        <span>Opened inside an in-app browser — tap the <strong>Safari</strong> icon at the bottom-right so iPhone setup opens smoothly.</span>
+      </div>
+      <button class="inapp-banner-close" id="inapp-banner-close" type="button" aria-label="Dismiss Safari tip">
+        <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 3l8 8M11 3l-8 8"/></svg>
+      </button>
+    </div>
+  </div>
 
   <main id="main">
     <section class="hero-band">
@@ -1411,7 +1630,7 @@
             </div>
 
             <div class="action-group" data-actions="android">
-              <a class="apple-pill apple-pill--icon" href="https://xmum-att.vercel.app/dl/XMUM-Attendance-Android.apk">
+              <a class="apple-pill apple-pill--icon" href="https://xmum-att.vercel.app/dl/XMUM-Attendance-Android.apk" data-dl-hint="android">
                 <svg class="btn-dl-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.25v7.75"/><path d="M4.75 7.25 8 10.5l3.25-3.25"/><path d="M2.75 13h10.5"/></svg>
                 <span>Download APK</span>
               </a>
@@ -1422,7 +1641,7 @@
             </div>
 
             <div class="action-group" data-actions="macos">
-              <a class="apple-pill apple-pill--icon" href="https://xmum-att.vercel.app/dl/XMUM-Attendance-macOS.dmg">
+              <a class="apple-pill apple-pill--icon" href="https://xmum-att.vercel.app/dl/XMUM-Attendance-macOS.dmg" data-dl-hint="macos">
                 <svg class="btn-dl-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.25v7.75"/><path d="M4.75 7.25 8 10.5l3.25-3.25"/><path d="M2.75 13h10.5"/></svg>
                 <span>Download for Mac</span>
               </a>
@@ -1433,7 +1652,7 @@
             </div>
 
             <div class="action-group" data-actions="windows">
-              <a class="apple-pill apple-pill--icon" href="https://xmum-att.vercel.app/dl/XMUM-Attendance-Windows.exe">
+              <a class="apple-pill apple-pill--icon" href="https://xmum-att.vercel.app/dl/XMUM-Attendance-Windows.exe" data-dl-hint="windows">
                 <svg class="btn-dl-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.25v7.75"/><path d="M4.75 7.25 8 10.5l3.25-3.25"/><path d="M2.75 13h10.5"/></svg>
                 <span>Download for Windows</span>
               </a>
@@ -1442,6 +1661,17 @@
                 <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
               </button>
             </div>
+          </div>
+
+          <div class="dl-hint" id="dl-hint" role="status" aria-live="polite" hidden>
+            <div class="dl-hint-body">
+              <div class="dl-hint-title" id="dl-hint-title"></div>
+              <div class="dl-hint-text" id="dl-hint-text"></div>
+              <div class="dl-hint-actions" id="dl-hint-actions" hidden></div>
+            </div>
+            <button class="dl-hint-close" id="dl-hint-close" type="button" aria-label="Dismiss tip">
+              <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 3l8 8M11 3l-8 8"/></svg>
+            </button>
           </div>
         </div>
 
@@ -1500,11 +1730,11 @@
     <section class="steps-band" id="setup" aria-label="Install steps">
       <div class="wrap">
         <div class="step-panel" data-steps="ios">
-          <h2 class="band-heading">Set up on iPhone.</h2>
+          <h2 class="band-heading">Set up on iPhone in 2 steps.</h2>
           <ol class="step-grid">
-            <li><p class="step-title">Get Scriptable</p><p class="step-line">Install free from the App Store and open once.</p></li>
-            <li><p class="step-title">Add Shortcut</p><p class="step-line">One shortcut installs everything and saves your login.</p></li>
-            <li><p class="step-title">Add Home Icon</p><p class="step-line">Safari → Allow → Settings → Profile Downloaded.</p></li>
+            <li><p class="step-title">1. Get Scriptable</p><p class="step-line">Install free from the App Store and open once.</p></li>
+            <li><p class="step-title">2. Add Shortcut</p><p class="step-line">One shortcut installs everything, saves your login in Keychain, and auto-updates.</p></li>
+            <li><p class="step-title">Optional: Home icon</p><p class="step-line">In Shortcuts, tap ⋯ → Share → Add to Home Screen, or add a Shortcuts widget.</p></li>
           </ol>
           <div class="steps-foot">
             <button class="apple-link" type="button" data-open-sheet="ios-setup">
@@ -1536,9 +1766,9 @@
         <div class="step-panel" data-steps="macos">
           <h2 class="band-heading">Set up on Mac.</h2>
           <ol class="step-grid">
-            <li><p class="step-title">Open DMG</p><p class="step-line">Drag Attendance into Applications.</p></li>
-            <li><p class="step-title">Allow once</p><p class="step-line">System Settings → Privacy &amp; Security → Open Anyway.</p></li>
-            <li><p class="step-title">Sign in once</p><p class="step-line">Saved in macOS Keychain across updates.</p></li>
+            <li><p class="step-title">Open DMG</p><p class="step-line">Drag Attendance into Applications (or run the 1-line Terminal installer).</p></li>
+            <li><p class="step-title">Allow once</p><p class="step-line">If macOS says Not Opened: click Done → System Settings → Privacy &amp; Security → Open Anyway.</p></li>
+            <li><p class="step-title">Sign in once</p><p class="step-line">Login and permissions stay saved across automatic updates.</p></li>
           </ol>
           <div class="steps-foot">
             <button class="apple-link" type="button" data-open-sheet="macos">
@@ -1626,6 +1856,23 @@
       window.addEventListener("scroll", syncNav, { passive: true });
       syncNav();
 
+      // Detect iOS in-app browsers (Telegram, Instagram, Facebook, Line, WeChat, TikTok, etc.)
+      (function initInAppBanner() {
+        var banner = document.getElementById("inapp-banner");
+        var closeBtn = document.getElementById("inapp-banner-close");
+        if (!banner) return;
+        var ua = navigator.userAgent || "";
+        var isIOS = /iPhone|iPad|iPod/i.test(ua);
+        var isKnownInApp = /Telegram|Instagram|FBAN|FBAV|Messenger|Line\/|MicroMessenger|TikTok|BytedanceWebview|Twitter/i.test(ua);
+        var isIosWebView = isIOS && /AppleWebKit/i.test(ua) && !/Safari/i.test(ua) && !/CriOS|FxiOS|EdgiOS|OPiOS/i.test(ua);
+        if (isIOS && (isKnownInApp || isIosWebView)) {
+          banner.hidden = false;
+        }
+        if (closeBtn) {
+          closeBtn.addEventListener("click", function () { banner.hidden = true; });
+        }
+      })();
+
       function detectPlatform() {
         var ua = navigator.userAgent || "";
         var plat = navigator.platform || "";
@@ -1678,9 +1925,59 @@
         if (!spring.raf) { spring.last = 0; spring.raf = requestAnimationFrame(tick); }
       }
 
+      var dlHint = document.getElementById("dl-hint");
+      var dlHintTitle = document.getElementById("dl-hint-title");
+      var dlHintText = document.getElementById("dl-hint-text");
+      var dlHintActions = document.getElementById("dl-hint-actions");
+      var dlHintClose = document.getElementById("dl-hint-close");
+
+      var dlHints = {
+        macos: {
+          title: "Next step on Mac",
+          html: "Drag <strong>Attendance</strong> into <strong>Applications</strong>. If macOS says <em>Not Opened</em>, click <strong>Done → System Settings → Privacy &amp; Security → Open Anyway</strong> — or skip Gatekeeper completely with the 1-line Terminal installer.",
+          copyCmd: "curl -fsSL https://xmum-att.vercel.app/mac.sh | bash",
+          copyLabel: "Copy 1-line Terminal installer"
+        },
+        windows: {
+          title: "Next step on Windows",
+          html: "When SmartScreen appears on first open, click <strong>More info → Run anyway</strong> (only needed once). Future updates install automatically."
+        },
+        android: {
+          title: "Next step on Android",
+          html: "Tap the downloaded APK → <strong>Allow from this source → Install</strong>. If Play Protect asks, tap <strong>More details → Install anyway</strong>."
+        }
+      };
+
+      function showDownloadHint(kind) {
+        var data = dlHints[kind];
+        if (!data || !dlHint) return;
+        dlHintTitle.textContent = data.title;
+        dlHintText.innerHTML = data.html;
+        if (data.copyCmd) {
+          dlHintActions.innerHTML = '<button class="sheet-copy" type="button" data-copy="' + data.copyCmd + '">' + data.copyLabel + '</button>';
+          dlHintActions.hidden = false;
+          dlHintActions.querySelectorAll("[data-copy]").forEach(bindCopy);
+        } else {
+          dlHintActions.innerHTML = "";
+          dlHintActions.hidden = true;
+        }
+        dlHint.hidden = false;
+      }
+
+      if (dlHintClose && dlHint) {
+        dlHintClose.addEventListener("click", function () { dlHint.hidden = true; });
+      }
+
+      document.querySelectorAll("[data-dl-hint]").forEach(function (link) {
+        link.addEventListener("click", function () {
+          showDownloadHint(link.getAttribute("data-dl-hint"));
+        });
+      });
+
       var currentPlatform = detectPlatform();
       function selectPlatform(name, instant) {
         currentPlatform = name;
+        if (dlHint) dlHint.hidden = true;
         var activeBtn = segBtns[0];
         segBtns.forEach(function (btn) {
           var on = btn.getAttribute("data-platform") === name;
@@ -1818,9 +2115,9 @@
         macos: {
           title: "Mac first-run notes",
           html:
-            '<div>Paste into Terminal to install without Gatekeeper prompts:</div>' +
+            '<div>Install straight into Applications with zero Gatekeeper prompts (no Python or Xcode needed):</div>' +
             '<div class="sheet-cmd"><code>curl -fsSL https://xmum-att.vercel.app/mac.sh | bash</code><button class="sheet-copy" type="button" data-copy="curl -fsSL https://xmum-att.vercel.app/mac.sh | bash">Copy</button></div>' +
-            '<div>For the DMG download, open <strong>System Settings → Privacy &amp; Security → Open Anyway</strong> on first launch, and allow <strong>Location Services</strong> once so Mac can lock directly onto classroom Wi-Fi APs.</div>'
+            '<div>Using the DMG instead? Drag into <strong>Applications</strong>. If macOS Sequoia says <em>Not Opened</em>, click <strong>Done → System Settings → Privacy &amp; Security → Open Anyway</strong>, then allow <strong>Location Services</strong> once. Permissions stay saved across automatic updates.</div>'
         },
         ios: {
           title: "Auto-run on campus Wi-Fi",
@@ -1842,6 +2139,9 @@
         }
       };
 
+      // Swap this URL with an iCloud Share link (https://www.icloud.com/shortcuts/...) anytime for 1-tap open from Telegram
+      var IOS_SHORTCUT_URL = "https://xmum-att.vercel.app/dl/XMUM%20Attendance.shortcut";
+
       var iosSteps = [
         {
           id: "scriptable",
@@ -1854,33 +2154,26 @@
         {
           id: "shortcut",
           title: "2. Add Shortcut",
-          sub: "One shortcut installs everything and checks you in",
+          sub: "Installs everything, saves login in Keychain, and auto-updates",
           action: "Add",
-          href: "https://xmum-att.vercel.app/dl/XMUM%20Attendance.shortcut",
-          external: false
-        },
-        {
-          id: "homeicon",
-          title: "3. Add Home Icon",
-          sub: "Safari → Allow → Settings → Profile Downloaded",
-          action: "Add",
-          href: "https://xmum-att.vercel.app/dl/XMUM%20Attendance.mobileconfig",
-          external: false
+          href: IOS_SHORTCUT_URL,
+          external: /^https:\/\/(www\.)?icloud\.com\//i.test(IOS_SHORTCUT_URL)
         }
       ];
 
       function loadIosDone() {
         try {
-          var raw = sessionStorage.getItem("xmum_ios_setup_done");
+          var raw = localStorage.getItem("xmum_ios_setup_done");
           var parsed = raw ? JSON.parse(raw) : [];
-          return Array.isArray(parsed) ? parsed : [];
+          if (!Array.isArray(parsed)) return [];
+          return parsed.filter(function (id) { return id === "scriptable" || id === "shortcut"; });
         } catch (e) {
           return [];
         }
       }
 
       function saveIosDone(arr) {
-        try { sessionStorage.setItem("xmum_ios_setup_done", JSON.stringify(arr)); } catch (e) {}
+        try { localStorage.setItem("xmum_ios_setup_done", JSON.stringify(arr)); } catch (e) {}
       }
 
       function renderIosSetupSheet() {
@@ -1914,8 +2207,12 @@
 
         html +=
           '</ul>' +
+          '<div class="sheet-tip">' +
+            '<strong>Optional · Add to Home Screen:</strong> In Apple Shortcuts, tap <strong>⋯</strong> on <em>XMUM Attendance</em> → <strong>Share</strong> → <strong>Add to Home Screen</strong> (or add a Home / Lock Screen Shortcuts widget).' +
+          '</div>' +
           '<div class="sheet-subfoot">' +
-            '<a href="https://xmum-att.vercel.app/run">Or use Safari Share → Add to Home Screen ›</a>' +
+            '<a href="https://xmum-att.vercel.app/run">Safari Home Screen launcher ›</a>' +
+            '<a href="https://xmum-att.vercel.app/dl/XMUM%20Attendance.mobileconfig">Icon profile ›</a>' +
             (done.length > 0 ? '<button type="button" class="sheet-copy" id="ios-reset-steps">Reset</button>' : '') +
           '</div>';
 

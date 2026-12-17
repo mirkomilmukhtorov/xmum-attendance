@@ -1,71 +1,75 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-INSTALL_DIR="$HOME/.xmum-attendance-app"
-DESKTOP_APP="$HOME/Desktop/Attendance.app"
-REPO_URL="https://github.com/mirkomilmukhtorov/xmum-attendance.git"
+DMG_URL="https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest/download/XMUM-Attendance-macOS.dmg"
+APP_NAME="Attendance.app"
 
-echo "Installing XMUM Attendance for macOS..."
-if ! command -v python3 >/dev/null 2>&1; then
-  echo "Python 3 is required. Install Xcode Command Line Tools (xcode-select --install) or Homebrew Python." >&2
+if [[ "$(uname -s)" != "Darwin" ]]; then
+  echo "This installer is for macOS only." >&2
   exit 1
 fi
 
-if [[ -d "$INSTALL_DIR/.git" ]]; then
-  git -C "$INSTALL_DIR" pull --ff-only
+if [[ -w "/Applications" ]]; then
+  INSTALL_ROOT="/Applications"
 else
-  rm -rf "$INSTALL_DIR"
-  git clone --depth 1 "$REPO_URL" "$INSTALL_DIR"
+  INSTALL_ROOT="$HOME/Applications"
+  mkdir -p "$INSTALL_ROOT"
+fi
+TARGET_APP="$INSTALL_ROOT/$APP_NAME"
+
+TMP_DIR="$(mktemp -d -t xmum-attendance-install)"
+DMG_PATH="$TMP_DIR/XMUM-Attendance-macOS.dmg"
+MNT_DIR="$TMP_DIR/mnt"
+STAGED_APP="$TMP_DIR/$APP_NAME"
+mkdir -p "$MNT_DIR"
+
+cleanup() {
+  if mount | grep -qF "on $MNT_DIR "; then
+    hdiutil detach -quiet "$MNT_DIR" >/dev/null 2>&1 || hdiutil detach -force -quiet "$MNT_DIR" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+
+echo "Downloading latest XMUM Attendance for macOS..."
+curl -fL --retry 3 --retry-delay 2 --progress-bar "$DMG_URL" -o "$DMG_PATH"
+
+echo "Mounting installer..."
+hdiutil attach -nobrowse -quiet -mountpoint "$MNT_DIR" "$DMG_PATH"
+
+if [[ ! -d "$MNT_DIR/$APP_NAME" ]]; then
+  echo "Error: $APP_NAME was not found inside the downloaded DMG." >&2
+  exit 1
 fi
 
-PY_BIN="$(command -v python3)"
-TMP_SCRIPT="$(mktemp -t xmum-att).applescript"
-trap 'rm -f "$TMP_SCRIPT"' EXIT
+echo "Installing to $TARGET_APP..."
+ditto "$MNT_DIR/$APP_NAME" "$STAGED_APP"
+hdiutil detach -quiet "$MNT_DIR" >/dev/null 2>&1 || true
+xattr -cr "$STAGED_APP"
 
-cat > "$TMP_SCRIPT" <<APPLESCRIPT
-property appDir : "$INSTALL_DIR"
-property pyBin : "$PY_BIN"
+if pgrep -x "Attendance" >/dev/null 2>&1; then
+  osascript -e 'tell application "Attendance" to quit' >/dev/null 2>&1 || true
+  sleep 1
+fi
 
-on shellEscape(txt)
-	set AppleScript's text item delimiters to "'"
-	set parts to text items of txt
-	set AppleScript's text item delimiters to "'\\\\''"
-	set escapedTxt to parts as string
-	set AppleScript's text item delimiters to ""
-	return "'" & escapedTxt & "'"
-end shellEscape
+BACKUP_APP="$INSTALL_ROOT/.${APP_NAME}.prev"
+rm -rf "$BACKUP_APP"
+if [[ -e "$TARGET_APP" ]]; then
+  mv "$TARGET_APP" "$BACKUP_APP"
+fi
+if mv "$STAGED_APP" "$TARGET_APP"; then
+  rm -rf "$BACKUP_APP"
+else
+  if [[ -e "$BACKUP_APP" ]]; then
+    mv "$BACKUP_APP" "$TARGET_APP"
+  fi
+  echo "Error: Failed to move $APP_NAME into $INSTALL_ROOT." >&2
+  exit 1
+fi
 
-on run
-	set cmd to "cd " & shellEscape(appDir) & " && " & shellEscape(pyBin) & " app_entry.py 2>&1"
-	try
-		do shell script cmd
-	on error errMsg
-		display alert "XMUM Attendance" message errMsg as warning
-	end try
-end run
-APPLESCRIPT
+xattr -cr "$TARGET_APP" >/dev/null 2>&1 || true
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET_APP" >/dev/null 2>&1 || true
 
-rm -rf "$DESKTOP_APP"
-osacompile -o "$DESKTOP_APP" "$TMP_SCRIPT"
-cp "$INSTALL_DIR/assets/icon.icns" "$DESKTOP_APP/Contents/Resources/applet.icns"
-
-APP_VER="$("$PY_BIN" -c "import sys; sys.path.insert(0, '$INSTALL_DIR'); import xmum_attendance; print(xmum_attendance.__version__)" 2>/dev/null || echo "1.6.0")"
-PLIST="$DESKTOP_APP/Contents/Info.plist"
-for k_v in \
-  "CFBundleIdentifier:com.xmum.attendance" \
-  "CFBundleName:Attendance" \
-  "CFBundleDisplayName:XMUM Attendance" \
-  "CFBundleIconFile:applet" \
-  "CFBundleShortVersionString:$APP_VER" \
-  "CFBundleVersion:$APP_VER" \
-  "LSMinimumSystemVersion:12.0"; do
-  K="${k_v%%:*}"
-  V="${k_v#*:}"
-  /usr/libexec/PlistBuddy -c "Set :$K $V" "$PLIST" 2>/dev/null || \
-    /usr/libexec/PlistBuddy -c "Add :$K string $V" "$PLIST"
-done
-
-touch "$DESKTOP_APP"
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$DESKTOP_APP" >/dev/null 2>&1 || true
-
-echo "Installed $DESKTOP_APP"
+echo "Installed $TARGET_APP (zero Gatekeeper prompts, auto-updates enabled)."
+echo "Opening XMUM Attendance..."
+open -a "$TARGET_APP"
