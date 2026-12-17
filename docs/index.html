@@ -121,24 +121,8 @@
       color: inherit;
     }
 
-    .skip-link {
-      position: fixed;
-      top: 10px;
-      left: 16px;
-      z-index: 200;
-      padding: 8px 14px;
-      border-radius: 999px;
-      background: var(--apple-ink);
-      color: var(--apple-white);
-      font-size: 0.8125rem;
-      font-weight: 600;
-      text-decoration: none;
-      transform: translateY(-180%);
-      transition: transform 180ms var(--ease-apple-out);
-    }
-
-    .skip-link:focus {
-      transform: translateY(0);
+    main {
+      overflow-x: clip;
     }
 
     .wrap {
@@ -165,6 +149,34 @@
       border-bottom-color: var(--apple-hair);
     }
 
+    .scroll-progress {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: -1px;
+      height: 1.5px;
+      background: var(--action);
+      opacity: 0;
+      transform: scaleX(0);
+      transform-origin: left center;
+      pointer-events: none;
+      transition: opacity 200ms var(--ease-apple-out);
+      will-change: transform;
+    }
+
+    .globalnav.scrolled .scroll-progress {
+      opacity: 0.85;
+    }
+
+    /* GPU-only Apple-grade layered parallax planes */
+    .parallax-layer {
+      will-change: transform;
+    }
+
+    .stage-plinth {
+      overflow: hidden;
+    }
+
     .globalnav-inner {
       height: 100%;
       display: flex;
@@ -176,6 +188,7 @@
     .nav-brand {
       display: inline-flex;
       align-items: center;
+      min-height: 36px;
       gap: 10px;
       text-decoration: none;
       font-family: var(--font-display);
@@ -209,7 +222,12 @@
       appearance: none;
       border: 0;
       background: none;
-      padding: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 36px;
+      min-width: 36px;
+      padding: 0 4px;
       text-decoration: none;
       color: var(--apple-muted);
       cursor: pointer;
@@ -735,6 +753,16 @@
       color: var(--action);
     }
 
+    .preview-pill.open {
+      background: #fef4e5;
+      color: #945200;
+    }
+
+    .preview-pill.upcoming {
+      background: #eaf3ff;
+      color: #0057b8;
+    }
+
     .preview-bar {
       margin-top: 12px;
       padding-top: 14px;
@@ -940,7 +968,10 @@
       appearance: none;
       border: 0;
       background: none;
-      padding: 0;
+      display: inline-flex;
+      align-items: center;
+      min-height: 36px;
+      padding: 0 4px;
       color: var(--apple-muted);
       text-decoration: none;
       cursor: pointer;
@@ -1242,9 +1273,39 @@
       }
 
       .apple-seg-btn {
+        min-height: 44px;
         padding: 0 10px;
         gap: 5px;
         font-size: 0.8125rem;
+      }
+
+      .nav-brand,
+      .nav-links a,
+      .nav-links button,
+      .footer-nav a,
+      .footer-nav button,
+      .apple-link,
+      .mini-seg-btn,
+      .preview-cta {
+        min-height: 44px;
+      }
+
+      .nav-links a,
+      .nav-links button {
+        min-width: 44px;
+      }
+
+      .nav-links {
+        gap: 8px;
+      }
+
+      .stage-plinth {
+        padding: 14px;
+        border-radius: 42px;
+      }
+
+      .device-frame[data-form="phone"] {
+        border-radius: 28px;
       }
 
       .plat-ic--apple { width: 11px; height: 14px; }
@@ -1271,12 +1332,15 @@
 
     @media (prefers-reduced-motion: reduce) {
       .apple-seg-btn, .apple-pill, .btn-dl-ic, .apple-link svg, .device-frame,
-      .mac-dot svg, .win-btn, .mini-seg-btn, .preview-cta, .sheet-backdrop, .sheet-panel, .globalnav {
+      .mac-dot svg, .win-btn, .mini-seg-btn, .preview-cta, .sheet-backdrop, .sheet-panel, .globalnav,
+      .scroll-progress {
         transition: none;
       }
       .apple-seg-btn:active, .apple-pill:active, .apple-pill:hover .btn-dl-ic,
-      .mini-seg-btn:active, .preview-cta:active {
-        transform: none;
+      .mini-seg-btn:active, .preview-cta:active,
+      .parallax-layer {
+        transform: none !important;
+        opacity: 1 !important;
       }
     }
 
@@ -1294,8 +1358,6 @@
   </style>
 </head>
 <body>
-  <a class="skip-link" href="#main">Skip to download</a>
-
   <header class="globalnav" id="globalnav">
     <div class="wrap globalnav-inner">
       <a class="nav-brand" href="#main">
@@ -1308,15 +1370,16 @@
         <span id="version-label">v1.9.10</span>
       </nav>
     </div>
+    <div class="scroll-progress" id="scroll-progress" aria-hidden="true"></div>
   </header>
 
   <main id="main">
     <section class="hero-band">
       <div class="wrap">
         <div class="hero-center">
-          <img class="hero-icon" src="icon.png" alt="XMUM Attendance" width="104" height="104" />
-          <h1 class="hero-title">Check in with one tap.</h1>
-          <p class="hero-sub">XMUM Attendance on campus Wi-Fi.</p>
+          <img class="hero-icon parallax-layer" id="px-hero-icon" src="icon.png" alt="XMUM Attendance" width="104" height="104" />
+          <h1 class="hero-title parallax-layer" id="px-hero-title">Check in with one tap.</h1>
+          <p class="hero-sub parallax-layer" id="px-hero-sub">XMUM Attendance on campus Wi-Fi.</p>
 
           <div class="apple-seg" id="platform-seg" role="tablist" aria-label="Device">
             <div class="apple-seg-thumb" id="seg-thumb" aria-hidden="true"></div>
@@ -1382,8 +1445,8 @@
           </div>
         </div>
 
-        <div class="stage-plinth">
-          <div class="device-frame" id="device-frame" data-form="desktop" data-os="macos" aria-label="Interactive XMUM Attendance preview">
+        <div class="stage-plinth" id="px-stage-plinth">
+          <div class="device-frame parallax-layer" id="device-frame" data-form="desktop" data-os="macos" aria-label="Interactive XMUM Attendance preview">
             <div class="device-chrome">
               <div class="mac-dots" aria-hidden="true">
                 <span class="mac-dot mac-dot--close">
@@ -1504,12 +1567,12 @@
 
     <section class="bento-band" id="privacy" aria-label="Privacy and reliability">
       <div class="wrap bento-grid">
-        <article class="bento-tile">
+        <article class="bento-tile parallax-layer" data-px-tile="0">
           <div>
             <h2>Private by design.</h2>
             <p>Your CAS login stays encrypted on your device.</p>
           </div>
-          <div class="chip-row">
+          <div class="chip-row parallax-layer" data-px-inner="1">
             <span class="spec-chip"><img class="chip-ic chip-ic--apple" src="icons/apple.svg" alt="" width="12" height="14" aria-hidden="true" />macOS Keychain</span>
             <span class="spec-chip"><img class="chip-ic chip-ic--ios" src="icons/ios.svg" alt="iOS" width="22" height="11" />Keychain</span>
             <span class="spec-chip"><img class="chip-ic chip-ic--android" src="icons/android.svg" alt="" width="16" height="10" aria-hidden="true" />Android Keystore</span>
@@ -1517,12 +1580,12 @@
           </div>
         </article>
 
-        <article class="bento-tile">
+        <article class="bento-tile parallax-layer" data-px-tile="1">
           <div>
             <h2>Campus Wi-Fi verified.</h2>
             <p>Locks onto your classroom router and refreshes hallway APs automatically.</p>
           </div>
-          <div class="ap-pill-demo">
+          <div class="ap-pill-demo parallax-layer" data-px-inner="1">
             <span class="wifi-dot" aria-hidden="true"></span>
             <span>Student-5G · A1#213</span>
             <span>Matched</span>
@@ -1697,11 +1760,12 @@
         listEl.innerHTML = "";
         schedules[day].forEach(function (item, idx) {
           var isDone = item.signed || (day === "today" && idx === 0 && checkedIn);
+          var pillClass = isDone ? " signed" : (item.badge === "Open" ? " open" : (item.badge === "Upcoming" ? " upcoming" : ""));
           var row = document.createElement("div");
           row.className = "preview-row";
           row.innerHTML =
             '<div><div class="preview-course">' + item.code + '</div><div class="preview-meta">' + item.meta + '</div></div>' +
-            '<span class="preview-pill' + (isDone ? " signed" : "") + '">' + (isDone ? "Signed In" : item.badge) + '</span>';
+            '<span class="preview-pill' + pillClass + '">' + (isDone ? "Signed In" : item.badge) + '</span>';
           listEl.appendChild(row);
         });
         if (day === "today") {
@@ -1948,6 +2012,189 @@
           }
         })
         .catch(function () {});
+
+      // Apple-grade GPU-composited layered parallax scrolling (zero idle CPU, reduced-motion safe)
+      (function initParallax() {
+        var progressBar = document.getElementById("scroll-progress");
+        var heroIcon = document.getElementById("px-hero-icon");
+        var heroTitle = document.getElementById("px-hero-title");
+        var heroSub = document.getElementById("px-hero-sub");
+        var stagePlinth = document.getElementById("px-stage-plinth");
+        var setupBand = document.getElementById("setup");
+        var bentoBand = document.getElementById("privacy");
+        var bentoTiles = Array.prototype.slice.call(document.querySelectorAll("[data-px-tile]"));
+        var bentoInners = Array.prototype.slice.call(document.querySelectorAll("[data-px-inner]"));
+        var rmQuery = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+
+        var pxState = {
+          curY: Math.max(0, window.scrollY || 0),
+          targetY: Math.max(0, window.scrollY || 0),
+          raf: 0,
+          lastTs: 0,
+          metrics: null
+        };
+
+        function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+        function measure() {
+          var y = Math.max(0, window.scrollY || 0);
+          var vh = window.innerHeight || 800;
+          var docH = Math.max(1, (document.documentElement.scrollHeight || 0) - vh);
+          var stageTop = stagePlinth ? (stagePlinth.getBoundingClientRect().top + y) : 0;
+          var stageH = stagePlinth ? stagePlinth.offsetHeight : 420;
+          var setupTop = setupBand ? (setupBand.getBoundingClientRect().top + y) : 0;
+          var setupH = setupBand ? setupBand.offsetHeight : 320;
+          var bentoTop = bentoBand ? (bentoBand.getBoundingClientRect().top + y) : 0;
+          var bentoH = bentoBand ? bentoBand.offsetHeight : 320;
+          var isNarrow = (window.innerWidth || 1024) <= 780;
+          pxState.metrics = {
+            vh: vh,
+            docH: docH,
+            stageCenter: stageTop + stageH * 0.5,
+            setupCenter: setupTop + setupH * 0.5,
+            bentoCenter: bentoTop + bentoH * 0.5,
+            amp: isNarrow ? 0.55 : 1.0
+          };
+        }
+
+        function resetParallax() {
+          var nodes = [heroIcon, heroTitle, heroSub, deviceFrame].concat(bentoTiles, bentoInners);
+          if (setupBand) {
+            nodes = nodes.concat(
+              Array.prototype.slice.call(setupBand.querySelectorAll(".band-heading, .step-grid li"))
+            );
+          }
+          nodes.forEach(function (n) {
+            if (!n) return;
+            n.style.transform = "";
+            n.style.opacity = "";
+          });
+          if (progressBar) progressBar.style.transform = "scaleX(0)";
+        }
+
+        function applyFrame(sy) {
+          if (!pxState.metrics) measure();
+          var m = pxState.metrics;
+          var vh = m.vh;
+          var amp = m.amp;
+
+          if (progressBar) {
+            var pct = clamp(sy / m.docH, 0, 1);
+            progressBar.style.transform = "scaleX(" + pct.toFixed(4) + ")";
+          }
+
+          // 1. Hero multi-depth drift (clamped at sy >= 0 so rubber-band overscroll never jitters)
+          var heroP = clamp(sy / Math.max(360, vh * 0.72), 0, 1);
+          if (heroIcon) {
+            var iy = -(heroP * 32 * amp);
+            var isc = 1 - heroP * 0.055 * amp;
+            heroIcon.style.transform = "translate3d(0," + iy.toFixed(2) + "px,0) scale(" + isc.toFixed(4) + ")";
+            heroIcon.style.opacity = (1 - heroP * 0.24).toFixed(3);
+          }
+          if (heroTitle) {
+            heroTitle.style.transform = "translate3d(0," + (-(heroP * 18 * amp)).toFixed(2) + "px,0)";
+          }
+          if (heroSub) {
+            heroSub.style.transform = "translate3d(0," + (-(heroP * 11 * amp)).toFixed(2) + "px,0)";
+          }
+
+          // 2. Hardware preview floats independently inside its studio plinth
+          if (deviceFrame && stagePlinth) {
+            var stageDelta = clamp((m.stageCenter - (sy + vh * 0.5)) / (vh * 0.85), -1, 1);
+            var dfY = stageDelta * 22 * amp;
+            var dfScale = 1 - Math.abs(stageDelta) * 0.022 * amp;
+            deviceFrame.style.transform = "translate3d(0," + dfY.toFixed(2) + "px,0) scale(" + dfScale.toFixed(4) + ")";
+          }
+
+          // 3. Setup steps editorial stagger-settle parallax
+          if (setupBand) {
+            var setupDelta = clamp((m.setupCenter - (sy + vh * 0.54)) / (vh * 0.8), -1, 1);
+            var activePanel = setupBand.querySelector(".step-panel.active");
+            if (activePanel) {
+              var hd = activePanel.querySelector(".band-heading");
+              if (hd) {
+                hd.style.transform = "translate3d(0," + (setupDelta * 14 * amp).toFixed(2) + "px,0)";
+              }
+              var cols = activePanel.querySelectorAll(".step-grid li");
+              for (var i = 0; i < cols.length; i++) {
+                var depth = (1 + i * 0.32) * 16 * amp;
+                var cy = setupDelta * depth;
+                cols[i].style.transform = "translate3d(0," + cy.toFixed(2) + "px,0)";
+              }
+            }
+          }
+
+          // 4. Bento tiles counter-plane depth + floating foreground chips
+          if (bentoBand) {
+            var bentoDelta = clamp((m.bentoCenter - (sy + vh * 0.56)) / (vh * 0.82), -1, 1);
+            for (var t = 0; t < bentoTiles.length; t++) {
+              var tDepth = (t === 0 ? 18 : 30) * amp;
+              var ty = bentoDelta * tDepth;
+              var tsc = 1 - Math.max(0, bentoDelta) * 0.02 * amp;
+              bentoTiles[t].style.transform = "translate3d(0," + ty.toFixed(2) + "px,0) scale(" + tsc.toFixed(4) + ")";
+            }
+            for (var k = 0; k < bentoInners.length; k++) {
+              var innerY = bentoDelta * 10 * amp;
+              bentoInners[k].style.transform = "translate3d(0," + innerY.toFixed(2) + "px,0)";
+            }
+          }
+        }
+
+        function tickParallax(ts) {
+          pxState.raf = 0;
+          if (rmQuery && rmQuery.matches) {
+            resetParallax();
+            return;
+          }
+          var dt = pxState.lastTs ? Math.min(0.05, Math.max(0.004, (ts - pxState.lastTs) / 1000)) : 0.016;
+          pxState.lastTs = ts;
+          var diff = pxState.targetY - pxState.curY;
+          if (Math.abs(diff) < 0.25) {
+            pxState.curY = pxState.targetY;
+            applyFrame(pxState.curY);
+            pxState.lastTs = 0;
+            return;
+          }
+          var alpha = 1 - Math.exp(-dt * 14);
+          pxState.curY += diff * alpha;
+          applyFrame(pxState.curY);
+          pxState.raf = requestAnimationFrame(tickParallax);
+        }
+
+        function onScroll() {
+          pxState.targetY = Math.max(0, window.scrollY || 0);
+          if (rmQuery && rmQuery.matches) return;
+          if (!pxState.raf) {
+            pxState.lastTs = 0;
+            pxState.raf = requestAnimationFrame(tickParallax);
+          }
+        }
+
+        if (!(rmQuery && rmQuery.matches)) {
+          measure();
+          applyFrame(pxState.curY);
+        }
+        window.addEventListener("scroll", onScroll, { passive: true });
+        window.addEventListener("resize", function () {
+          measure();
+          if (rmQuery && rmQuery.matches) resetParallax();
+          else applyFrame(Math.max(0, window.scrollY || 0));
+        }, { passive: true });
+        segBtns.forEach(function (btn) {
+          btn.addEventListener("click", function () {
+            setTimeout(function () {
+              measure();
+              if (!(rmQuery && rmQuery.matches)) applyFrame(Math.max(0, window.scrollY || 0));
+            }, 40);
+          });
+        });
+        if (rmQuery && rmQuery.addEventListener) {
+          rmQuery.addEventListener("change", function () {
+            if (rmQuery.matches) resetParallax();
+            else { measure(); applyFrame(Math.max(0, window.scrollY || 0)); }
+          });
+        }
+      })();
     })();
   </script>
 </body>
