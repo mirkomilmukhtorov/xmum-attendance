@@ -348,11 +348,14 @@ def run_macos_webview(args: Any) -> int:
         pass
 
     # Start local bridge & controller
+    from .room_ap import request_macos_location_access
+
     controller = DesktopController(
         args,
         on_tray_status=lambda t, s: dispatch_main(lambda txt=t, sym=s: apply_tray_status_main(txt, sym)),
         on_restore_window=lambda: dispatch_main(restore_window_main),
         on_quit=lambda: dispatch_main(stop_runloop),
+        on_request_location=lambda: dispatch_main(request_macos_location_access),
     )
     controller_ref[0] = controller
     bridge = DesktopBridgeServer(controller)

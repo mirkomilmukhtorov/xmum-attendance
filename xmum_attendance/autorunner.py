@@ -135,12 +135,16 @@ class AutoCheckinRunner:
             wait = seconds_until_next_window(pending, now_m, self.lead_minutes)
             return "wait", float(wait if wait is not None else 3600.0)
 
-        if select_open_classes(active, today_iso=date_now, now_hhmm=now_hhmm):
+        open_active = select_open_classes(active, today_iso=date_now, now_hhmm=now_hhmm)
+        if open_active:
             self.log("Class open — signing in")
             result, _wifi = self.checkin_fn(self.username, self.password, date_iso=date_now)
             status = (result or {}).get("status")
             if status in SUCCESS_STATUSES:
-                for c in active:
+                done_targets = list((result or {}).get("results") or [])
+                if (result or {}).get("course"):
+                    done_targets.append((result or {})["course"])
+                for c in (done_targets or open_active):
                     self._done_keys.add(self._key(date_now, c))
                 self.notify_fn("XMUM Attendance", "Signed in successfully.")
                 self.log("Signed in")

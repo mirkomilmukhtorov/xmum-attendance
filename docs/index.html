@@ -1218,12 +1218,20 @@
     }
 
     .sheet-handle {
+      position: relative;
       display: none;
       width: 36px;
       height: 5px;
       border-radius: 999px;
       background: rgba(0, 0, 0, 0.16);
       margin: 0 auto 14px;
+      touch-action: none;
+    }
+
+    .sheet-handle::before {
+      content: "";
+      position: absolute;
+      inset: -14px -44px;
     }
 
     .sheet-head {
@@ -1232,6 +1240,7 @@
       justify-content: space-between;
       gap: 12px;
       margin-bottom: 16px;
+      touch-action: none;
     }
 
     .sheet-head h3 {
@@ -1532,7 +1541,7 @@
         min-height: 44px;
       }
 
-      .nav-qr-btn {
+      .nav-links .nav-qr-btn {
         display: none;
       }
     }
@@ -1637,7 +1646,7 @@
           </svg>
           <span>Phone</span>
         </button>
-        <span id="version-label">v1.9.12</span>
+        <span id="version-label">v1.9.13</span>
       </nav>
     </div>
     <div class="scroll-progress" id="scroll-progress" aria-hidden="true"></div>
@@ -1964,12 +1973,17 @@
       function tick(now) {
         var dt = spring.last ? Math.min((now - spring.last) / 1000, 0.05) : 0.016;
         spring.last = now;
+        // Exact closed-form critically damped spring step (unconditionally stable at any frame rate)
         var omega = (2 * Math.PI) / 0.28;
-        var damp = 2 * omega;
-        spring.vx += (omega * omega * (spring.tx - spring.x) - damp * spring.vx) * dt;
-        spring.x += spring.vx * dt;
-        spring.vw += (omega * omega * (spring.tw - spring.w) - damp * spring.vw) * dt;
-        spring.w += spring.vw * dt;
+        var e = Math.exp(-omega * dt);
+        var dx = spring.x - spring.tx;
+        var dw = spring.w - spring.tw;
+        var nx = spring.vx + omega * dx;
+        var nw = spring.vw + omega * dw;
+        spring.x = spring.tx + (dx + nx * dt) * e;
+        spring.vx = (spring.vx - nx * omega * dt) * e;
+        spring.w = spring.tw + (dw + nw * dt) * e;
+        spring.vw = (spring.vw - nw * omega * dt) * e;
         if (Math.abs(spring.tx - spring.x) < 0.2 && Math.abs(spring.vx) < 0.5 && Math.abs(spring.tw - spring.w) < 0.2) {
           spring.x = spring.tx; spring.w = spring.tw; spring.vx = 0; spring.vw = 0; spring.raf = 0; spring.last = 0;
           drawThumb(spring.x, spring.w);
@@ -2318,7 +2332,10 @@
         }
       }
 
+      var sheetCloseTimer = 0;
+
       function openSheet(kind) {
+        clearTimeout(sheetCloseTimer);
         var key = kind === "current" ? (currentPlatform === "ios" ? "ios-setup" : currentPlatform) : kind;
         var data = sheetContent[key] || sheetContent.macos;
         prevFocus = document.activeElement;
@@ -2338,10 +2355,11 @@
       }
 
       function closeSheet() {
+        clearTimeout(sheetCloseTimer);
         sheet.classList.remove("open");
         document.documentElement.removeAttribute("data-sheet-open");
         sheetPanel.style.transform = "";
-        setTimeout(function () {
+        sheetCloseTimer = setTimeout(function () {
           sheet.hidden = true;
           if (prevFocus && prevFocus.focus) prevFocus.focus();
         }, reducedMotion ? 0 : 240);
@@ -2354,32 +2372,39 @@
       sheet.addEventListener("click", function (e) { if (e.target === sheet) closeSheet(); });
       window.addEventListener("keydown", function (e) { if (e.key === "Escape" && !sheet.hidden) closeSheet(); });
 
-      // Swipe-to-dismiss on mobile bottom sheet
+      // Swipe-to-dismiss on mobile bottom sheet (handle + header strip)
       var drag = null;
-      sheetHandle.addEventListener("pointerdown", function (e) {
-        if (reducedMotion || e.button !== 0) return;
-        sheetHandle.setPointerCapture(e.pointerId);
-        drag = { id: e.pointerId, y: e.clientY, t: performance.now(), dy: 0 };
-        sheetPanel.style.transition = "none";
-      });
-      sheetHandle.addEventListener("pointermove", function (e) {
-        if (!drag || drag.id !== e.pointerId) return;
-        var raw = e.clientY - drag.y;
-        drag.dy = raw;
-        var vis = raw < 0 ? -((Math.abs(raw) * 40) / (40 + Math.abs(raw))) : raw;
-        sheetPanel.style.transform = "translate3d(0," + vis.toFixed(1) + "px,0)";
-      });
-      function endDrag(e) {
-        if (!drag || drag.id !== e.pointerId) return;
-        var dy = drag.dy;
-        var vel = dy / Math.max(1, performance.now() - drag.t);
-        drag = null;
-        sheetPanel.style.transition = "";
-        if (dy > 84 || (dy > 28 && vel > 0.14)) closeSheet();
-        else sheetPanel.style.transform = "";
+      var sheetHead = sheetPanel.querySelector(".sheet-head");
+      function bindSwipeTarget(el) {
+        if (!el) return;
+        el.addEventListener("pointerdown", function (e) {
+          if (reducedMotion || e.button !== 0) return;
+          if (e.target && e.target.closest && e.target.closest("button, a, input")) return;
+          el.setPointerCapture(e.pointerId);
+          drag = { id: e.pointerId, y: e.clientY, t: performance.now(), dy: 0 };
+          sheetPanel.style.transition = "none";
+        });
+        el.addEventListener("pointermove", function (e) {
+          if (!drag || drag.id !== e.pointerId) return;
+          var raw = e.clientY - drag.y;
+          drag.dy = raw;
+          var vis = raw < 0 ? -((Math.abs(raw) * 40) / (40 + Math.abs(raw))) : raw;
+          sheetPanel.style.transform = "translate3d(0," + vis.toFixed(1) + "px,0)";
+        });
+        function endDrag(e) {
+          if (!drag || drag.id !== e.pointerId) return;
+          var dy = drag.dy;
+          var vel = dy / Math.max(1, performance.now() - drag.t);
+          drag = null;
+          sheetPanel.style.transition = "";
+          if (dy > 84 || (dy > 28 && vel > 0.14)) closeSheet();
+          else sheetPanel.style.transform = "";
+        }
+        el.addEventListener("pointerup", endDrag);
+        el.addEventListener("pointercancel", endDrag);
       }
-      sheetHandle.addEventListener("pointerup", endDrag);
-      sheetHandle.addEventListener("pointercancel", endDrag);
+      bindSwipeTarget(sheetHandle);
+      bindSwipeTarget(sheetHead);
 
       fetch("https://api.github.com/repos/mirkomilmukhtorov/xmum-attendance/releases/latest")
         .then(function (r) { return r.ok ? r.json() : null; })

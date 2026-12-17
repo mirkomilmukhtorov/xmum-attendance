@@ -6113,6 +6113,188 @@ assert.strictEqual(s.loadActive(), null);
             res = subprocess.run(["node", "-e", node_code], capture_output=True, text=True, check=False)
             self.assertEqual(res.returncode, 0, f"iOS store test failed:\n{res.stderr}\n{res.stdout}")
 
+    def test_regression_audit_fixes_ci_desktop_updater_autorunner_server_and_ios(self):
+        from xmum_attendance.autorunner import AutoCheckinRunner
+        from xmum_attendance.background import build_macos_plist
+        from xmum_attendance.credentials import load_credentials, save_credentials
+        from xmum_attendance.desktop_bridge import DesktopController
+        from xmum_attendance.room_ap import parse_windows_wifi_interface
+        from xmum_attendance.updater import commit_staged_update
+        from server.ap_registry_server import RoomAPRequestHandler, _RegistryServer, _SlidingWindowLimiter
+
+        repo_root = Path(__file__).resolve().parents[1]
+
+        # 1. GitHub Actions workflow never uses secrets.* inside step/job if: expressions
+        wf_text = (repo_root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        for idx, line in enumerate(wf_text.splitlines(), 1):
+            stripped = line.strip()
+            if stripped.startswith("if:"):
+                self.assertNotIn("secrets.", stripped, f"release.yml:{idx} must not reference secrets.* in if:")
+
+        # 2. DesktopController: time imported (_wait_until_checkin_settles), PIN stops watcher & suppresses alert,
+        #    force_refresh updates Today classes, and empty calendar doesn't poison cache
+        watcher_instances = []
+
+        class _FakeWatcher:
+            def __init__(self, u, p, on_open_classes=None, notify_fn=None):
+                self.notified_keys = set()
+                self.started = False
+                self.stopped = False
+                watcher_instances.append(self)
+
+            def start(self):
+                self.started = True
+
+            def stop(self):
+                self.stopped = True
+
+        fetch_count = [0]
+
+        def fake_fetch_date(u, p, date_iso=None, **_kw):
+            fetch_count[0] += 1
+            return {
+                "status": "status_only",
+                "classes": [
+                    {
+                        "courseCode": "CST401",
+                        "courseName": f"Refreshed #{fetch_count[0]}",
+                        "startClassTime": "10:00",
+                        "endClassTime": "12:00",
+                        "settingId": f"s{fetch_count[0]}",
+                    }
+                ],
+                "date_iso": date_iso,
+                "semester_id": "2026/09",
+                "session": object(),
+            }
+
+        args = argparse.Namespace(reset=False, no_ap_sync=True, no_wifi_refresh=True, no_wifi_switch=True, status=False, code="", ap_hud=False)
+        ctrl = DesktopController(
+            args,
+            load_creds_fn=lambda: ("CST2309001", "pw1"),
+            list_accounts_fn=lambda: ["CST2309001"],
+            fetch_date_fn=fake_fetch_date,
+            load_prefs_fn=lambda: {"refresh_wifi": True, "auto_checkin_ap": False},
+            save_prefs_fn=lambda _p: None,
+            load_schedule_cache_fn=lambda _u: None,
+            save_schedule_cache_fn=lambda _u, _s: None,
+            clear_schedule_cache_fn=lambda _u=None: None,
+            install_prompt_fn=lambda: None,
+            watcher_cls=_FakeWatcher,
+            enable_background_threads=False,
+        )
+        # _wait_until_checkin_settles must not raise NameError for missing time import
+        ctrl._wait_until_checkin_settles(max_wait=0.01)
+
+        # PIN error suppresses watcher open alerts
+        ctrl._show_error("PIN required", "Enter lecturer PIN", ask_pin=True)
+        self.assertEqual(
+            ctrl._handle_watcher_open(
+                [{"courseCode": "CST101", "roomName": "A1#201", "settingId": "s1"}],
+                [{"courseCode": "CST101", "roomName": "A1#201", "settingId": "s1"}],
+            ),
+            "noop",
+        )
+
+        # Force-refreshing Today updates classes even when _last_today already exists
+        ctrl._last_today = {
+            "raw_classes": [],
+            "classes": [],
+            "view": {"screen": "today", "dateIso": "2026-12-17", "classes": []},
+        }
+        ctrl.load_schedule_day("today", force_refresh=True)
+        deadline = time.time() + 2.0
+        while time.time() < deadline and not ctrl.get_state()["view"].get("classes"):
+            time.sleep(0.02)
+        self.assertEqual(ctrl.get_state()["view"]["screen"], "today")
+        self.assertIn("Refreshed #1", ctrl.get_state()["view"]["classes"][0]["title"])
+
+        # 3. Windows updater .bat uses chcp 65001, delayed expansion, and ping (never timeout)
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            exe_p = td_path / "XMUM-Attendance-Windows.exe"
+            staged_p = td_path / "staged.exe"
+            exe_p.write_bytes(b"MZ" + b"\x00" * 64)
+            staged_p.write_bytes(b"MZ" + b"\x00" * 64)
+            with mock.patch("xmum_attendance.updater.subprocess.Popen"):
+                commit_staged_update(
+                    {"status": "staged", "mode": "windows_exe", "exe_path": str(exe_p), "staged_exe": str(staged_p)},
+                    relaunch=True,
+                )
+            bat_text = (td_path / "_xmum_update.bat").read_text(encoding="utf-8")
+            self.assertIn("chcp 65001", bat_text)
+            self.assertIn("setlocal enabledelayedexpansion", bat_text)
+            self.assertIn("ping -n 2 127.0.0.1", bat_text)
+            self.assertIn("!RETRIES!", bat_text)
+            self.assertNotIn("timeout /t", bat_text)
+
+        # 4. AutoCheckinRunner does not mark unopened back-to-back class as done
+        cls1 = {"courseCode": "CST101", "courseName": "First", "startClassTime": "09:00", "endClassTime": "11:00", "settingId": "s1", "studentCourseSign": "1", "attendanceStatus": "0"}
+        cls2 = {"courseCode": "CST102", "courseName": "Second", "startClassTime": "11:00", "endClassTime": "13:00", "settingId": "", "studentCourseSign": "0", "attendanceStatus": "0"}
+        runner = AutoCheckinRunner(
+            "CST2309001",
+            "pw",
+            now_fn=lambda: ("2026-12-17", "10:55", 10 * 60 + 55, 0),
+            fetch_fn=lambda *a, **kw: {"classes": [cls1, cls2], "session": object(), "semester_id": "2026/09"},
+            checkin_fn=lambda *a, **kw: ({"status": "signed_in", "results": [cls1]}, {}),
+            notify_fn=lambda *a: None,
+            lead_minutes=10,
+        )
+        state, _ = runner.step()
+        self.assertEqual(state, "active")
+        self.assertIn(runner._key("2026-12-17", cls1), runner._done_keys)
+        self.assertNotIn(runner._key("2026-12-17", cls2), runner._done_keys)
+
+        # 5. macOS LaunchAgent plist supports run_at_load=False
+        plist_no_run = build_macos_plist(["/usr/bin/true"], Path("/tmp/watch.log"), run_at_load=False)
+        self.assertIn("<key>RunAtLoad</key>\n    <false/>", plist_no_run)
+
+        # 6. Non-English Windows netsh output parses signal % and band
+        zh_netsh = "    SSID                   : Student-5G\n    AP BSSID               : bc:62:0e:09:fe:55\n    无线电类型             : 802.11ax\n    波段                   : 5 GHz\n    信号                   : 84%\n"
+        parsed_zh = parse_windows_wifi_interface(zh_netsh)
+        self.assertEqual(parsed_zh["signal_pct"], 84)
+        self.assertEqual(parsed_zh["band"], "802.11ax")
+
+        # 7. POSIX credential loader preserves leading/trailing password spaces
+        with tempfile.TemporaryDirectory() as td:
+            env_f = Path(td) / "creds.env"
+            save_credentials("CST2309001", " p@ss word ", platform="linux", posix_path=env_f)
+            u_loaded, p_loaded = load_credentials(env={}, platform="linux", posix_path=env_f)
+            self.assertEqual((u_loaded, p_loaded), ("CST2309001", " p@ss word "))
+
+        # 8. AP Registry server daemon_threads, timeout, and limiter GC
+        self.assertTrue(_RegistryServer.daemon_threads)
+        self.assertIsNotNone(RoomAPRequestHandler.timeout)
+        lim = _SlidingWindowLimiter()
+        self.assertTrue(lim.allow("1.2.3.4", "GET", 5))
+
+        # 9. iOS executeAttendanceFlow rejects meta.success=true + data=false when unverified
+        if shutil.which("node"):
+            ios_script = repo_root / "mobile" / "ios" / "XMUM-Attendance-Scriptable.js"
+            node_code = f"""
+const assert = require("assert");
+const mod = require({json.dumps(str(ios_script))});
+(async () => {{
+  const cls = {{ courseCode: "CST101", courseName: "Test", roomName: "A1#201", startClassTime: "00:01", endClassTime: "23:59", settingId: "s1", studentCourseSign: "1", attendanceStatus: "0" }};
+  const res = await mod.executeAttendanceFlow({{ mode: "direct", attempt: 3, maxAttempts: 3, syncAp: false }}, {{
+    creds: {{ username: "CST2309001", password: "pw" }},
+    interactive: false,
+    loginCas: async () => ({{ token: "t" }}),
+    fetchSemester: async () => "2026/09",
+    fetchClasses: async () => [cls],
+    submitAttendance: async () => ({{ meta: {{ success: true, message: "Wrong AP" }}, data: false }}),
+    notify: async () => {{}},
+    loadCache: () => ({{}}),
+    saveCache: () => {{}},
+    fetchRoomAps: async () => null,
+    postRoomAp: async () => false,
+  }});
+  assert.strictEqual(res.outcome, "failed");
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+            proc = subprocess.run(["node", "-e", node_code], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, f"iOS false-positive test failed:\n{proc.stderr}\n{proc.stdout}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,4 +3,5 @@
     <string name="app_name">XMUM Attendance</string>
     <string name="widget_title">XMUM Check In</string>
     <string name="widget_subtitle">Tap in class</string>
+    <string name="widget_cta">Check In</string>
 </resources>

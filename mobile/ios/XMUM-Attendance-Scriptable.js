@@ -6,7 +6,7 @@
 // Runs directly on your iPhone over Campus Wi-Fi (Student / Student-5G) with iOS Keychain credentials.
 // Supports Smart Wi-Fi AP Refresh + post-refresh Room-AP Recheck via Apple Shortcuts.
 
-const SCRIPT_VERSION = "1.9.12";
+const SCRIPT_VERSION = "1.9.13";
 const REPO_SLUG = "mirkomilmukhtorov/xmum-attendance";
 const RELEASES_API_URL = `https://api.github.com/repos/${REPO_SLUG}/releases/latest`;
 const CAS_BASE = "https://cas.xmu.edu.my/lyuapServer";
@@ -1574,6 +1574,7 @@ async function ensureCredentials(forceReset = false, { interactive = true, store
   }
   const active = store.loadActive();
   if (active) return active;
+  if (!interactive) return null;
   return promptCredentials("", store);
 }
 
@@ -1876,8 +1877,19 @@ async function fetchSemesterClasses(session, semesterId) {
     pageSize: 1000,
     param: { menuType: "4", semesterId },
   });
+  const meta = json && json.meta;
+  if (meta && meta.success === false) {
+    throw new Error(meta.message || "Academic API returned success=false");
+  }
+  const sc = meta && meta.statusCode != null ? String(meta.statusCode).trim() : "";
+  if (sc && sc !== "200") {
+    throw new Error((meta && meta.message) || `Academic API statusCode ${sc}`);
+  }
   const d = json && json.data;
-  return (d && (d.records || d.list || d.rows)) || [];
+  if (!d || typeof d !== "object") {
+    throw new Error("Academic API returned invalid semester schedule payload");
+  }
+  return d.records || d.list || d.rows || [];
 }
 
 async function fetchCourseAttendanceRecords(session, semesterId) {
@@ -2168,8 +2180,8 @@ async function presentIosSheet(
   table.showSeparators = true;
 
   const cleanTitle = String(title || "XMUM Attendance").replace(/\s*[✅❌⚠️]\s*/g, "").trim();
-  const isOk = /✅/.test(String(title || "")) || /signed in/i.test(String(body || ""));
   const isErr = /❌/.test(String(title || "")) || /fail|error|not on/i.test(String(body || ""));
+  const isOk = !isErr && (/✅/.test(String(title || "")) || /signed in/i.test(String(body || "")));
   const dyn = (lightHex, darkHex) =>
     typeof Color !== "undefined" && Color.dynamic
       ? Color.dynamic(new Color(lightHex), new Color(darkHex))
@@ -2186,6 +2198,7 @@ async function presentIosSheet(
   const segBg = dyn("#F5F5F7", "#1C1C1E");
 
   const dayCache = { today: classes };
+  const dayErrors = {};
   let activeDay = "today";
   let statsCache = null;
   let statsLoading = false;
@@ -2276,10 +2289,11 @@ async function presentIosSheet(
               statsLoading = false;
             }
           } else if (!dayCache[key] && typeof loadDay === "function") {
+            dayErrors[key] = "";
             try {
               dayCache[key] = await loadDay(key);
-            } catch {
-              dayCache[key] = [];
+            } catch (e) {
+              dayErrors[key] = String((e && e.message) || "Could not load schedule.");
             }
           }
           rebuild();
@@ -2362,7 +2376,28 @@ async function presentIosSheet(
         table.addRow(holRow);
       }
 
-      if (activeClasses.length === 0) {
+      if (dayErrors[activeDay]) {
+        const errRow = new UITableRow();
+        errRow.height = 64;
+        const ec = errRow.addText("Could not load schedule", `${dayErrors[activeDay]} · Tap to retry`);
+        ec.titleFont = Font.semiboldSystemFont(14);
+        ec.subtitleFont = Font.systemFont(12);
+        ec.titleColor = danger;
+        ec.subtitleColor = muted;
+        errRow.dismissOnSelect = false;
+        errRow.onSelect = async () => {
+          if (typeof loadDay !== "function") return;
+          dayErrors[activeDay] = "";
+          try {
+            dayCache[activeDay] = await loadDay(activeDay);
+          } catch (e) {
+            dayErrors[activeDay] = String((e && e.message) || "Could not load schedule.");
+          }
+          rebuild();
+          table.reload();
+        };
+        table.addRow(errRow);
+      } else if (activeClasses.length === 0) {
         const emptyRow = new UITableRow();
         emptyRow.height = 68;
         const cell = dayCal.holiday
@@ -2707,7 +2742,11 @@ async function executeAttendanceFlow(opts, deps) {
           apMatch,
           roomLabel
         );
-        await notify("XMUM Attendance ❌", detail, interactive, { offerWifiSettings: true });
+        await notify("XMUM Attendance ❌", detail, interactive, {
+          offerWifiSettings: true,
+          classes,
+          ...sheetMeta,
+        });
         return { outcome: "failed", reason: "off_campus", apMatch, output: `XMUM Attendance ❌: ${detail}` };
       }
     }
@@ -2747,7 +2786,9 @@ async function executeAttendanceFlow(opts, deps) {
       const refreshed = await fetchClasses(session, semesterId).catch(() => null);
       const refreshedList = Array.isArray(refreshed) ? refreshed : [];
       const verified = refreshedList.some((r) => String(r.settingId || "") === String(candidate.settingId) && isSignedIn(r));
-      const ok = verified || (res && res.meta && res.meta.success === true) || (res && res.data === true);
+      const ok =
+        verified ||
+        (!isRejected(res) && ((res && res.meta && res.meta.success === true) || (res && res.data === true)));
 
       if (ok) {
         await reportVerifiedRoomAp(candidate.roomName || "", wifi, apDeps).catch(() => {});
@@ -2801,7 +2842,7 @@ async function executeAttendanceFlow(opts, deps) {
     await notify("XMUM Attendance ❌", errDetail, interactive, {
       offerWifiSettings: !PIN_ERROR_RE.test(msg),
       classes: refreshedList.length > 0 ? refreshedList : classes,
-      onSwitchAccount: deps.onSwitchAccount,
+      ...sheetMeta,
     });
     return { outcome: "failed", apMatch, output: `XMUM Attendance ❌: ${errDetail}` };
   } catch (err) {
@@ -2950,19 +2991,18 @@ async function runScriptable() {
 
   // Never slow down or interfere with intermediate REFRESH_WIFI passes
   if (!flowResult || flowResult.outcome !== "refresh_wifi") {
-    const [, upd] = await Promise.all([
-      sendActiveHeartbeat({
-        syncAp: opts.syncAp,
-        registryUrl: opts.registryUrl,
-        loadMeta: () => metaStore.load(),
-        saveMeta: (d) => metaStore.save(d),
-      }).catch(() => {}),
-      checkAndApplySelfUpdate({
-        force: false,
-        loadMeta: () => metaStore.load(),
-        saveMeta: (d) => metaStore.save(d),
-      }).catch(() => null),
-    ]);
+    const mergeSaveMeta = (d) => metaStore.save({ ...metaStore.load(), ...d });
+    await sendActiveHeartbeat({
+      syncAp: opts.syncAp,
+      registryUrl: opts.registryUrl,
+      loadMeta: () => metaStore.load(),
+      saveMeta: mergeSaveMeta,
+    }).catch(() => {});
+    const upd = await checkAndApplySelfUpdate({
+      force: false,
+      loadMeta: () => metaStore.load(),
+      saveMeta: mergeSaveMeta,
+    }).catch(() => null);
     if (upd && upd.updated) {
       const n = new Notification();
       n.title = "XMUM Attendance Updated";

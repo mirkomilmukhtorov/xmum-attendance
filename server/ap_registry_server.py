@@ -80,12 +80,18 @@ class _SlidingWindowLimiter:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._hits: Dict[Tuple[str, str], Deque[float]] = defaultdict(deque)
+        self._last_gc = time.monotonic()
 
     def allow(self, ip: str, bucket: str, limit: int) -> bool:
         now = time.monotonic()
         cutoff = now - RATE_WINDOW_SEC
         key = (ip or "unknown", bucket)
         with self._lock:
+            if (now - self._last_gc) >= RATE_WINDOW_SEC or len(self._hits) > 4096:
+                stale = [k for k, dq in self._hits.items() if not dq or dq[-1] < cutoff]
+                for k in stale:
+                    del self._hits[k]
+                self._last_gc = now
             q = self._hits[key]
             while q and q[0] < cutoff:
                 q.popleft()
@@ -367,6 +373,7 @@ class RoomAPStore:
 
 class _RegistryServer(ThreadingHTTPServer):
     allow_reuse_address = True
+    daemon_threads = True
 
     def __init__(self, server_address: Tuple[str, int], RequestHandlerClass: Any, store: RoomAPStore) -> None:
         self.store = store
@@ -376,15 +383,18 @@ class _RegistryServer(ThreadingHTTPServer):
 
 class RoomAPRequestHandler(BaseHTTPRequestHandler):
     server_version = "XMUM-AP-Registry/1.0"
+    timeout = 10
 
     def log_message(self, format: str, *args: Any) -> None:
         return
 
     def _client_ip(self) -> str:
-        fwd = str(self.headers.get("X-Real-IP") or "").strip()
-        if fwd:
-            return fwd
-        return str(self.client_address[0] if self.client_address else "unknown")
+        peer = str(self.client_address[0] if self.client_address else "unknown")
+        if peer in ("127.0.0.1", "::1"):
+            fwd = str(self.headers.get("X-Real-IP") or "").strip()
+            if fwd:
+                return fwd
+        return peer
 
     def _send_json(self, code: int, payload: Dict[str, Any]) -> None:
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")

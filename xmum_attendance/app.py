@@ -2036,14 +2036,13 @@ def run_gui(args: argparse.Namespace) -> int:
             tray_ref[0] = None
         root.destroy()
 
-    def _apply_wifi_chip(info: Dict[str, Any]) -> None:
+    def _apply_wifi_chip(info: Dict[str, Any], room_now: str = "") -> None:
         if hud_closed[0] or not root.winfo_exists():
             return
         ssid = str(info.get("ssid") or "").strip()
         low = ssid.lower()
         on_campus = low in ("student", "student-5g") or low.startswith("student-") or low.startswith("student ")
         bssid = str(info.get("bssid") or "").strip().lower()
-        room_now = find_room_for_bssid(bssid, remote=not args.no_ap_sync) if (bssid and on_campus) else ""
         ap_tail = f" · {room_now}" if room_now else (f" · {bssid[-8:]}" if bssid and not info.get("redacted") else "")
         if on_campus:
             wifi_dot_lbl.config(fg=C["DOT_ONLINE"])
@@ -2068,17 +2067,31 @@ def run_gui(args: argparse.Namespace) -> int:
             wifi_chip_after_id[0] = root.after(8000, schedule_wifi_chip_poll)
             return
         wifi_chip_in_flight[0] = True
+        remote_ap = not args.no_ap_sync
 
         def poll_chip() -> None:
+            room_now = ""
             try:
                 info = get_current_wifi_info() or {}
+                ssid = str(info.get("ssid") or "").strip().lower()
+                on_campus = ssid in ("student", "student-5g") or ssid.startswith("student-") or ssid.startswith("student ")
+                bssid = str(info.get("bssid") or "").strip().lower()
+                if bssid and on_campus:
+                    room_now = find_room_for_bssid(bssid, remote=remote_ap)
             except Exception:
                 info = {}
             finally:
                 wifi_chip_in_flight[0] = False
-            if not hud_closed[0] and root.winfo_exists():
-                root.after(0, lambda d=info: _apply_wifi_chip(d))
-                wifi_chip_after_id[0] = root.after(8000, schedule_wifi_chip_poll)
+            if not hud_closed[0]:
+                try:
+                    def _on_main(d: Dict[str, Any] = info, rm: str = room_now) -> None:
+                        if not hud_closed[0] and root.winfo_exists():
+                            _apply_wifi_chip(d, rm)
+                            wifi_chip_after_id[0] = root.after(8000, schedule_wifi_chip_poll)
+
+                    root.after(0, _on_main)
+                except Exception:
+                    pass
 
         threading.Thread(target=poll_chip, daemon=True).start()
 
@@ -2144,10 +2157,17 @@ def run_gui(args: argparse.Namespace) -> int:
                 snap = None
             finally:
                 hud_in_flight[0] = False
-            if snap is not None and not hud_closed[0] and root.winfo_exists():
-                root.after(0, lambda s=snap: _apply_hud_snapshot(s))
-            if not hud_closed[0] and root.winfo_exists():
-                hud_after_id[0] = root.after(3000, schedule_hud_poll)
+            if not hud_closed[0]:
+                try:
+                    def _on_hud(s: Any = snap) -> None:
+                        if not hud_closed[0] and root.winfo_exists():
+                            if s is not None:
+                                _apply_hud_snapshot(s)
+                            hud_after_id[0] = root.after(3000, schedule_hud_poll)
+
+                    root.after(0, _on_hud)
+                except Exception:
+                    pass
 
         threading.Thread(target=poll_bg, daemon=True).start()
 
@@ -2467,7 +2487,13 @@ def run_gui(args: argparse.Namespace) -> int:
         )
 
     def show_schedule_date(day_key: str, *, force_refresh: bool = False) -> None:
-        if day_key == "today" and not force_refresh and last_today_result:
+        today_iso, _, _, _ = get_kl_now()
+        if (
+            day_key == "today"
+            and not force_refresh
+            and last_today_result
+            and last_today_result.get("fetched_day", last_today_result.get("date_iso")) == today_iso
+        ):
             render_today_outcome(last_today_result)
             return
 
@@ -2476,7 +2502,6 @@ def run_gui(args: argparse.Namespace) -> int:
             show_login_screen()
             return
 
-        today_iso, _, _, _ = get_kl_now()
         delta = -1 if day_key == "yesterday" else (1 if day_key == "tomorrow" else 0)
         target_iso = offset_date_iso(today_iso, delta)
 
@@ -2532,14 +2557,23 @@ def run_gui(args: argparse.Namespace) -> int:
                 session_ref[0] = res.get("session")
                 sem_ref[0] = res.get("semester_id")
                 schedule_cache[target_iso] = res
-                if day_key == "today" and not last_today_result:
-                    last_today_result.update({
-                        "kind": "none_open",
-                        "headline": f"Today's Classes ({target_iso})",
-                        "date_iso": target_iso,
-                        "classes": res["classes"],
-                        "username": username,
-                    })
+                if day_key == "today":
+                    same_day = (
+                        bool(last_today_result)
+                        and last_today_result.get("fetched_day", last_today_result.get("date_iso")) == today_iso
+                    )
+                    if same_day:
+                        last_today_result["classes"] = res["classes"]
+                    else:
+                        last_today_result.clear()
+                        last_today_result.update({
+                            "kind": "none_open",
+                            "headline": f"Today's Classes ({target_iso})",
+                            "date_iso": target_iso,
+                            "fetched_day": today_iso,
+                            "classes": res["classes"],
+                            "username": username,
+                        })
                 root.after(0, lambda r_id=req_id: (
                     show_schedule_date(day_key, force_refresh=False)
                     if r_id == active_req_id[0] and root.winfo_exists() else None
@@ -2670,7 +2704,7 @@ def run_gui(args: argparse.Namespace) -> int:
         build_controls_and_footer(primary_check=not is_auth_error)
         if tray_ref[0] is not None:
             tray_ref[0].set_status(headline, symbol="exclamationmark.triangle")
-        if is_auth_error:
+        if is_auth_error or ask_pin:
             stop_inproc_watcher()
         else:
             start_watcher_if_enabled()
@@ -2733,8 +2767,10 @@ def run_gui(args: argparse.Namespace) -> int:
             st = res.get("status", "unknown")
             msg = str(res.get("message") or "")
             color = C["SUCCESS_FG"] if st == "matched" else (C["WARN_FG"] if st == "different_ap" else C["SUBTLE"])
-            if lbl_ap.winfo_exists():
+            try:
                 root.after(0, lambda m=msg, col=color: (ap_var.set(m), lbl_ap.config(fg=col)) if lbl_ap.winfo_exists() else None)
+            except Exception:
+                pass
 
         threading.Thread(target=check_ap_bg, daemon=True).start()
 
@@ -2827,6 +2863,7 @@ def run_gui(args: argparse.Namespace) -> int:
                 }
 
                 st = outcome["status"]
+                fetched_day = get_kl_now()[0]
                 if st == "signed_in":
                     first = outcome["results"][0]
                     last_today_result.clear()
@@ -2836,6 +2873,7 @@ def run_gui(args: argparse.Namespace) -> int:
                         "course": first,
                         "classes": classes,
                         "date_iso": date_iso,
+                        "fetched_day": fetched_day,
                         "username": username,
                     })
                     root.after(0, lambda r_id=req_id, f=first: (
@@ -2851,6 +2889,7 @@ def run_gui(args: argparse.Namespace) -> int:
                         "course": c,
                         "classes": classes,
                         "date_iso": date_iso,
+                        "fetched_day": fetched_day,
                         "username": username,
                     })
                     root.after(0, lambda r_id=req_id, course_obj=c: (
@@ -2864,6 +2903,7 @@ def run_gui(args: argparse.Namespace) -> int:
                         "headline": "No Open Attendance Right Now",
                         "classes": classes,
                         "date_iso": date_iso,
+                        "fetched_day": fetched_day,
                         "username": username,
                     })
                     root.after(0, lambda r_id=req_id: (
@@ -2877,6 +2917,7 @@ def run_gui(args: argparse.Namespace) -> int:
                         "headline": "Today's Classes",
                         "classes": classes,
                         "date_iso": date_iso,
+                        "fetched_day": fetched_day,
                         "username": username,
                     })
                     root.after(0, lambda r_id=req_id: (
@@ -2981,6 +3022,10 @@ def run_gui(args: argparse.Namespace) -> int:
                 err_var.set("Both Student ID and password are required.")
                 return
             save_credentials(u, p)
+            session_ref[0] = None
+            sem_ref[0] = None
+            schedule_cache.clear()
+            last_today_result.clear()
             show_status_screen()
 
         ent_pass = StyledEntry(card, placeholder="Enter CAS password", is_password=True, on_submit=on_save)
@@ -3002,6 +3047,10 @@ def run_gui(args: argparse.Namespace) -> int:
 
             def use_saved(acct: str) -> None:
                 switch_saved_account(acct)
+                session_ref[0] = None
+                sem_ref[0] = None
+                schedule_cache.clear()
+                last_today_result.clear()
                 show_status_screen()
 
             def edit_saved(acct: str) -> None:
@@ -3090,8 +3139,11 @@ def run_gui(args: argparse.Namespace) -> int:
     # Non-blocking background update check + daily anonymous install heartbeat + live header Wi-Fi chip
     def check_updates_bg() -> None:
         info = check_for_update(current_version=__version__)
-        if info and root.winfo_exists():
-            root.after(0, lambda i=info: show_update_banner(i))
+        if info and not hud_closed[0]:
+            try:
+                root.after(0, lambda i=info: show_update_banner(i) if (not hud_closed[0] and root.winfo_exists()) else None)
+            except Exception:
+                pass
 
     threading.Thread(target=check_updates_bg, daemon=True).start()
     if not args.no_ap_sync:

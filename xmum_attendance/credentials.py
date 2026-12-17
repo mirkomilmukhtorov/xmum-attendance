@@ -9,12 +9,15 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
 KEYCHAIN_SERVICE = "xmum-attendance"
 _KEYCHAIN_B64_PREFIX = "xmum-b64:"
 _ACCT_RE = re.compile(r'"acct"<blob>="([^"]+)"')
+_SCHEDULE_CACHE_LOCK = threading.Lock()
 
 
 class _DataBlob(ctypes.Structure):
@@ -306,7 +309,7 @@ def _read_posix_store(p_target: Path) -> tuple[str, Dict[str, str]]:
         except Exception:
             pass
     active_u = str(parsed.get("XMUM_USERNAME") or "").strip().upper()
-    active_p = str(parsed.get("XMUM_CAS_PASSWORD") or parsed.get("XMUM_PASSWORD") or "").strip()
+    active_p = str(parsed.get("XMUM_CAS_PASSWORD") or parsed.get("XMUM_PASSWORD") or "").strip("\r\n")
     if active_u and active_p:
         accounts[active_u] = active_p
     if active_u not in accounts:
@@ -371,13 +374,28 @@ def save_credentials(
                 accts = idx["accounts"]
                 if clean_u not in accts:
                     accts.append(clean_u)
-                _save_account_index(idx_path, clean_u, accts, platform=plat)
                 legacy = posix_path or default_posix_cred_path()
-                try:
-                    if legacy.is_file():
-                        legacy.unlink()
-                except Exception:
-                    pass
+                can_unlink_legacy = True
+                if legacy.is_file():
+                    try:
+                        _, legacy_accts = _read_posix_store(legacy)
+                        for lu, lp in legacy_accts.items():
+                            if lu == clean_u:
+                                continue
+                            if _keychain_save(lu, lp, run_fn=security_run_fn):
+                                if lu not in accts:
+                                    accts.append(lu)
+                            else:
+                                can_unlink_legacy = False
+                    except Exception:
+                        can_unlink_legacy = False
+                _save_account_index(idx_path, clean_u, accts, platform=plat)
+                if can_unlink_legacy:
+                    try:
+                        if legacy.is_file():
+                            legacy.unlink()
+                    except Exception:
+                        pass
                 return Path(f"keychain://{KEYCHAIN_SERVICE}")
         except Exception:
             pass
@@ -400,7 +418,7 @@ def load_credentials(
 ) -> Tuple[str, str]:
     env_map = env if env is not None else os.environ
     env_u = str(env_map.get("XMUM_USERNAME") or "").strip().upper()
-    env_p = str(env_map.get("XMUM_CAS_PASSWORD") or env_map.get("XMUM_PASSWORD") or "").strip()
+    env_p = str(env_map.get("XMUM_CAS_PASSWORD") or env_map.get("XMUM_PASSWORD") or "").strip("\r\n")
     if env_u and env_p:
         return env_u, env_p
 
@@ -747,55 +765,65 @@ def save_schedule_cache(
     if not user or not isinstance(snapshot, dict):
         return None
     target = cache_path or default_schedule_cache_path(platform=platform)
-    existing_accounts: Dict[str, Any] = {}
-    if target.is_file():
+    with _SCHEDULE_CACHE_LOCK:
+        existing_accounts: Dict[str, Any] = {}
+        if target.is_file():
+            try:
+                raw = json.loads(target.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and isinstance(raw.get("accounts"), dict):
+                    existing_accounts = dict(raw["accounts"])
+            except Exception:
+                existing_accounts = {}
+
+        days_in = snapshot.get("days") or {}
+        clean_days: Dict[str, List[Dict[str, Any]]] = {}
+        if isinstance(days_in, dict):
+            for date_iso, rows in days_in.items():
+                d = str(date_iso or "").strip()[:10]
+                if len(d) != 10 or not isinstance(rows, list):
+                    continue
+                clean_days[d] = [_sanitize_cached_class(r) for r in rows if isinstance(r, dict)]
+
+        entry: Dict[str, Any] = {
+            "updatedAt": int(now_ts if now_ts is not None else __import__("time").time()),
+            "semesterId": str(snapshot.get("semesterId") or ""),
+            "days": clean_days,
+        }
+        if isinstance(snapshot.get("calendar"), dict):
+            entry["calendar"] = snapshot["calendar"]
+        if isinstance(snapshot.get("stats"), dict):
+            entry["stats"] = snapshot["stats"]
+
+        existing_accounts[user] = entry
+        # Cap stored accounts to the 4 most recently updated
+        if len(existing_accounts) > 4:
+            ordered = sorted(
+                existing_accounts.items(),
+                key=lambda kv: float((kv[1] or {}).get("updatedAt") or 0),
+                reverse=True,
+            )[:4]
+            existing_accounts = dict(ordered)
+
+        payload = {"version": 1, "accounts": existing_accounts}
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".xmum-cache-", suffix=".tmp", dir=str(target.parent))
+        tmp = Path(tmp_name)
         try:
-            raw = json.loads(target.read_text(encoding="utf-8"))
-            if isinstance(raw, dict) and isinstance(raw.get("accounts"), dict):
-                existing_accounts = dict(raw["accounts"])
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(payload, ensure_ascii=False))
+            if (platform or sys.platform) != "win32":
+                try:
+                    os.chmod(tmp, 0o600)
+                except Exception:
+                    pass
+            tmp.replace(target)
         except Exception:
-            existing_accounts = {}
-
-    days_in = snapshot.get("days") or {}
-    clean_days: Dict[str, List[Dict[str, Any]]] = {}
-    if isinstance(days_in, dict):
-        for date_iso, rows in days_in.items():
-            d = str(date_iso or "").strip()[:10]
-            if len(d) != 10 or not isinstance(rows, list):
-                continue
-            clean_days[d] = [_sanitize_cached_class(r) for r in rows if isinstance(r, dict)]
-
-    entry: Dict[str, Any] = {
-        "updatedAt": int(now_ts if now_ts is not None else __import__("time").time()),
-        "semesterId": str(snapshot.get("semesterId") or ""),
-        "days": clean_days,
-    }
-    if isinstance(snapshot.get("calendar"), dict):
-        entry["calendar"] = snapshot["calendar"]
-    if isinstance(snapshot.get("stats"), dict):
-        entry["stats"] = snapshot["stats"]
-
-    existing_accounts[user] = entry
-    # Cap stored accounts to the 4 most recently updated
-    if len(existing_accounts) > 4:
-        ordered = sorted(
-            existing_accounts.items(),
-            key=lambda kv: float((kv[1] or {}).get("updatedAt") or 0),
-            reverse=True,
-        )[:4]
-        existing_accounts = dict(ordered)
-
-    payload = {"version": 1, "accounts": existing_accounts}
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix(target.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    if (platform or sys.platform) != "win32":
-        try:
-            os.chmod(tmp, 0o600)
-        except Exception:
-            pass
-    tmp.replace(target)
-    return target
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
+            raise
+        return target
 
 
 def clear_schedule_cache(
@@ -805,22 +833,35 @@ def clear_schedule_cache(
     platform: Optional[str] = None,
 ) -> None:
     target = cache_path or default_schedule_cache_path(platform=platform)
-    if not target.is_file():
-        return
-    if not username:
+    with _SCHEDULE_CACHE_LOCK:
+        if not target.is_file():
+            return
+        if not username:
+            try:
+                target.unlink()
+            except Exception:
+                pass
+            return
+        user = str(username).strip().upper()
         try:
-            target.unlink()
+            raw = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("accounts"), dict):
+                raw["accounts"].pop(user, None)
+                if not raw["accounts"]:
+                    target.unlink(missing_ok=True)
+                else:
+                    fd, tmp_name = tempfile.mkstemp(prefix=".xmum-cache-", suffix=".tmp", dir=str(target.parent))
+                    tmp = Path(tmp_name)
+                    try:
+                        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                            fh.write(json.dumps(raw, ensure_ascii=False))
+                        if (platform or sys.platform) != "win32":
+                            try:
+                                os.chmod(tmp, 0o600)
+                            except Exception:
+                                pass
+                        tmp.replace(target)
+                    except Exception:
+                        tmp.unlink(missing_ok=True)
         except Exception:
             pass
-        return
-    user = str(username).strip().upper()
-    try:
-        raw = json.loads(target.read_text(encoding="utf-8"))
-        if isinstance(raw, dict) and isinstance(raw.get("accounts"), dict):
-            raw["accounts"].pop(user, None)
-            if not raw["accounts"]:
-                target.unlink(missing_ok=True)
-            else:
-                target.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
-    except Exception:
-        pass

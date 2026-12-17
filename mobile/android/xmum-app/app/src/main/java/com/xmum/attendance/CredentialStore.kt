@@ -57,17 +57,18 @@ class CredentialStore(context: Context) {
             if (!vaultJson.isNullOrBlank()) {
                 try {
                     val obj = JSONObject(vaultJson)
-                    active = obj.optString("active", "").trim().uppercase()
+                    active = obj.optStr("active").uppercase()
                     val order = obj.optJSONArray("order")
                     val map = obj.optJSONObject("accounts")
                     if (map != null) {
                         if (order != null) {
                             for (i in 0 until order.length()) {
-                                val u = order.optString(i, "").trim().uppercase()
+                                val rawOrder = order.opt(i)
+                                val u = if (rawOrder == null || rawOrder == JSONObject.NULL) "" else rawOrder.toString().trim().uppercase()
                                 if (u.isEmpty()) continue
                                 val rec = map.optJSONObject(u) ?: continue
-                                val ct = rec.optString("ct", "")
-                                val iv = rec.optString("iv", "")
+                                val ct = rec.optStr("ct")
+                                val iv = rec.optStr("iv")
                                 if (ct.isNotEmpty() && iv.isNotEmpty()) {
                                     accounts[u] = EncryptedAccountRecord(ct, iv)
                                 }
@@ -79,8 +80,8 @@ class CredentialStore(context: Context) {
                             val u = rawKey.trim().uppercase()
                             if (u.isEmpty() || accounts.containsKey(u)) continue
                             val rec = map.optJSONObject(rawKey) ?: continue
-                            val ct = rec.optString("ct", "")
-                            val iv = rec.optString("iv", "")
+                            val ct = rec.optStr("ct")
+                            val iv = rec.optStr("iv")
                             if (ct.isNotEmpty() && iv.isNotEmpty()) {
                                 accounts[u] = EncryptedAccountRecord(ct, iv)
                             }
@@ -219,15 +220,37 @@ class CredentialStore(context: Context) {
         }
     }
 
-    fun save(username: String, password: String) {
+    private fun recreateKey(): SecretKey {
+        try {
+            val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            if (ks.containsAlias(KEY_ALIAS)) ks.deleteEntry(KEY_ALIAS)
+        } catch (_: Exception) {
+        }
+        return getOrCreateKey()
+    }
+
+    fun save(username: String, password: String): Boolean {
         val cleanUser = username.trim().uppercase()
-        if (cleanUser.isEmpty() || password.isEmpty()) return
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
-        val ct = Base64.encodeToString(cipher.doFinal(password.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
-        val iv = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
-        val next = upsertVaultAccount(readVault(), cleanUser, EncryptedAccountRecord(ct = ct, iv = iv))
+        if (cleanUser.isEmpty() || password.isEmpty()) return false
+        fun encryptWith(key: SecretKey): EncryptedAccountRecord {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            val ct = Base64.encodeToString(cipher.doFinal(password.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
+            val iv = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
+            return EncryptedAccountRecord(ct = ct, iv = iv)
+        }
+        val rec = try {
+            encryptWith(getOrCreateKey())
+        } catch (_: Exception) {
+            try {
+                encryptWith(recreateKey())
+            } catch (_: Exception) {
+                return false
+            }
+        }
+        val next = upsertVaultAccount(readVault(), cleanUser, rec)
         writeVault(next)
+        return true
     }
 
     fun load(): Pair<String, String>? {

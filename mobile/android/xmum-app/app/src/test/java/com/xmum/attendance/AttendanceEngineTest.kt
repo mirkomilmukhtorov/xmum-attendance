@@ -1,5 +1,6 @@
 package com.xmum.attendance
 
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -346,5 +347,68 @@ class AttendanceEngineTest {
         val removedLast = CredentialStore.removeVaultAccount(removedOther, "CST2309001")
         assertEquals("", removedLast.active)
         assertTrue(removedLast.orderedUsernames().isEmpty())
+    }
+
+    @Test
+    fun optStrHandlesJsonNullAndRoomUrlEncodesSpacesAsPercent20() {
+        val obj = JSONObject()
+            .put("nullField", JSONObject.NULL)
+            .put("realField", "  A1#201  ")
+        assertEquals("", obj.optStr("nullField"))
+        assertEquals("", obj.optStr("missingField"))
+        assertEquals("A1#201", obj.optStr("realField"))
+
+        // parseAcademicCalendar must not store literal "null" for JSONObject.NULL festival/remark cells
+        val calRow = JSONObject()
+            .put("yearMonth", "2026-12")
+            .put("week", 14)
+            .put("isCurrentWeek", "1")
+            .put("monday", "14")
+            .put("mondayFestival", JSONObject.NULL)
+            .put("mondayRemark", JSONObject.NULL)
+        val cal = AttendanceClient.parseAcademicCalendar(listOf(calRow), "2026/09", "2026-12-14")
+        assertEquals(14, cal.weeksByDate["2026-12-14"])
+        assertEquals("", cal.holidaysByDate["2026-12-14"].orEmpty())
+
+        // parseQueryClassesResponse must not store literal "null" for JSONObject.NULL fields
+        val clsPayload = JSONObject().put(
+            "data",
+            JSONObject().put(
+                "records",
+                JSONArray().put(
+                    JSONObject()
+                        .put("arrangeDate", "2026-12-17")
+                        .put("courseCode", "CST101")
+                        .put("courseName", "Algorithms")
+                        .put("roomName", JSONObject.NULL)
+                        .put("classroomName", "B1#204")
+                        .put("attendanceStatus", JSONObject.NULL)
+                        .put("signInStatus", "1")
+                        .put("settingId", JSONObject.NULL)
+                )
+            )
+        )
+        val classes = AttendanceClient.parseQueryClassesResponse(clsPayload)
+        assertEquals(1, classes.size)
+        assertEquals("B1#204", classes[0].roomName)
+        assertEquals("1", classes[0].statusCode)
+        assertNull(classes[0].settingId)
+
+        // RoomApManager encodes spaces in room path as %20 instead of +
+        val seenUrls = ArrayList<String>()
+        val tmp = File.createTempFile("xmum-room-space-", ".json")
+        try {
+            RoomApManager.checkRoomApMatch(
+                roomName = "D1 G01",
+                wifi = WifiSnapshot(ssid = "Student-5G", bssid = "bc:62:0e:09:fe:55"),
+                cacheFile = tmp,
+                registryUrl = "https://example.test",
+                fetchFn = { u -> seenUrls.add(u); "{\"aps\":[]}" }
+            )
+            assertEquals(1, seenUrls.size)
+            assertTrue(seenUrls[0].endsWith("/api/v1/rooms/D1%20G01"))
+        } finally {
+            tmp.delete()
+        }
     }
 }

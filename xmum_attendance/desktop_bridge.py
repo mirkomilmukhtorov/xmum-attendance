@@ -10,6 +10,7 @@ import re
 import secrets
 import sys
 import threading
+import time
 import urllib.parse
 import webbrowser
 from pathlib import Path
@@ -230,6 +231,7 @@ class DesktopController:
         on_restore_window: Optional[Callable[[], None]] = None,
         on_quit: Optional[Callable[[], None]] = None,
         on_window_drag: Optional[Callable[[], None]] = None,
+        on_request_location: Optional[Callable[[], None]] = None,
         checkin_runner: Optional[Callable[..., Tuple[Optional[Dict[str, Any]], Dict[str, Any]]]] = None,
         fetch_date_fn: Optional[Callable[..., Dict[str, Any]]] = None,
         fetch_stats_fn: Optional[Callable[..., Dict[str, Any]]] = None,
@@ -272,6 +274,7 @@ class DesktopController:
         self._on_restore_window = on_restore_window
         self._on_quit = on_quit
         self._on_window_drag = on_window_drag
+        self._on_request_location = on_request_location
 
         if checkin_runner is None:
             from .app import _run_checkin_with_ap_refresh
@@ -484,6 +487,9 @@ class DesktopController:
     ) -> str:
         if not newly_opened or self._stop_event.is_set():
             return "noop"
+        with self._cond:
+            if self._view.get("screen") == "error" and self._view.get("askPin"):
+                return "noop"
         first = newly_opened[0]
         room = str(first.get("roomName") or "").strip()
         sid = str(first.get("settingId") or "").strip()
@@ -512,7 +518,7 @@ class DesktopController:
                 pass
         return "alert"
 
-    def _start_watcher(self) -> None:
+    def _start_watcher(self, *, seed_open: bool = False) -> None:
         self._stop_watcher()
         if not self._enable_bg or self._stop_event.is_set():
             return
@@ -526,6 +532,14 @@ class DesktopController:
         try:
             # Controller handles notifications inside _handle_watcher_open to avoid duplicates on auto check-in.
             w = self._watcher_cls(u, p, on_open_classes=on_open, notify_fn=lambda _t, _m: True)
+            if seed_open:
+                today_iso, now_hhmm, _, _ = get_kl_now()
+                with self._cond:
+                    cached_today = self._schedule_cache.get(today_iso)
+                    raw_classes = list((cached_today or {}).get("classes") or self._last_today.get("raw_classes") or [])
+                if raw_classes and hasattr(w, "notified_keys"):
+                    for c in select_open_classes(raw_classes, today_iso=today_iso, now_hhmm=now_hhmm):
+                        w.notified_keys.add(f"{today_iso}:{c.get('settingId') or c.get('courseCode') or ''}")
             self._watcher = w
             w.start()
         except Exception:
@@ -590,22 +604,32 @@ class DesktopController:
                         "session": self._session,
                     }
 
-    def _ensure_calendar_bg(self, session: Optional[Dict[str, Any]], semester_id: Optional[str]) -> None:
+    def _ensure_calendar_bg(
+        self,
+        session: Optional[Dict[str, Any]],
+        semester_id: Optional[str],
+        *,
+        force_stats: bool = False,
+    ) -> None:
         """Background-prewarm Academic Calendar, Stats, and full semester day cache in parallel."""
         if not self._enable_bg or session is None or self._stop_event.is_set():
             return
         with self._cond:
             need_cal = self._calendar_cache is None
-            need_stats = self._stats_cache is None
+            need_stats = bool(force_stats) or (self._stats_cache is None)
             if (not need_cal and not need_stats) or self._prewarm_running:
                 return
             self._prewarm_running = True
+            owner_user = self._active_user_cache
 
         def bg() -> None:
             cal: Optional[Dict[str, Any]] = None
             stats_res: Optional[Dict[str, Any]] = None
             try:
                 u, p = self._load_creds()
+                if owner_user and str(u or "").strip().upper() != owner_user:
+                    return
+
                 def _do_cal() -> Optional[Dict[str, Any]]:
                     if not need_cal:
                         return None
@@ -630,12 +654,14 @@ class DesktopController:
                     cal = f_cal.result()
                     stats_res = f_stats.result()
             finally:
+                persist_user = ""
                 with self._cond:
                     self._prewarm_running = False
-                    if self._stop_event.is_set():
+                    if self._stop_event.is_set() or (owner_user and self._active_user_cache != owner_user):
                         return
                     changed = False
-                    if isinstance(cal, dict):
+                    valid_cal = isinstance(cal, dict) and bool(cal.get("weeksByDate"))
+                    if valid_cal:
                         self._calendar_cache = cal
                         if self._last_today.get("view"):
                             tv = self._last_today["view"]
@@ -661,8 +687,11 @@ class DesktopController:
                             "courses": list(stats_res.get("courses") or []),
                         }
                         self._stats_cache = dict(payload)
-                        self._index_semester_classes_locked(stats_res.get("semesterClasses"), calendar=cal or self._calendar_cache)
-                    persist_user = self._active_user_cache if (isinstance(cal, dict) or isinstance(stats_res, dict)) else ""
+                        self._index_semester_classes_locked(
+                            stats_res.get("semesterClasses"),
+                            calendar=(cal if valid_cal else self._calendar_cache),
+                        )
+                    persist_user = self._active_user_cache if (valid_cal or isinstance(stats_res, dict)) else ""
                     if changed:
                         self._emit_locked()
                 if persist_user:
@@ -766,7 +795,8 @@ class DesktopController:
             else:
                 threading.Thread(target=self._wifi_chip_loop, daemon=True).start()
             if sys.platform == "darwin" and getattr(sys, "frozen", False):
-                threading.Timer(0.6, request_macos_location_access).start()
+                req_loc = self._on_request_location or request_macos_location_access
+                threading.Timer(0.6, req_loc).start()
 
         u, p = self._refresh_account_cache()
         if len(self._saved_accounts_cache) > 1 and not getattr(self.args, "status", False):
@@ -1407,10 +1437,11 @@ class DesktopController:
                 self._emit_locked()
 
     def _hud_target_room(self) -> str:
+        today_iso = get_kl_now()[0]
         with self._cond:
-            classes = list(self._last_today.get("classes") or [])
+            last_view = self._last_today.get("view") or {}
+            classes = list(self._last_today.get("classes") or []) if last_view.get("dateIso") == today_iso else []
             if not classes:
-                today_iso = get_kl_now()[0]
                 cached = self._schedule_cache.get(today_iso)
                 if isinstance(cached, dict):
                     classes = list(cached.get("classes") or [])
@@ -1605,10 +1636,10 @@ class DesktopController:
             }
             self._emit_locked()
         self._set_tray(headline, "exclamationmark.triangle")
-        if is_auth_error:
+        if is_auth_error or ask_pin:
             self._stop_watcher()
         else:
-            self._start_watcher()
+            self._start_watcher(seed_open=True)
 
     def start_checkin(
         self,
@@ -1707,7 +1738,6 @@ class DesktopController:
                 date_label = _format_compact_date(date_iso, date_iso)
                 cal_meta = self._date_cal_meta(date_iso, classes)
                 self._persist_offline_cache(username)
-                self._ensure_calendar_bg(self._session, self._semester_id)
                 if st == "signed_in":
                     first = outcome["results"][0]
                     today_view = {
@@ -1725,10 +1755,10 @@ class DesktopController:
                         "username": username,
                     }
                     with self._cond:
-                        self._stats_cache = None
                         self._last_today = {"raw_classes": classes, "view": today_view, "classes": classes}
                         self._view = dict(today_view)
                         self._emit_locked()
+                    self._ensure_calendar_bg(self._session, self._semester_id, force_stats=True)
                     code_lbl = first.get("courseCode") or first.get("courseName") or "Class"
                     room_lbl = first.get("roomName") or "Campus"
                     self._set_tray(f"Signed in: {code_lbl}", "checkmark.circle.fill")
@@ -1757,10 +1787,10 @@ class DesktopController:
                         "username": username,
                     }
                     with self._cond:
-                        self._stats_cache = None
                         self._last_today = {"raw_classes": classes, "view": today_view, "classes": classes}
                         self._view = dict(today_view)
                         self._emit_locked()
+                    self._ensure_calendar_bg(self._session, self._semester_id, force_stats=True)
                     code_lbl = course.get("courseCode") or course.get("courseName") or "Class"
                     self._set_tray(f"Signed in: {code_lbl}", "checkmark.circle.fill")
                     self._launch_ap_report(course)
@@ -1783,10 +1813,10 @@ class DesktopController:
                         "username": username,
                     }
                     with self._cond:
-                        self._stats_cache = None
                         self._last_today = {"raw_classes": classes, "view": today_view, "classes": classes}
                         self._view = dict(today_view)
                         self._emit_locked()
+                    self._ensure_calendar_bg(self._session, self._semester_id, force_stats=True)
                     open_cls = next(iter(select_open_classes(classes)), None)
                     if open_cls:
                         code_lbl = open_cls.get("courseCode") or open_cls.get("courseName") or "Class"
@@ -1878,6 +1908,7 @@ class DesktopController:
                         self._view = dict(offline_view)
                         self._emit_locked()
                     self._set_tray("Offline · cached schedule", "wifi.slash")
+                    self._start_watcher()
                     return
                 err_msg = str(exc)
                 if wifi and not wifi.get("skipped") and not wifi.get("on_campus"):
@@ -1916,7 +1947,8 @@ class DesktopController:
             delta = -1 if day_key == "yesterday" else (1 if day_key == "tomorrow" else 0)
         key = _day_key_for_offset(delta)
 
-        if delta == 0 and not force_refresh and self._last_today.get("view"):
+        today_iso, _, _, _ = get_kl_now()
+        if delta == 0 and not force_refresh and (self._last_today.get("view") or {}).get("dateIso") == today_iso:
             with self._cond:
                 self._active_offset = 0
                 self._view = dict(self._last_today["view"])
@@ -1929,7 +1961,6 @@ class DesktopController:
             return
         self._hydrate_offline_cache(username)
 
-        today_iso, _, _, _ = get_kl_now()
         target_iso = offset_date_iso(today_iso, delta)
         date_label = _format_compact_date(target_iso, today_iso)
 
@@ -1939,18 +1970,37 @@ class DesktopController:
             if not force_refresh and cached is not None:
                 classes = list(cached.get("classes") or [])
                 cmeta = self._date_cal_meta(target_iso, classes)
-                self._view = {
-                    "screen": "schedule",
-                    "activeDay": key,
-                    "dayKey": key,
-                    "dayOffset": delta,
-                    "dateIso": target_iso,
-                    "dateLabel": date_label,
-                    "weekLabel": cmeta["weekLabel"],
-                    "holiday": cmeta["holiday"],
-                    "loading": False,
-                    "classes": [_serialize_class(c, key, day_offset=delta) for c in classes],
-                }
+                if delta == 0:
+                    today_view = {
+                        "screen": "today",
+                        "activeDay": "today",
+                        "dayOffset": 0,
+                        "kind": "offline_cached" if cached.get("offline") else "none_open",
+                        "offline": bool(cached.get("offline")),
+                        "headline": "Offline · cached" if cached.get("offline") else _today_idle_status(classes),
+                        "course": None,
+                        "classes": [_serialize_class(c, "today", day_offset=0) for c in classes],
+                        "dateIso": target_iso,
+                        "dateLabel": date_label,
+                        "weekLabel": cmeta["weekLabel"],
+                        "holiday": cmeta["holiday"],
+                        "username": username,
+                    }
+                    self._last_today = {"raw_classes": classes, "view": today_view, "classes": classes}
+                    self._view = dict(today_view)
+                else:
+                    self._view = {
+                        "screen": "schedule",
+                        "activeDay": key,
+                        "dayKey": key,
+                        "dayOffset": delta,
+                        "dateIso": target_iso,
+                        "dateLabel": date_label,
+                        "weekLabel": cmeta["weekLabel"],
+                        "holiday": cmeta["holiday"],
+                        "loading": False,
+                        "classes": [_serialize_class(c, key, day_offset=delta) for c in classes],
+                    }
                 self._emit_locked()
                 return
 
@@ -1996,13 +2046,18 @@ class DesktopController:
                     }
                     cmeta = self._date_cal_meta(target_iso, classes)
                     if delta == 0:
+                        prev_v = (self._last_today.get("view") or {}) if isinstance(self._last_today, dict) else {}
+                        keep_banner = (
+                            prev_v.get("dateIso") == target_iso
+                            and prev_v.get("kind") in ("signed_in", "already_signed_in")
+                        )
                         today_view = {
                             "screen": "today",
                             "activeDay": "today",
                             "dayOffset": 0,
-                            "kind": "none_open",
-                            "headline": _today_idle_status(classes),
-                            "course": None,
+                            "kind": prev_v.get("kind") if keep_banner else "none_open",
+                            "headline": prev_v.get("headline") if keep_banner else _today_idle_status(classes),
+                            "course": prev_v.get("course") if keep_banner else None,
                             "classes": [_serialize_class(c, "today", day_offset=0) for c in classes],
                             "dateIso": target_iso,
                             "dateLabel": date_label,
@@ -2010,9 +2065,8 @@ class DesktopController:
                             "holiday": cmeta["holiday"],
                             "username": username,
                         }
-                        if not self._last_today:
-                            self._last_today = {"raw_classes": classes, "view": today_view, "classes": classes}
-                        self._view = dict(self._last_today.get("view") or today_view)
+                        self._last_today = {"raw_classes": classes, "view": today_view, "classes": classes}
+                        self._view = dict(today_view)
                     else:
                         self._view = {
                             "screen": "schedule",
@@ -2465,7 +2519,13 @@ class DesktopController:
 
         if action == "request_location":
             if sys.platform == "darwin":
-                threading.Thread(target=request_macos_location_access, daemon=True).start()
+                if self._on_request_location is not None:
+                    try:
+                        self._on_request_location()
+                    except Exception:
+                        pass
+                else:
+                    threading.Thread(target=request_macos_location_access, daemon=True).start()
             return {"ok": True}
 
         if action == "window_drag":

@@ -26,8 +26,21 @@ def run_windows_webview(args: Any) -> Optional[int]:
             except Exception:
                 pass
 
+    def on_restore_window() -> None:
+        w = win_holder[0]
+        if w is not None:
+            try:
+                w.restore()
+            except Exception:
+                pass
+            try:
+                w.show()
+            except Exception:
+                pass
+
     controller = DesktopController(
         args,
+        on_restore_window=on_restore_window,
         on_quit=on_quit,
     )
     bridge = DesktopBridgeServer(controller)
@@ -46,7 +59,12 @@ def run_windows_webview(args: Any) -> Optional[int]:
         )
         win_holder[0] = window
 
+        started = [False]
+
         def _on_loaded() -> None:
+            if started[0]:
+                return
+            started[0] = True
             controller.start()
 
         window.events.loaded += _on_loaded

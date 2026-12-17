@@ -82,30 +82,51 @@ object RoomApManager {
         }
     }
 
+    private fun cleanWifiSsid(raw: String?): String {
+        val cleaned = raw.orEmpty().trim().removeSurrounding("\"")
+        return if (cleaned.equals("<unknown ssid>", ignoreCase = true) || cleaned.equals("unknown", ignoreCase = true)) {
+            ""
+        } else {
+            cleaned.take(64)
+        }
+    }
+
     @Suppress("DEPRECATION")
     fun readCurrentWifiInfo(context: Context): WifiSnapshot {
         try {
-            var wifiInfo: WifiInfo? = null
+            var capInfo: WifiInfo? = null
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
                 val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
                 if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                    wifiInfo = caps.transportInfo as? WifiInfo
+                    capInfo = caps.transportInfo as? WifiInfo
                 }
             }
-            if (wifiInfo == null) {
+            // On Android 12+, synchronous ConnectivityManager.getNetworkCapabilities() always strips
+            // SSID/BSSID unless using NetworkCallback(FLAG_INCLUDE_LOCATION_INFO). Fall back to
+            // WifiManager.connectionInfo whenever capInfo is null or redacted.
+            val capSsid = cleanWifiSsid(capInfo?.ssid)
+            val capBssid = normalizeBssid(capInfo?.bssid)
+            val wmInfo: WifiInfo? = if (capInfo == null || capSsid.isEmpty() || capBssid.isEmpty()) {
                 val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-                wifiInfo = wm?.connectionInfo
+                wm?.connectionInfo
+            } else {
+                null
             }
-            if (wifiInfo == null) return WifiSnapshot()
+            val wifiInfo = when {
+                wmInfo != null && (cleanWifiSsid(wmInfo.ssid).isNotEmpty() || normalizeBssid(wmInfo.bssid).isNotEmpty()) -> wmInfo
+                capInfo != null -> capInfo
+                else -> wmInfo
+            } ?: return WifiSnapshot()
 
-            val rawSsid = wifiInfo.ssid.orEmpty().trim().removeSurrounding("\"")
-            val ssid = if (rawSsid.equals("<unknown ssid>", ignoreCase = true) || rawSsid.equals("unknown", ignoreCase = true)) "" else rawSsid.take(64)
+            val ssid = cleanWifiSsid(wifiInfo.ssid).ifEmpty { capSsid }
             val rawBssid = wifiInfo.bssid.orEmpty().trim()
-            val bssid = normalizeBssid(rawBssid)
+            val bssid = normalizeBssid(rawBssid).ifEmpty { capBssid }
             val redacted = bssid.isEmpty() && rawBssid.equals("02:00:00:00:00:00", ignoreCase = true)
-            val sigPct = rssiToSignalPct(wifiInfo.rssi)
-            val band = frequencyToBand(wifiInfo.frequency, ssid)
+            val rssi = if (wifiInfo.rssi in -120..-1) wifiInfo.rssi else (capInfo?.rssi ?: wifiInfo.rssi)
+            val freq = if (wifiInfo.frequency > 0) wifiInfo.frequency else (capInfo?.frequency ?: 0)
+            val sigPct = rssiToSignalPct(rssi)
+            val band = frequencyToBand(freq, ssid)
             return WifiSnapshot(ssid = ssid, bssid = bssid, band = band, signalPct = sigPct, redacted = redacted)
         } catch (_: Exception) {
             return WifiSnapshot()
@@ -201,7 +222,7 @@ object RoomApManager {
             val rk = keys.next()
             val arr = cache.optJSONArray(rk) ?: continue
             for (i in 0 until arr.length()) {
-                val mac = normalizeBssid(arr.optJSONObject(i)?.optString("bssid"))
+                val mac = normalizeBssid(arr.optJSONObject(i)?.optStr("bssid"))
                 if (mac.isEmpty()) continue
                 if (rk == normRoom) {
                     known.add(mac)
@@ -217,7 +238,7 @@ object RoomApManager {
             return ApMatchResult("matched", true, wifi.bssid, normRoom)
         }
 
-        val url = "${registryUrl.trimEnd('/')}/api/v1/rooms/${URLEncoder.encode(normRoom, "UTF-8")}"
+        val url = "${registryUrl.trimEnd('/')}/api/v1/rooms/${URLEncoder.encode(normRoom, "UTF-8").replace("+", "%20")}"
         val raw = (fetchFn ?: { u -> httpGet(u) })(url)
         if (!raw.isNullOrBlank()) {
             try {
@@ -225,7 +246,7 @@ object RoomApManager {
                 var dirty = false
                 for (i in 0 until aps.length()) {
                     val item = aps.optJSONObject(i) ?: continue
-                    val mac = normalizeBssid(item.optString("bssid"))
+                    val mac = normalizeBssid(item.optStr("bssid"))
                     if (mac.isNotEmpty()) {
                         val blk = bssidPhysicalApBase(mac)
                         if (blk.isNotEmpty()) knownBlocks.add(blk)
@@ -235,8 +256,8 @@ object RoomApManager {
                             JSONObject().apply {
                                 put("roomName", normRoom)
                                 put("bssid", mac)
-                                put("ssid", item.optString("ssid"))
-                                put("band", item.optString("band"))
+                                put("ssid", item.optStr("ssid"))
+                                put("band", item.optStr("band"))
                             }
                         )
                         dirty = true
@@ -272,7 +293,7 @@ object RoomApManager {
         var found = false
         for (i in 0 until entries.length()) {
             val e = entries.optJSONObject(i) ?: continue
-            if (normalizeBssid(e.optString("bssid")) == wifi.bssid) {
+            if (normalizeBssid(e.optStr("bssid")) == wifi.bssid) {
                 found = true
                 break
             }
@@ -308,13 +329,13 @@ object RoomApManager {
         postFn: ((String, JSONObject) -> Boolean)? = null
     ): Boolean {
         val state = loadJson(stateFile)
-        var installId = state.optString("installId").trim().lowercase()
+        var installId = state.optStr("installId").lowercase()
         if (!UUID_RE.matches(installId)) {
             installId = UUID.randomUUID().toString().lowercase()
             state.put("installId", installId)
         }
         val lastMs = state.optLong("lastHeartbeatMs", 0L)
-        val lastVer = state.optString("lastHeartbeatVersion")
+        val lastVer = state.optStr("lastHeartbeatVersion")
         if (lastMs > 0L && (nowMs - lastMs) < HEARTBEAT_INTERVAL_MS && lastVer == appVersion) {
             return false
         }

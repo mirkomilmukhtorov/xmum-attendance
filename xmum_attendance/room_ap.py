@@ -99,6 +99,14 @@ def parse_windows_wifi_interface(stdout: str) -> Dict[str, Any]:
             m = re.search(r"(\d+)\s*%", v)
             if m:
                 signal_pct = max(0, min(100, int(m.group(1))))
+        else:
+            # Locale-agnostic fallback for non-English Windows netsh output (e.g. zh-CN)
+            if signal_pct is None:
+                m_pct = re.fullmatch(r"(\d{1,3})\s*%", v)
+                if m_pct:
+                    signal_pct = max(0, min(100, int(m_pct.group(1))))
+            if not band and ("ghz" in v.lower() or "802.11" in v.lower()):
+                band = v
 
     return {
         "ssid": ssid,
@@ -206,10 +214,15 @@ def _get_corewlan_ctx() -> Optional[Dict[str, Any]]:
         return None
     _COREWLAN_CTX = {
         "cls_client": cls_client,
-        "msg_obj": ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc)),
-        "msg_int": ctypes.PYFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc)),
-        "msg_dbl": ctypes.PYFUNCTYPE(ctypes.c_double, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc)),
-        "msg_cstr": ctypes.PYFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc)),
+        "cls_pool": objc.objc_getClass(b"NSAutoreleasePool"),
+        "msg_obj": ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc)),
+        "msg_int": ctypes.CFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc)),
+        "msg_dbl": ctypes.CFUNCTYPE(ctypes.c_double, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc)),
+        "msg_cstr": ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc)),
+        "msg_void": ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc)),
+        "sel_alloc": objc.sel_registerName(b"alloc"),
+        "sel_init": objc.sel_registerName(b"init"),
+        "sel_drain": objc.sel_registerName(b"drain"),
         "sel_utf8": objc.sel_registerName(b"UTF8String"),
         "sel_shared": objc.sel_registerName(b"sharedWiFiClient"),
         "sel_iface": objc.sel_registerName(b"interface"),
@@ -229,6 +242,8 @@ def get_macos_corewlan_info() -> Dict[str, Any]:
     """Read live macOS Wi-Fi RSSI, noise, band, channel, tx rate, and (when permitted) SSID/BSSID via CoreWLAN."""
     if sys.platform != "darwin":
         return {}
+    pool = None
+    ctx = None
     try:
         ctx = _get_corewlan_ctx()
         if not ctx:
@@ -237,6 +252,8 @@ def get_macos_corewlan_info() -> Dict[str, Any]:
         msg_int = ctx["msg_int"]
         msg_dbl = ctx["msg_dbl"]
         msg_cstr = ctx["msg_cstr"]
+        if ctx.get("cls_pool"):
+            pool = msg_obj(msg_obj(ctx["cls_pool"], ctx["sel_alloc"]), ctx["sel_init"])
 
         def _nsstr(ptr: Any) -> str:
             if not ptr:
@@ -287,6 +304,12 @@ def get_macos_corewlan_info() -> Dict[str, Any]:
         }
     except Exception:
         return {}
+    finally:
+        if pool and ctx:
+            try:
+                ctx["msg_void"](pool, ctx["sel_drain"])
+            except Exception:
+                pass
 
 
 _LOCATION_MGR_REF: List[Any] = []
@@ -296,6 +319,9 @@ def request_macos_location_access() -> bool:
     """Ask macOS for When-In-Use Location access only if not yet decided (preserves existing grants)."""
     if sys.platform != "darwin":
         return False
+    pool = None
+    msg_void = None
+    objc = None
     try:
         objc = ctypes.cdll.LoadLibrary("/usr/lib/libobjc.A.dylib")
         ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreLocation.framework/CoreLocation")
@@ -303,9 +329,13 @@ def request_macos_location_access() -> bool:
         objc.objc_getClass.argtypes = [ctypes.c_char_p]
         objc.sel_registerName.restype = ctypes.c_void_p
         objc.sel_registerName.argtypes = [ctypes.c_char_p]
-        msg_obj = ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-        msg_int = ctypes.PYFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-        msg_void = ctypes.PYFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+        msg_obj = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+        msg_int = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+        msg_void = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+
+        cls_pool = objc.objc_getClass(b"NSAutoreleasePool")
+        if cls_pool:
+            pool = msg_obj(msg_obj(cls_pool, objc.sel_registerName(b"alloc")), objc.sel_registerName(b"init"))
 
         cls_mgr = objc.objc_getClass(b"CLLocationManager")
         if not cls_mgr:
@@ -316,12 +346,19 @@ def request_macos_location_access() -> bool:
         # kCLAuthorizationStatusNotDetermined = 0; skip prompting when already authorized/denied
         status = int(msg_int(mgr, objc.sel_registerName(b"authorizationStatus")))
         if status != 0:
+            msg_void(mgr, objc.sel_registerName(b"release"))
             return status in (3, 4)
         _LOCATION_MGR_REF.append(mgr)
         msg_void(mgr, objc.sel_registerName(b"requestWhenInUseAuthorization"))
         return True
     except Exception:
         return False
+    finally:
+        if pool and msg_void and objc:
+            try:
+                msg_void(pool, objc.sel_registerName(b"drain"))
+            except Exception:
+                pass
 
 
 class MacOSWifiObserver:

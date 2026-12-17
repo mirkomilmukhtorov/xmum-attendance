@@ -22,7 +22,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-APP_VERSION = "1.9.12"
+APP_VERSION = "1.9.13"
 REPO_SLUG = "mirkomilmukhtorov/xmum-attendance"
 RELEASES_API_URL = f"https://api.github.com/repos/{REPO_SLUG}/releases/latest"
 AP_REGISTRY_URL = "https://xmum-ap.149-118-48-80.sslip.io"
@@ -370,13 +370,40 @@ def _load_json_file(path: Path) -> Dict[str, Any]:
     return {}
 
 
-def _save_json_file(path: Path, data: Dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    try:
-        os.chmod(path, 0o600)
-    except Exception:
-        pass
+_JSON_FILE_LOCK = threading.Lock()
+
+
+def _save_json_file(path: Path, data: Dict[str, Any], *, merge_disk: bool = False) -> None:
+    import tempfile
+
+    with _JSON_FILE_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = data
+        if merge_disk and path.is_file():
+            try:
+                disk = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(disk, dict):
+                    merged = dict(disk)
+                    merged.update(data)
+                    payload = merged
+            except Exception:
+                pass
+        fd, tmp_name = tempfile.mkstemp(prefix=".xmum-", suffix=".tmp", dir=str(path.parent))
+        tmp = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(payload, indent=2))
+            try:
+                os.chmod(tmp, 0o600)
+            except Exception:
+                pass
+            tmp.replace(path)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
+            raise
 
 
 def _registry_base(override: Optional[str] = None) -> str:
@@ -608,7 +635,7 @@ def check_and_apply_self_update(
 
     state["lastUpdateCheckAt"] = now_ts
     try:
-        _save_json_file(state_path, state)
+        _save_json_file(state_path, {"lastUpdateCheckAt": now_ts}, merge_disk=True)
     except Exception:
         pass
 
@@ -666,7 +693,7 @@ def check_and_apply_self_update(
     state["lastUpdatedTo"] = new_ver
     state["lastUpdatedAt"] = now_ts
     try:
-        _save_json_file(state_path, state)
+        _save_json_file(state_path, {"lastUpdatedTo": new_ver, "lastUpdatedAt": now_ts}, merge_disk=True)
     except Exception:
         pass
     return {"updated": True, "version": new_ver, "tag": tag, "previous_version": current_version}
@@ -721,13 +748,11 @@ def send_active_heartbeat(sync_enabled: bool = True) -> None:
         )
         with urllib.request.urlopen(req, timeout=3.0) as resp:
             if getattr(resp, "status", 200) == 200:
-                state["lastHeartbeatAt"] = now_ts
-                state["lastHeartbeatVersion"] = APP_VERSION
-                INSTALL_STATE_PATH.write_text(json.dumps(state, indent=2), encoding="utf-8")
-                try:
-                    os.chmod(INSTALL_STATE_PATH, 0o600)
-                except Exception:
-                    pass
+                _save_json_file(
+                    INSTALL_STATE_PATH,
+                    {"installId": install_id, "lastHeartbeatAt": now_ts, "lastHeartbeatVersion": APP_VERSION},
+                    merge_disk=True,
+                )
     except Exception:
         pass
 
@@ -866,10 +891,27 @@ def main() -> int:
         try:
             sem_data = json.loads(sem_raw.decode("utf-8")).get("data")
             if isinstance(sem_data, list):
+                matched_sem = ""
                 for r in sem_data:
-                    if str(r.get("sfdqxq") or "") == "1" or (str(r.get("ksrq") or "")[:10] <= date_iso <= str(r.get("jsrq") or "")[:10]):
-                        sem = str(r.get("semester") or r.get("semesterId") or sem).strip()
-                        break
+                    if not isinstance(r, dict):
+                        continue
+                    flag = r.get("sfdqxq")
+                    if flag is True or str(flag or "").strip() == "1":
+                        matched_sem = str(r.get("semester") or r.get("semesterId") or "").strip()
+                        if matched_sem:
+                            break
+                if not matched_sem:
+                    for r in sem_data:
+                        if not isinstance(r, dict):
+                            continue
+                        ksrq = str(r.get("ksrq") or "").strip()[:10]
+                        jsrq = str(r.get("jsrq") or "").strip()[:10]
+                        if ksrq and jsrq and ksrq <= date_iso <= jsrq:
+                            matched_sem = str(r.get("semester") or r.get("semesterId") or "").strip()
+                            if matched_sem:
+                                break
+                if matched_sem:
+                    sem = matched_sem
         except Exception:
             pass
 
@@ -967,7 +1009,12 @@ def main() -> int:
 
             refreshed = query_classes()
             verified = any(str(r.get("settingId") or "") == str(cls["settingId"]) and _status_code(r) == "1" for r in refreshed)
-            if verified or meta.get("success") is True or sub_json.get("data") is True:
+            submitted_ok = (
+                meta.get("success") is not False
+                and sub_json.get("data") is not False
+                and (meta.get("success") is True or sub_json.get("data") is True)
+            )
+            if verified or submitted_ok:
                 report_verified_room_ap(cls.get("roomName") or "", wifi_info, sync_enabled=not no_ap_sync)
                 msg = f"Signed in: {label} ({room_label})"
                 print(msg)

@@ -24,8 +24,10 @@ STAGED_APP="$TMP_DIR/$APP_NAME"
 mkdir -p "$MNT_DIR"
 
 cleanup() {
-  if mount | grep -qF "on $MNT_DIR "; then
-    hdiutil detach -quiet "$MNT_DIR" >/dev/null 2>&1 || hdiutil detach -force -quiet "$MNT_DIR" >/dev/null 2>&1 || true
+  local real_mnt
+  real_mnt="$(cd "$MNT_DIR" 2>/dev/null && pwd -P || echo "$MNT_DIR")"
+  if [[ -d "$MNT_DIR" ]] && (mount | grep -qF "on $real_mnt " || mount | grep -qF "on $MNT_DIR "); then
+    hdiutil detach -quiet "$real_mnt" >/dev/null 2>&1 || hdiutil detach -force -quiet "$real_mnt" >/dev/null 2>&1 || true
   fi
   rm -rf "$TMP_DIR"
 }

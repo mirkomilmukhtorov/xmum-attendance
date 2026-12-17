@@ -466,6 +466,9 @@ def _download_file(
                             last_pct = pct
                             on_progress(f"Downloading update… {pct}%")
 
+                if total > 0 and downloaded < total:
+                    raise ConnectionError(f"Incomplete download ({downloaded}/{total} bytes)")
+
                 if expected_sha256:
                     actual_sha = hasher.hexdigest().lower()
                     if actual_sha != expected_sha256.strip().lower():
@@ -677,16 +680,16 @@ def commit_staged_update(
             f"APP={shlex.quote(str(app_path))}\n"
             f"STAGED={shlex.quote(str(staged_app))}\n"
             f"BACKUP={shlex.quote(str(backup_path))}\n"
-            f"TMPDIR={shlex.quote(str(tmp_dir))}\n"
+            f"STAGE_DIR={shlex.quote(str(tmp_dir))}\n"
             "rm -rf \"$BACKUP\"\n"
-            "if [ -e \"$APP\" ]; then mv \"$APP\" \"$BACKUP\" || exit 1; fi\n"
+            "if [ -e \"$APP\" ]; then mv \"$APP\" \"$BACKUP\" || { rm -rf \"$STAGE_DIR\"; exit 1; }; fi\n"
             "if mv \"$STAGED\" \"$APP\"; then\n"
             "  rm -rf \"$BACKUP\"\n"
-            "  rm -rf \"$TMPDIR\"\n"
+            "  rm -rf \"$STAGE_DIR\"\n"
             f"{relaunch_line}"
             "else\n"
             "  if [ -e \"$BACKUP\" ]; then mv \"$BACKUP\" \"$APP\"; fi\n"
-            "  rm -rf \"$TMPDIR\"\n"
+            "  rm -rf \"$STAGE_DIR\"\n"
             "  exit 1\n"
             "fi\n",
             encoding="utf-8",
@@ -707,16 +710,17 @@ def commit_staged_update(
         relaunch_line = f"start \"\" \"{exe_path}\"\r\n" if relaunch else ""
         bat_path.write_text(
             "@echo off\r\n"
-            "setlocal\r\n"
+            "chcp 65001 >NUL\r\n"
+            "setlocal enabledelayedexpansion\r\n"
             f":wait\r\ntasklist /FI \"PID eq {target_pid}\" 2>NUL | find \"{target_pid}\" >NUL\r\n"
-            "if not errorlevel 1 (\r\n  timeout /t 1 /nobreak >NUL\r\n  goto wait\r\n)\r\n"
+            "if not errorlevel 1 (\r\n  ping -n 2 127.0.0.1 >NUL\r\n  goto wait\r\n)\r\n"
             "set RETRIES=0\r\n"
             ":swap\r\n"
             f"move /Y \"{tmp_exe}\" \"{exe_path}\" >NUL 2>&1\r\n"
             "if errorlevel 1 (\r\n"
             "  set /a RETRIES+=1\r\n"
-            "  if %RETRIES% LSS 15 (\r\n"
-            "    timeout /t 1 /nobreak >NUL\r\n"
+            "  if !RETRIES! LSS 15 (\r\n"
+            "    ping -n 2 127.0.0.1 >NUL\r\n"
             "    goto swap\r\n"
             "  )\r\n"
             "  goto done\r\n"
@@ -975,18 +979,18 @@ def install_app_to_standard_location(
             f"TARGET={shlex.quote(str(target_app))}\n"
             f"STAGED={shlex.quote(str(staged_app))}\n"
             f"BACKUP={shlex.quote(str(backup_app))}\n"
-            f"TMPDIR={shlex.quote(str(tmp_dir))}\n"
+            f"STAGE_DIR={shlex.quote(str(tmp_dir))}\n"
             "rm -rf \"$BACKUP\"\n"
-            "if [ -e \"$TARGET\" ]; then mv \"$TARGET\" \"$BACKUP\" || exit 1; fi\n"
+            "if [ -e \"$TARGET\" ]; then mv \"$TARGET\" \"$BACKUP\" || { rm -rf \"$STAGE_DIR\"; exit 1; }; fi\n"
             "if mv \"$STAGED\" \"$TARGET\"; then\n"
             "  rm -rf \"$BACKUP\"\n"
             f"{rm_src_line}"
-            "  rm -rf \"$TMPDIR\"\n"
+            "  rm -rf \"$STAGE_DIR\"\n"
             "  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f \"$TARGET\" >/dev/null 2>&1 || true\n"
             "  open -a \"$TARGET\"\n"
             "else\n"
             "  if [ -e \"$BACKUP\" ]; then mv \"$BACKUP\" \"$TARGET\"; fi\n"
-            "  rm -rf \"$TMPDIR\"\n"
+            "  rm -rf \"$STAGE_DIR\"\n"
             "  exit 1\n"
             "fi\n",
             encoding="utf-8",
@@ -1010,12 +1014,15 @@ def install_app_to_standard_location(
 
         appdata = os.environ.get("APPDATA") or str(home / "AppData" / "Roaming")
         start_menu_lnk = Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "XMUM Attendance.lnk"
-        desktop_lnk = home / "Desktop" / "XMUM Attendance.lnk"
+        fallback_desktop = home / "Desktop"
         start_menu_lnk.parent.mkdir(parents=True, exist_ok=True)
 
         ps_cmd = (
             "$ws = New-Object -ComObject WScript.Shell; "
-            f"foreach ($lnkPath in @({_ps_single_quote(str(start_menu_lnk))}, {_ps_single_quote(str(desktop_lnk))})) {{ "
+            "$desk = [Environment]::GetFolderPath('Desktop'); "
+            f"if (-not $desk) {{ $desk = {_ps_single_quote(str(fallback_desktop))} }}; "
+            "$desktopLnk = Join-Path $desk 'XMUM Attendance.lnk'; "
+            f"foreach ($lnkPath in @({_ps_single_quote(str(start_menu_lnk))}, $desktopLnk)) {{ "
             "try { "
             "$sc = $ws.CreateShortcut($lnkPath); "
             f"$sc.TargetPath = {_ps_single_quote(str(target_exe))}; "

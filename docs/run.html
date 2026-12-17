@@ -87,16 +87,22 @@
     (function () {
       var target = "shortcuts://run-shortcut?name=XMUM%20Attendance&input=text&text=home";
       var msg = document.getElementById("msg");
+      var isStandalone = Boolean(window.navigator.standalone) ||
+        (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches);
       function setReady() {
         if (msg) msg.textContent = "Tap below to run check-in.";
       }
-      setTimeout(function () {
-        window.location.href = target;
-      }, 120);
-      setTimeout(setReady, 1600);
-      document.addEventListener("visibilitychange", function () {
-        if (!document.hidden) setReady();
-      });
+      if (isStandalone) {
+        setTimeout(function () {
+          window.location.href = target;
+        }, 120);
+        setTimeout(setReady, 1600);
+        document.addEventListener("visibilitychange", function () {
+          if (!document.hidden) setReady();
+        });
+      } else if (msg) {
+        msg.textContent = "Tap Share → Add to Home Screen for a 1-tap icon, or tap below to check in now.";
+      }
     })();
   </script>
 </body>

@@ -71,6 +71,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var widgetPromptSlot: LinearLayout
 
     private var activeReqId = 0
+    private var sessionEpoch = 0
     private var currentSession: PortalSession? = null
     private var currentSemester: String? = null
     private var activeDayKey = "today"
@@ -80,8 +81,12 @@ class MainActivity : AppCompatActivity() {
     private var calendarCache: AcademicCalendar? = null
     private var prewarmRunning = false
     private var lastTodayOutcome: CheckinOutcome? = null
+    private var lastTodayApMatch: ApMatchResult? = null
     private var reducedMotion = false
     private var pendingInstallApk: File? = null
+    private var pendingInstallBtn: Button? = null
+    private var pendingInstallTitle: TextView? = null
+    private var pendingInstallNote: TextView? = null
     private var readyStagedApk: File? = null
     private var readyStagedVersion: String = ""
     private var autoPromptedVersion: String = ""
@@ -93,6 +98,7 @@ class MainActivity : AppCompatActivity() {
     private var loginPrevUser: String = ""
     private var loginPrevDayKey: String = "today"
     private var loginPrevDayOffset: Long = 0L
+    private lateinit var backCallback: OnBackPressedCallback
 
     private val cBg = Color.parseColor("#F5F5F7")
     private val cSurface = Color.parseColor("#FFFFFF")
@@ -175,9 +181,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun currentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.9.12"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.9.13"
         } catch (_: Exception) {
-            "1.9.12"
+            "1.9.13"
         }
     }
 
@@ -199,8 +205,11 @@ class MainActivity : AppCompatActivity() {
             )
         }
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            v.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, ime.bottom))
             insets
         }
 
@@ -335,16 +344,14 @@ class MainActivity : AppCompatActivity() {
         setContentView(root)
         ViewCompat.requestApplyInsets(root)
 
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+        backCallback = object : OnBackPressedCallback(false) {
             override fun handleOnBackPressed() {
                 if (isLoginScreen && loginCanGoBack) {
                     restoreFromLoginScreen()
-                } else {
-                    isEnabled = false
-                    onBackPressedDispatcher.onBackPressed()
                 }
             }
-        })
+        }
+        onBackPressedDispatcher.addCallback(this, backCallback)
 
         refreshWifiChipAsync()
 
@@ -427,8 +434,20 @@ class MainActivity : AppCompatActivity() {
             row.addView(tab)
         }
         platter.addView(row)
+        platter.addOnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
+            val w = right - left
+            if (w > 0 && w != (oldRight - oldLeft)) {
+                updateSegmentedSelection(activeDayKey, animate = false)
+            }
+        }
         platter.post { updateSegmentedSelection(activeDayKey, animate = false) }
         return platter
+    }
+
+    private fun syncBackHandler() {
+        if (::backCallback.isInitialized) {
+            backCallback.isEnabled = isLoginScreen && loginCanGoBack
+        }
     }
 
     private fun updateSegmentedSelection(key: String, animate: Boolean) {
@@ -441,7 +460,13 @@ class MainActivity : AppCompatActivity() {
             tv.setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
         }
         val innerW = (segContainer.width - segContainer.paddingLeft - segContainer.paddingRight).coerceAtLeast(0)
-        if (innerW <= 0) return
+        if (innerW <= 0) {
+            segContainer.post {
+                val postW = (segContainer.width - segContainer.paddingLeft - segContainer.paddingRight).coerceAtLeast(0)
+                if (postW > 0) updateSegmentedSelection(activeDayKey, animate = false)
+            }
+            return
+        }
         val tabW = innerW / 4
         val lp = segThumb.layoutParams
         if (lp.width != tabW) {
@@ -473,19 +498,46 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (intent.getBooleanExtra(EXTRA_AUTO_CHECKIN, false) && credStore.load() != null) {
-            runCheckinFlow()
+        val autoCheckin = intent.getBooleanExtra(EXTRA_AUTO_CHECKIN, false)
+        if (autoCheckin) {
+            intent.removeExtra(EXTRA_AUTO_CHECKIN)
+            if (credStore.load() != null) {
+                runCheckinFlow()
+            }
         }
     }
 
     override fun onResume() {
         super.onResume()
+        refreshWifiChipAsync()
         val apk = pendingInstallApk
         if (apk != null && apk.isFile && packageManager.canRequestPackageInstalls()) {
             pendingInstallApk = null
+            autoPromptedVersion = readyStagedVersion
+            val verLabel = readyStagedVersion.ifBlank { "Update" }
+            pendingInstallTitle?.text = if (readyStagedVersion.isNotBlank()) "v$verLabel ready to install" else "Update ready to install"
+            pendingInstallNote?.text = "Confirm update in Android installer"
+            pendingInstallBtn?.apply {
+                text = "Install"
+                setOnClickListener {
+                    autoPromptedVersion = readyStagedVersion
+                    launchApkInstaller(apk)
+                }
+            }
             launchApkInstaller(apk)
         }
         refreshWidgetPrompt()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_LOCATION) {
+            refreshWifiChipAsync()
+        }
     }
 
     override fun onDestroy() {
@@ -764,6 +816,9 @@ class MainActivity : AppCompatActivity() {
                             }
                         } else {
                             pendingInstallApk = downloaded
+                            pendingInstallBtn = btn
+                            pendingInstallTitle = titleTv
+                            pendingInstallNote = noteTv
                             titleTv.text = "v${upd.version} downloaded"
                             noteTv.text = "Allow XMUM Attendance to install updates"
                             btn.text = "Allow"
@@ -845,6 +900,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun resetSessionCaches() {
+        sessionEpoch++
         currentSession = null
         currentSemester = null
         scheduleCache.clear()
@@ -852,11 +908,15 @@ class MainActivity : AppCompatActivity() {
         calendarCache = null
         prewarmRunning = false
         lastTodayOutcome = null
+        lastTodayApMatch = null
     }
 
     private fun startInitialFlow() {
         val accounts = credStore.listAccounts()
         val autoFromWidget = intent?.getBooleanExtra(EXTRA_AUTO_CHECKIN, false) == true
+        if (autoFromWidget) {
+            intent?.removeExtra(EXTRA_AUTO_CHECKIN)
+        }
         if (accounts.size > 1 && !autoFromWidget) {
             showLoginScreen(allowBack = false, chooserMode = true)
             return
@@ -1032,17 +1092,19 @@ class MainActivity : AppCompatActivity() {
         }
         isLoginScreen = false
         loginCanGoBack = false
+        syncBackHandler()
         headerMeta.text = "v${currentVersionName()} · $active"
         segContainer.visibility = View.VISIBLE
+        val todayIso = AttendanceClient.getMytDateIso(0L)
         when {
             loginPrevDayKey == "stats" && statsCache != null -> {
                 updateSegmentedSelection("stats", animate = false)
                 renderStatsScreen(statsCache!!)
             }
-            loginPrevDayOffset == 0L && lastTodayOutcome != null -> {
+            loginPrevDayOffset == 0L && lastTodayOutcome?.dateIso == todayIso -> {
                 activeDayOffset = 0L
                 updateSegmentedSelection("today", animate = false)
-                renderTodayOutcome(lastTodayOutcome!!, active, RoomApManager.readCurrentWifiInfo(this), null)
+                renderTodayOutcome(lastTodayOutcome!!, active, RoomApManager.readCurrentWifiInfo(this), lastTodayApMatch)
             }
             else -> {
                 val iso = AttendanceClient.getMytDateIso(loginPrevDayOffset)
@@ -1083,6 +1145,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             loginCanGoBack = activeAcct.isNotEmpty() && (loginPrevUser.isEmpty() || accounts.contains(loginPrevUser))
         }
+        syncBackHandler()
 
         segContainer.visibility = View.GONE
         headerMeta.text = "v${currentVersionName()}"
@@ -1288,9 +1351,14 @@ class MainActivity : AppCompatActivity() {
                         if (credStore.switchTo(acct) != null) {
                             loginCanGoBack = false
                             loginPrevUser = ""
+                            syncBackHandler()
                             resetSessionCaches()
                             headerMeta.text = "v${currentVersionName()} · $acct"
                             runCheckinFlow()
+                        } else {
+                            revealForm(acct, focusPassword = true)
+                            errView.text = "Saved credentials could not be unlocked — re-enter password."
+                            errView.visibility = View.VISIBLE
                         }
                     }
                 }
@@ -1302,6 +1370,7 @@ class MainActivity : AppCompatActivity() {
                     setTypeface(null, Typeface.BOLD)
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 })
                 if (isActive) {
                     leftTap.addView(makePill("Active", cSurface, cSuccessFg).apply {
@@ -1435,9 +1504,14 @@ class MainActivity : AppCompatActivity() {
                 errView.visibility = View.VISIBLE
                 return@makeButton
             }
-            credStore.save(u, p)
+            if (!credStore.save(u, p)) {
+                errView.text = "Could not securely save credentials. Please try again."
+                errView.visibility = View.VISIBLE
+                return@makeButton
+            }
             loginCanGoBack = false
             loginPrevUser = ""
+            syncBackHandler()
             resetSessionCaches()
             headerMeta.text = "v${currentVersionName()} · $u"
             runCheckinFlow()
@@ -1498,8 +1572,11 @@ class MainActivity : AppCompatActivity() {
         val (user, pass) = creds
         headerMeta.text = "v${currentVersionName()} · $user"
         val reqId = ++activeReqId
+        val epoch = sessionEpoch
         checkinInFlight = true
         isLoginScreen = false
+        loginCanGoBack = false
+        syncBackHandler()
         activeDayOffset = 0L
         segContainer.visibility = View.VISIBLE
         updateSegmentedSelection("today", animate = true)
@@ -1517,13 +1594,12 @@ class MainActivity : AppCompatActivity() {
                     existingSemester = currentSemester,
                     targetSettingId = targetSettingId
                 )
-                if (reqId != activeReqId) return@execute
+                if (reqId != activeReqId || epoch != sessionEpoch) return@execute
                 currentSession = outcome.session
                 currentSemester = outcome.semesterId
                 scheduleCache[outcome.dateIso] = outcome.classes
                 statsCache = null
                 lastTodayOutcome = outcome
-                ensureCalendarLoadedAsync(outcome.session, outcome.semesterId)
 
                 var apMatch: ApMatchResult? = null
                 val roomName = outcome.primaryClass?.roomName.orEmpty()
@@ -1534,28 +1610,35 @@ class MainActivity : AppCompatActivity() {
                 } else if (outcome.status == "failed" && !outcome.needsPin && roomName.isNotEmpty()) {
                     apMatch = RoomApManager.checkRoomApMatch(roomName, wifi, apCacheFile)
                 }
+                if (reqId != activeReqId || epoch != sessionEpoch) return@execute
+                lastTodayApMatch = apMatch
+                ensureCalendarLoadedAsync(outcome.session, outcome.semesterId, epoch)
 
                 safeUi {
-                    if (reqId == activeReqId) {
+                    if (reqId == activeReqId && epoch == sessionEpoch) {
                         checkinInFlight = false
                         renderTodayOutcome(outcome, user, wifi, apMatch)
                         maybePromptStagedApk()
                     }
                 }
             } catch (auth: AuthError) {
-                if (reqId != activeReqId) return@execute
+                if (reqId != activeReqId || epoch != sessionEpoch) return@execute
                 currentSession = null
                 safeUi {
-                    checkinInFlight = false
-                    showLoginScreen(prefillUser = user, errorMessage = auth.message ?: "CAS login rejected.")
+                    if (reqId == activeReqId && epoch == sessionEpoch) {
+                        checkinInFlight = false
+                        showLoginScreen(prefillUser = user, errorMessage = auth.message ?: "Login rejected.")
+                    }
                 }
             } catch (exc: Exception) {
-                if (reqId != activeReqId) return@execute
+                if (reqId != activeReqId || epoch != sessionEpoch) return@execute
                 currentSession = null
                 safeUi {
-                    checkinInFlight = false
-                    renderErrorCard("Connection Error", exc.message ?: "Could not reach XMUM portal.", showWifiButton = true)
-                    maybePromptStagedApk()
+                    if (reqId == activeReqId && epoch == sessionEpoch) {
+                        checkinInFlight = false
+                        renderErrorCard("Connection Error", exc.message ?: "Could not reach XMUM portal.", showWifiButton = true)
+                        maybePromptStagedApk()
+                    }
                 }
             }
         }
@@ -1589,8 +1672,8 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun ensureCalendarLoadedAsync(session: PortalSession?, semesterId: String?) {
-        if (session == null || semesterId.isNullOrBlank() || prewarmRunning) return
+    private fun ensureCalendarLoadedAsync(session: PortalSession?, semesterId: String?, epoch: Int = sessionEpoch) {
+        if (session == null || semesterId.isNullOrBlank() || prewarmRunning || epoch != sessionEpoch) return
         val needCal = calendarCache == null
         val needStats = statsCache == null
         if (!needCal && !needStats) return
@@ -1626,20 +1709,23 @@ class MainActivity : AppCompatActivity() {
             }
             val cal = try { calFut?.get() } catch (_: Exception) { null }
             val stats = try { statsFut?.get() } catch (_: Exception) { null }
+            if (epoch != sessionEpoch) return@execute
             prewarmRunning = false
 
-            if (cal != null) calendarCache = cal
+            if (cal != null && cal.weeksByDate.isNotEmpty()) calendarCache = cal
             if (stats != null) {
                 statsCache = stats
                 indexSemesterClasses(stats.semesterClasses, cal ?: calendarCache)
             }
-            if (cal != null) {
+            if (cal != null && cal.weeksByDate.isNotEmpty()) {
                 safeUi {
+                    if (epoch != sessionEpoch || isLoginScreen || checkinInFlight) return@safeUi
+                    val todayIso = AttendanceClient.getMytDateIso(0L)
                     when {
                         activeDayKey == "stats" && statsCache != null -> renderStatsScreen(statsCache!!)
-                        activeDayOffset == 0L && lastTodayOutcome != null -> {
-                            val u = credStore.load()?.first.orEmpty()
-                            renderTodayOutcome(lastTodayOutcome!!, u, RoomApManager.readCurrentWifiInfo(this), null)
+                        activeDayOffset == 0L && lastTodayOutcome?.dateIso == todayIso -> {
+                            val u = credStore.activeUsername()
+                            renderTodayOutcome(lastTodayOutcome!!, u, RoomApManager.readCurrentWifiInfo(this), lastTodayApMatch)
                         }
                         else -> {
                             val iso = AttendanceClient.getMytDateIso(activeDayOffset)
@@ -1698,8 +1784,10 @@ class MainActivity : AppCompatActivity() {
             attachApplePressScale(this)
             setOnClickListener { loadScheduleOffset(activeDayOffset + 1L) }
         }
-        val spacer = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        val rightSlot = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(6)
+            }
         }
         bar.addView(prevBtn)
         bar.addView(dateTv)
@@ -1726,44 +1814,50 @@ class MainActivity : AppCompatActivity() {
                 setOnClickListener { loadScheduleOffset(0L) }
             })
         }
-        bar.addView(spacer)
         if (calInfo.holiday.isNotBlank()) {
-            bar.addView(makePill(calInfo.holiday, cWarnBg, cWarnFg).apply {
+            rightSlot.addView(makePill(calInfo.holiday, cWarnBg, cWarnFg).apply {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 setPadding(dp(8), dp(3), dp(8), dp(3))
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
-                layoutParams = LinearLayout.LayoutParams(
+                layoutParams = FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { marginStart = dp(6) }
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.END or Gravity.CENTER_VERTICAL
+                )
             })
         } else if (statusText.isNotBlank()) {
-            bar.addView(TextView(this).apply {
+            rightSlot.addView(TextView(this).apply {
                 text = statusText
                 setTextColor(if (statusSuccess) cSuccessFg else cSubtle)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 setTypeface(null, if (statusSuccess) Typeface.BOLD else Typeface.NORMAL)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
-                layoutParams = LinearLayout.LayoutParams(
+                layoutParams = FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { marginStart = dp(6) }
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.END or Gravity.CENTER_VERTICAL
+                )
             })
         }
+        bar.addView(rightSlot)
         return bar
     }
 
     private fun loadScheduleOffset(rawOffset: Long) {
         val offset = rawOffset.coerceIn(-14L, 14L)
+        val reqId = ++activeReqId
+        val epoch = sessionEpoch
+        checkinInFlight = false
         activeDayOffset = offset
         val dayKey = dayKeyForOffset(offset)
         updateSegmentedSelection(dayKey, animate = true)
 
-        if (offset == 0L && lastTodayOutcome != null) {
-            val user = credStore.load()?.first.orEmpty()
-            renderTodayOutcome(lastTodayOutcome!!, user, RoomApManager.readCurrentWifiInfo(this), null)
+        val todayIso = AttendanceClient.getMytDateIso(0L)
+        if (offset == 0L && lastTodayOutcome?.dateIso == todayIso) {
+            val user = credStore.activeUsername()
+            renderTodayOutcome(lastTodayOutcome!!, user, RoomApManager.readCurrentWifiInfo(this), lastTodayApMatch)
             return
         }
         val creds = credStore.load() ?: run {
@@ -1776,7 +1870,6 @@ class MainActivity : AppCompatActivity() {
             renderScheduleOnly(offset, dateIso, cached)
             return
         }
-        val reqId = ++activeReqId
         showLoading("Loading…", AttendanceClient.formatCompactDate(dateIso))
         executor.execute {
             try {
@@ -1788,17 +1881,25 @@ class MainActivity : AppCompatActivity() {
                     existingSession = currentSession,
                     existingSemester = currentSemester
                 )
-                if (reqId != activeReqId) return@execute
+                if (reqId != activeReqId || epoch != sessionEpoch) return@execute
                 currentSession = res.session
                 currentSemester = res.semesterId
                 scheduleCache[dateIso] = res.classes
                 safeUi {
-                    if (reqId == activeReqId) renderScheduleOnly(offset, dateIso, res.classes)
+                    if (reqId == activeReqId && epoch == sessionEpoch) renderScheduleOnly(offset, dateIso, res.classes)
                 }
             } catch (auth: AuthError) {
-                safeUi { showLoginScreen(prefillUser = creds.first, errorMessage = auth.message ?: "CAS login failed.") }
+                safeUi {
+                    if (reqId == activeReqId && epoch == sessionEpoch) {
+                        showLoginScreen(prefillUser = creds.first, errorMessage = auth.message ?: "Login failed.")
+                    }
+                }
             } catch (exc: Exception) {
-                safeUi { renderErrorCard("Schedule error", exc.message ?: "Could not load schedule.", showWifiButton = true) }
+                safeUi {
+                    if (reqId == activeReqId && epoch == sessionEpoch) {
+                        renderErrorCard("Schedule error", exc.message ?: "Could not load schedule.", showWifiButton = true)
+                    }
+                }
             }
         }
     }
@@ -1814,6 +1915,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadStatsTab(forceRefresh: Boolean) {
+        val reqId = ++activeReqId
+        val epoch = sessionEpoch
+        checkinInFlight = false
         updateSegmentedSelection("stats", animate = true)
         if (!forceRefresh && statsCache != null) {
             renderStatsScreen(statsCache!!)
@@ -1823,7 +1927,6 @@ class MainActivity : AppCompatActivity() {
             showLoginScreen()
             return
         }
-        val reqId = ++activeReqId
         showLoading("Loading rates…", currentSemester.orEmpty())
         executor.execute {
             try {
@@ -1833,18 +1936,26 @@ class MainActivity : AppCompatActivity() {
                     existingSession = currentSession,
                     existingSemester = currentSemester
                 )
-                if (reqId != activeReqId) return@execute
+                if (reqId != activeReqId || epoch != sessionEpoch) return@execute
                 currentSession = res.session
                 if (res.semesterId.isNotBlank()) currentSemester = res.semesterId
                 statsCache = res
                 indexSemesterClasses(res.semesterClasses, calendarCache)
                 safeUi {
-                    if (reqId == activeReqId) renderStatsScreen(res)
+                    if (reqId == activeReqId && epoch == sessionEpoch) renderStatsScreen(res)
                 }
             } catch (auth: AuthError) {
-                safeUi { showLoginScreen(prefillUser = creds.first, errorMessage = auth.message ?: "CAS login failed.") }
+                safeUi {
+                    if (reqId == activeReqId && epoch == sessionEpoch) {
+                        showLoginScreen(prefillUser = creds.first, errorMessage = auth.message ?: "Login failed.")
+                    }
+                }
             } catch (exc: Exception) {
-                safeUi { renderErrorCard("Stats error", exc.message ?: "Could not load attendance rates.", showWifiButton = false) }
+                safeUi {
+                    if (reqId == activeReqId && epoch == sessionEpoch) {
+                        renderErrorCard("Stats error", exc.message ?: "Could not load attendance rates.", showWifiButton = false)
+                    }
+                }
             }
         }
     }
@@ -2213,6 +2324,7 @@ class MainActivity : AppCompatActivity() {
             })
             val room = cls.roomName.ifBlank { "Campus" }
             val timeRange = "${cls.startClassTime.ifBlank { "--:--" }} – ${cls.endClassTime.ifBlank { "--:--" }}"
+            val cd = if (dayOffset == 0L) AttendanceClient.formatCountdown(cls, nowHHmm) else null
             val metaRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -2225,26 +2337,30 @@ class MainActivity : AppCompatActivity() {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
-            })
-            if (dayOffset == 0L) {
-                val cd = AttendanceClient.formatCountdown(cls, nowHHmm)
                 if (cd != null) {
-                    val (cdLabel, cdKind) = cd
-                    metaRow.addView(TextView(this).apply {
-                        text = " · $cdLabel"
-                        fontFeatureSettings = "tnum"
-                        setTextColor(
-                            when (cdKind) {
-                                "live" -> cSuccessFg
-                                "soon" -> cWarnFg
-                                else -> cInfoFg
-                            }
-                        )
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                        setTypeface(null, if (cdKind == "later") Typeface.NORMAL else Typeface.BOLD)
-                        maxLines = 1
-                    })
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 }
+            })
+            if (cd != null) {
+                val (cdLabel, cdKind) = cd
+                metaRow.addView(TextView(this).apply {
+                    text = cdLabel
+                    fontFeatureSettings = "tnum"
+                    setTextColor(
+                        when (cdKind) {
+                            "live" -> cSuccessFg
+                            "soon" -> cWarnFg
+                            else -> cInfoFg
+                        }
+                    )
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    setTypeface(null, if (cdKind == "later") Typeface.NORMAL else Typeface.BOLD)
+                    maxLines = 1
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { marginStart = dp(6) }
+                })
             }
             left.addView(metaRow)
             row.addView(left)

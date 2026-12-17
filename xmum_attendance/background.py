@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime as _dt
 import html
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -61,9 +62,16 @@ def _calendar_xml(wake_at: Optional[_dt.datetime]) -> str:
     return "    <key>StartCalendarInterval</key>\n    <array>\n" + "".join(items) + "    </array>\n"
 
 
-def build_macos_plist(cmd: List[str], log_path: Path, wake_at: Optional[_dt.datetime] = None) -> str:
+def build_macos_plist(
+    cmd: List[str],
+    log_path: Path,
+    wake_at: Optional[_dt.datetime] = None,
+    *,
+    run_at_load: bool = True,
+) -> str:
     args_xml = "\n".join(f"        <string>{html.escape(str(part))}</string>" for part in cmd)
     log_escaped = html.escape(str(log_path))
+    run_at_load_tag = "<true/>" if run_at_load else "<false/>"
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
@@ -77,7 +85,7 @@ def build_macos_plist(cmd: List[str], log_path: Path, wake_at: Optional[_dt.date
         f"{args_xml}\n"
         "    </array>\n"
         "    <key>RunAtLoad</key>\n"
-        "    <true/>\n"
+        f"    {run_at_load_tag}\n"
         "    <key>KeepAlive</key>\n"
         "    <dict>\n"
         "        <key>SuccessfulExit</key>\n"
@@ -100,6 +108,35 @@ def build_macos_plist(cmd: List[str], log_path: Path, wake_at: Optional[_dt.date
 def _is_pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            open_proc = kernel32.OpenProcess
+            open_proc.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            open_proc.restype = ctypes.c_void_p
+            get_exit = kernel32.GetExitCodeProcess
+            get_exit.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+            get_exit.restype = ctypes.c_int
+            close_handle = kernel32.CloseHandle
+            close_handle.argtypes = [ctypes.c_void_p]
+            close_handle.restype = ctypes.c_int
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            handle = open_proc(PROCESS_QUERY_LIMITED_INFORMATION, 0, int(pid))
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_uint32(0)
+                if not get_exit(handle, ctypes.byref(code)):
+                    return False
+                return code.value == STILL_ACTIVE
+            finally:
+                close_handle(handle)
+        except Exception:
+            return False
     try:
         os.kill(pid, 0)
         return True
@@ -248,8 +285,8 @@ def disable_background_watch(
             pass
 
         try:
-            _default_run(["powershell", "-NoProfile", "-Command",
-                          f"Unregister-ScheduledTask -TaskName '{WIN_TASK_NAME}' -Confirm:$false -ErrorAction SilentlyContinue"])
+            runner(["powershell", "-NoProfile", "-Command",
+                    f"Unregister-ScheduledTask -TaskName '{WIN_TASK_NAME}' -Confirm:$false -ErrorAction SilentlyContinue"])
         except Exception:
             pass
 
@@ -293,7 +330,7 @@ def schedule_next_wake(
         if not target.is_file():
             return False
         log_path = default_watch_log_path(platform="darwin")
-        new_xml = build_macos_plist(watch_cmd, log_path, wake_at)
+        new_xml = build_macos_plist(watch_cmd, log_path, wake_at, run_at_load=False)
         try:
             if target.read_text(encoding="utf-8") == new_xml:
                 return False  # unchanged -> no reload, prevents RunAtLoad restart loops
@@ -303,7 +340,7 @@ def schedule_next_wake(
         domain = f"gui/{os.getuid()}"
         script = (
             f"sleep 1; launchctl bootout {domain}/{MAC_LAUNCH_AGENT_LABEL}; "
-            f"launchctl bootstrap {domain} '{target}'"
+            f"launchctl bootstrap {domain} {shlex.quote(str(target))}"
         )
         subprocess.Popen(["/bin/sh", "-c", script], start_new_session=True,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

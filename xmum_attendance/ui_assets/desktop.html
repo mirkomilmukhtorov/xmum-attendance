@@ -1036,6 +1036,7 @@
       display: inline-flex;
       align-items: center;
       gap: 4px;
+      flex-shrink: 0;
     }
 
     .step-btn {
@@ -1147,10 +1148,11 @@
       font-size: 11.5px;
       font-weight: 600;
       max-width: 190px;
+      min-width: 0;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
-      flex-shrink: 0;
+      flex-shrink: 1;
     }
 
     /* Focal confirmation banner + SVG checkmark stroke draw */
@@ -1296,6 +1298,12 @@
       text-overflow: ellipsis;
       user-select: text;
       -webkit-user-select: text;
+    }
+
+    .class-meta > span:first-child {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
     .cd-tag {
@@ -2019,7 +2027,7 @@
         </div>
         <div class="brand-text">
           <h1 class="brand-title">XMUM Attendance</h1>
-          <p class="brand-meta" id="brand-meta">v1.9.12</p>
+          <p class="brand-meta" id="brand-meta">v1.9.13</p>
         </div>
       </div>
       <div class="wifi-chip" id="wifi-chip" data-state="checking" role="status" aria-live="polite">
@@ -2082,6 +2090,7 @@
       const TOKEN = BOOT.token || "";
       let state = BOOT.initialState || {};
       let lastScreenSig = "";
+      let lastScreen = "";
       let modalResolve = null;
       let toastTimer = null;
 
@@ -2246,7 +2255,10 @@
       document.addEventListener("keydown", (e) => {
         if (elModal.classList.contains("open")) {
           if (e.key === "Escape") { e.preventDefault(); closeModal(false); }
-          if (e.key === "Enter") { e.preventDefault(); closeModal(true); }
+          if (e.key === "Enter") {
+            e.preventDefault();
+            closeModal(document.activeElement !== elModalCancel);
+          }
           return;
         }
         if (e.key === "Escape" && state.view && state.view.screen === "login" && state.view.canGoBack) {
@@ -2257,6 +2269,13 @@
         const mod = state.platform === "darwin" ? e.metaKey : e.ctrlKey;
         if (!mod) return;
         const k = e.key.toLowerCase();
+        if (k === "w" || (state.platform === "darwin" && k === "q")) {
+          e.preventDefault();
+          sendAction("quit");
+          return;
+        }
+        const curScr = state.view && state.view.screen;
+        if (curScr === "login" || curScr === "loading") return;
         if (k === "r") { e.preventDefault(); sendAction("checkin"); }
         else if (k === "1") { e.preventDefault(); sendAction("load_day", { dayKey: "yesterday" }); }
         else if (k === "2") { e.preventDefault(); sendAction("load_day", { dayKey: "today" }); }
@@ -2265,10 +2284,6 @@
         else if (k === "[") { e.preventDefault(); sendAction("step_day", { delta: -1 }); }
         else if (k === "]") { e.preventDefault(); sendAction("step_day", { delta: 1 }); }
         else if (k === ",") { e.preventDefault(); elSwitchAcct.click(); }
-        else if (k === "w" || (state.platform === "darwin" && k === "q")) {
-          e.preventDefault();
-          sendAction("quit");
-        }
       });
 
       function getMytMinutes() {
@@ -2967,7 +2982,7 @@
         }
 
         /* Fast in-place progress text update without re-triggering entrance animation */
-        if (screen === "loading" && lastScreenSig === "loading") {
+        if (screen === "loading" && lastScreen === "loading") {
           const lt = document.getElementById("loading-title");
           const ld = document.getElementById("loading-detail");
           if (lt && ld) {
@@ -2985,6 +3000,11 @@
           dayOffset: v.dayOffset,
           loading: v.loading,
           headline: v.headline,
+          detail: v.detail || "",
+          message: v.message || "",
+          askPin: Boolean(v.askPin),
+          isAuthError: Boolean(v.isAuthError),
+          offline: Boolean(v.offline),
           dateIso: v.dateIso,
           dateLabel: v.dateLabel,
           weekLabel: v.weekLabel,
@@ -3006,6 +3026,15 @@
         });
         if (sig === lastScreenSig) return;
         lastScreenSig = sig;
+        lastScreen = screen;
+
+        function wireRowCheckins(container) {
+          container.querySelectorAll("[data-row-checkin]").forEach((btn) => {
+            btn.addEventListener("click", () => {
+              sendAction("checkin", { targetSettingId: btn.getAttribute("data-row-checkin") || "" });
+            });
+          });
+        }
 
         if (screen === "loading") {
           elCardBody.innerHTML = `
@@ -3039,11 +3068,7 @@
           body += renderClassesHtml(v.classes || [], true) + `</div>`;
           elCardBody.innerHTML = body;
           wireDateStepper(elCardBody);
-          elCardBody.querySelectorAll("[data-row-checkin]").forEach((btn) => {
-            btn.addEventListener("click", () => {
-              sendAction("checkin", { targetSettingId: btn.getAttribute("data-row-checkin") || "" });
-            });
-          });
+          wireRowCheckins(elCardBody);
           return;
         }
 
@@ -3069,6 +3094,7 @@
               ${renderClassesHtml(list, v.dayOffset === 0)}
             </div>`;
           wireDateStepper(elCardBody);
+          wireRowCheckins(elCardBody);
           return;
         }
 

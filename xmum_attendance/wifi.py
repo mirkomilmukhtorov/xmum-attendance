@@ -1144,6 +1144,7 @@ def _connect_macos_bssid(
     iface_ip_fn: Optional[Callable[[], Optional[str]]],
     run_fn: Callable[[List[str]], tuple[int, str, str]] = _default_run,
     srun_login_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    skip_srun: bool = False,
 ) -> Dict[str, Any]:
     """Scan visible campus APs on macOS CoreWLAN and associate directly to the classroom BSSID.
 
@@ -1275,7 +1276,7 @@ def _connect_macos_bssid(
             best = matches[0]
             net_ptr = best["_network_ptr"]
             supports_none = bool(msg_supports_sec(net_ptr, sel_supports_sec, 0))
-            supports_ent = any(bool(msg_supports_sec(net_ptr, sel_supports_sec, sec)) for sec in (8, 9, 10, 13))
+            supports_ent = any(bool(msg_supports_sec(net_ptr, sel_supports_sec, sec)) for sec in (7, 8, 9, 10, 12))
             is_open_net = (supports_none and not supports_ent) or (not supports_ent and is_open_campus_ssid(best["ssid"]))
 
             if (not is_open_net) and (not user_str or not pass_str):
@@ -1340,10 +1341,22 @@ def _connect_macos_bssid(
             if on_campus:
                 actual_bssid = normalize_bssid_str(_nsstr(msg_obj(iface, sel_bssid)))
                 actual_ssid = _nsstr(msg_obj(iface, sel_ssid)) or best["ssid"]
-                if used_open and user_str and pass_str:
+                srun_auth_ok = False
+                if used_open and not skip_srun and user_str and pass_str:
                     srun_fn = srun_login_fn or ensure_srun_portal_login
                     cur_ip = (iface_ip_fn() or "") if iface_ip_fn is not None else ""
-                    srun_fn(user_str, pass_str, ip=cur_ip, force_reauth=False)
+                    srun_res = srun_fn(user_str, pass_str, ip=cur_ip, force_reauth=False)
+                    if isinstance(srun_res, dict):
+                        if srun_res.get("auth_failed"):
+                            return {
+                                "targeted": False,
+                                "switched": False,
+                                "auth_failed": True,
+                                "ssid": actual_ssid,
+                                "on_campus": False,
+                                "error": srun_res.get("error") or f"Portal rejected login on {actual_ssid}",
+                            }
+                        srun_auth_ok = bool(srun_res.get("ok"))
                 target_blocks = {blk for blk in (bssid_physical_ap_base(m) for m in target_set) if blk}
                 if actual_bssid and actual_bssid not in target_set and bssid_physical_ap_base(actual_bssid) not in target_blocks:
                     # Re-associated to campus Wi-Fi, though macOS roamed to a different AP
@@ -1353,6 +1366,7 @@ def _connect_macos_bssid(
                         "refreshed": True,
                         "ssid": actual_ssid,
                         "on_campus": True,
+                        "srun_authenticated": srun_auth_ok,
                         "address": last_ip,
                         "reason": "roamed_away",
                         "actual_bssid": actual_bssid,
@@ -1365,6 +1379,7 @@ def _connect_macos_bssid(
                     "ssid": actual_ssid,
                     "rssi_dbm": best.get("rssi_dbm"),
                     "on_campus": True,
+                    "srun_authenticated": srun_auth_ok,
                     "address": last_ip,
                 }
             return {
@@ -1394,6 +1409,7 @@ def _connect_macos_enterprise(
     forget_first: bool = False,
     run_fn: Callable[[List[str]], tuple[int, str, str]] = _default_run,
     srun_login_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    skip_srun: bool = False,
 ) -> Dict[str, Any]:
     """Connect macOS directly to campus Wi-Fi via CoreWLAN (Open 'Student' + Srun or Enterprise 'Student-5G').
 
@@ -1623,7 +1639,7 @@ def _connect_macos_enterprise(
 
             net_ptr = best["_network_ptr"]
             supports_none = bool(msg_supports_sec(net_ptr, sel_supports_sec, 0))
-            supports_ent = any(bool(msg_supports_sec(net_ptr, sel_supports_sec, sec)) for sec in (8, 9, 10, 13))
+            supports_ent = any(bool(msg_supports_sec(net_ptr, sel_supports_sec, sec)) for sec in (7, 8, 9, 10, 12))
             is_open_net = (supports_none and not supports_ent) or (not supports_ent and is_open_campus_ssid(best["ssid"]))
 
             if not forget_first:
@@ -1938,6 +1954,7 @@ def ensure_campus_wifi(
                                 iface_ip_fn=iface_fn,
                                 run_fn=run_fn,
                                 srun_login_fn=active_srun_fn,
+                                skip_srun=True,
                             )
                         )
                         if isinstance(t_open, dict) and t_open.get("on_campus"):

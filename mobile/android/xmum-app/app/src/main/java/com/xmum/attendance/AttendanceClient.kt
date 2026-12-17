@@ -14,8 +14,18 @@ import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
+
+/**
+ * Android's platform org.json.JSONObject.optString() returns literal "null" for JSONObject.NULL.
+ * Always use optStr() so JSON null maps cleanly to "".
+ */
+internal fun JSONObject.optStr(key: String): String {
+    val v = opt(key)
+    return if (v == null || v == JSONObject.NULL) "" else v.toString().trim()
+}
 
 class AuthError(message: String, val casCode: String = "") : Exception(message)
 class PortalError(message: String) : Exception(message)
@@ -342,7 +352,7 @@ object AttendanceClient {
         try {
             val status = conn.responseCode
             absorbCookies(cookies, conn)
-            val stream = if (status in 200..399) conn.inputStream else (conn.errorStream ?: conn.inputStream)
+            val stream = if (status in 200..399) conn.inputStream else conn.errorStream
             val bytes = if (stream != null) {
                 BufferedInputStream(stream).use { input ->
                     val baos = ByteArrayOutputStream()
@@ -383,7 +393,7 @@ object AttendanceClient {
             throw AuthError("Missing Student ID or CAS password.", "MISSING")
         }
 
-        val cookies = LinkedHashMap<String, String>()
+        val cookies = ConcurrentHashMap<String, String>()
         val form = formEncode(
             listOf(
                 "username" to cleanUser,
@@ -417,9 +427,9 @@ object AttendanceClient {
 
         val dataObj = ticketJson.optJSONObject("data")
         val metaObj = ticketJson.optJSONObject("meta")
-        val errCode = (dataObj?.optString("code")?.takeIf { it.isNotBlank() }
-            ?: ticketJson.optString("code").takeIf { it.isNotBlank() }
-            ?: metaObj?.optString("code").orEmpty()).trim().uppercase()
+        val errCode = (dataObj?.optStr("code")?.takeIf { it.isNotBlank() }
+            ?: ticketJson.optStr("code").takeIf { it.isNotBlank() }
+            ?: metaObj?.optStr("code").orEmpty()).trim().uppercase()
         if (CAS_AUTH_MESSAGES.containsKey(errCode)) {
             throw AuthError(CAS_AUTH_MESSAGES[errCode]!!, errCode)
         }
@@ -427,9 +437,9 @@ object AttendanceClient {
             throw PortalError("CAS login failed (HTTP ${ticketResp.status})")
         }
 
-        val ticket = ticketJson.optString("ticket").takeIf { it.isNotBlank() }
-            ?: dataObj?.optString("ticket")?.takeIf { it.isNotBlank() }
-            ?: throw PortalError(metaObj?.optString("message")?.takeIf { it.isNotBlank() } ?: "CAS did not return ticket")
+        val ticket = ticketJson.optStr("ticket").takeIf { it.isNotBlank() }
+            ?: dataObj?.optStr("ticket")?.takeIf { it.isNotBlank() }
+            ?: throw PortalError(metaObj?.optStr("message")?.takeIf { it.isNotBlank() } ?: "CAS did not return ticket")
 
         val shiroResp = rawRequest(
             "$SHIRO_CAS_URL?ticket=${URLEncoder.encode(ticket, "UTF-8")}",
@@ -468,18 +478,18 @@ object AttendanceClient {
         }
         val d = infoJson.optJSONObject("data") ?: JSONObject()
         val authToken = cookies["Authorization"]?.takeIf { it.isNotBlank() }
-            ?: d.optString("authorization").takeIf { it.isNotBlank() }
-            ?: d.optString("tokenId").takeIf { it.isNotBlank() }
-            ?: d.optString("accessToken").takeIf { it.isNotBlank() }
+            ?: d.optStr("authorization").takeIf { it.isNotBlank() }
+            ?: d.optStr("tokenId").takeIf { it.isNotBlank() }
+            ?: d.optStr("accessToken").takeIf { it.isNotBlank() }
             ?: throw PortalError("Academic Portal session initialization failed")
 
         val extraHeaders = LinkedHashMap<String, String>()
         listOf(
-            "loginuserid" to d.optString("userId"),
-            "loginusername" to d.optString("userName"),
-            "loginuserdepid" to d.optString("departmentId"),
-            "loginuserdepname" to d.optString("departmentName"),
-            "loginuserorgid" to d.optString("orgId")
+            "loginuserid" to d.optStr("userId"),
+            "loginusername" to d.optStr("userName"),
+            "loginuserdepid" to d.optStr("departmentId"),
+            "loginuserdepname" to d.optStr("departmentName"),
+            "loginuserorgid" to d.optStr("orgId")
         ).forEach { (k, v) ->
             if (isLatin1Clean(v)) extraHeaders[k] = v
         }
@@ -538,16 +548,16 @@ object AttendanceClient {
                     val row = rawData.optJSONObject(i) ?: continue
                     val flag = row.opt("sfdqxq")
                     if (flag == true || flag?.toString() == "1") {
-                        val code = row.optString("semester").ifBlank { row.optString("semesterId") }.trim()
+                        val code = row.optStr("semester").ifBlank { row.optStr("semesterId") }
                         if (code.isNotEmpty()) return code
                     }
                 }
                 for (i in 0 until rawData.length()) {
                     val row = rawData.optJSONObject(i) ?: continue
-                    val start = row.optString("ksrq").take(10)
-                    val end = row.optString("jsrq").take(10)
+                    val start = row.optStr("ksrq").take(10)
+                    val end = row.optStr("jsrq").take(10)
                     if (start.isNotEmpty() && end.isNotEmpty() && todayIso in start..end) {
-                        val code = row.optString("semester").ifBlank { row.optString("semesterId") }.trim()
+                        val code = row.optStr("semester").ifBlank { row.optStr("semesterId") }
                         if (code.isNotEmpty()) return code
                     }
                 }
@@ -561,11 +571,11 @@ object AttendanceClient {
         val meta = res.optJSONObject("meta")
         if (meta != null) {
             if (meta.has("success") && !meta.optBoolean("success", true)) {
-                throw PortalError(meta.optString("message").ifBlank { "Academic API returned success=false" })
+                throw PortalError(meta.optStr("message").ifBlank { "Academic API returned success=false" })
             }
-            val sc = meta.opt("statusCode")?.toString()?.trim().orEmpty()
+            val sc = meta.optStr("statusCode")
             if (sc.isNotEmpty() && sc != "200") {
-                throw PortalError(meta.optString("message").ifBlank { "Academic API statusCode $sc" })
+                throw PortalError(meta.optStr("message").ifBlank { "Academic API statusCode $sc" })
             }
         }
         val data = res.optJSONObject("data")
@@ -578,29 +588,24 @@ object AttendanceClient {
         val out = ArrayList<ClassSession>(records.length())
         for (i in 0 until records.length()) {
             val raw = records.optJSONObject(i) ?: continue
-            val rawSetting = raw.opt("settingId")
-            val settingId = if (rawSetting == null || rawSetting == JSONObject.NULL || rawSetting.toString().isBlank()) {
-                null
-            } else {
-                rawSetting.toString().trim()
-            }
+            val settingId = raw.optStr("settingId").ifBlank { null }
             out.add(
                 ClassSession(
-                    arrangeDate = raw.optString("arrangeDate").trim(),
-                    courseCode = raw.optString("courseCode").trim(),
-                    courseName = raw.optString("courseName").ifBlank { raw.optString("openGroupName") }.trim(),
-                    roomName = raw.optString("roomName").ifBlank { raw.optString("classroomName") }.trim(),
-                    roomNumber = raw.optString("roomNumber").ifBlank { raw.optString("roomIdRanges") }.trim(),
-                    startClassTime = raw.optString("startClassTime").ifBlank { raw.optString("startTime") }.trim().take(5),
-                    endClassTime = raw.optString("endClassTime").ifBlank { raw.optString("endTime") }.trim().take(5),
+                    arrangeDate = raw.optStr("arrangeDate"),
+                    courseCode = raw.optStr("courseCode"),
+                    courseName = raw.optStr("courseName").ifBlank { raw.optStr("openGroupName") },
+                    roomName = raw.optStr("roomName").ifBlank { raw.optStr("classroomName") },
+                    roomNumber = raw.optStr("roomNumber").ifBlank { raw.optStr("roomIdRanges") },
+                    startClassTime = raw.optStr("startClassTime").ifBlank { raw.optStr("startTime") }.take(5),
+                    endClassTime = raw.optStr("endClassTime").ifBlank { raw.optStr("endTime") }.take(5),
                     settingId = settingId,
-                    attendanceStatus = raw.optString("attendanceStatus").trim(),
-                    signInStatus = raw.optString("signInStatus").trim(),
-                    studentCourseSign = raw.optString("studentCourseSign").trim(),
+                    attendanceStatus = raw.optStr("attendanceStatus"),
+                    signInStatus = raw.optStr("signInStatus"),
+                    studentCourseSign = raw.optStr("studentCourseSign"),
                     isEnd = isTruthyFlag(raw.opt("isEnd")),
                     teacherMarkedAbsentLocked = isTruthyFlag(raw.opt("teacherMarkedAbsentLocked")),
-                    courseId = raw.optString("courseId").trim(),
-                    week = raw.optString("week").trim()
+                    courseId = raw.optStr("courseId"),
+                    week = raw.optStr("week")
                 )
             )
         }
@@ -697,7 +702,7 @@ object AttendanceClient {
             }
 
             val meta = submitRes?.optJSONObject("meta")
-            val msg = meta?.optString("message").orEmpty().ifBlank { submitErr }
+            val msg = meta?.optStr("message").orEmpty().ifBlank { submitErr }
             val submittedOk = submitRes != null &&
                 !(meta != null && meta.has("success") && !meta.optBoolean("success", true)) &&
                 submitRes.opt("data") != false &&
@@ -859,7 +864,7 @@ object AttendanceClient {
         )
         val meta = res.optJSONObject("meta")
         if (meta != null && meta.has("success") && !meta.optBoolean("success", true)) {
-            throw PortalError(meta.optString("message").ifBlank { "queryStudentCourse failed" })
+            throw PortalError(meta.optStr("message").ifBlank { "queryStudentCourse failed" })
         }
         val data = res.opt("data")
         val records = when (data) {
@@ -870,7 +875,7 @@ object AttendanceClient {
         val out = ArrayList<JSONObject>()
         for (i in 0 until records.length()) {
             val row = records.optJSONObject(i) ?: continue
-            val term = row.optString("termId").ifBlank { row.optString("semesterId") }.trim()
+            val term = row.optStr("termId").ifBlank { row.optStr("semesterId") }
             if (semesterId.isNotBlank() && term.isNotBlank() && term != semesterId) continue
             out.add(row)
         }
@@ -919,7 +924,7 @@ object AttendanceClient {
                         put("noPhysicalClass", false)
                     }
                 }
-                if (cls.courseName.isNotBlank() && fb.optString("courseName").isBlank()) {
+                if (cls.courseName.isNotBlank() && fb.optStr("courseName").isBlank()) {
                     fb.put("courseName", cls.courseName)
                 }
                 if (st == "1") {
@@ -937,9 +942,9 @@ object AttendanceClient {
         val source = if (courseRecords.isNotEmpty()) courseRecords else fallbackMap.values.toList()
         val stats = ArrayList<CourseAttendanceStat>()
         for (raw in source) {
-            val cid = raw.optString("courseId").trim()
-            val code = raw.optString("courseCode").trim()
-            val name = raw.optString("courseName").ifBlank { raw.optString("courseEnglishName") }.trim()
+            val cid = raw.optStr("courseId")
+            val code = raw.optStr("courseCode")
+            val name = raw.optStr("courseName").ifBlank { raw.optStr("courseEnglishName") }
             if (code.isBlank() && name.isBlank()) continue
 
             val noPhys = raw.optBoolean("noPhysicalClass", false)
@@ -1183,18 +1188,18 @@ object AttendanceClient {
         var maxWeek = 0
 
         for (row in records) {
-            val ym = row.optString("yearMonth").trim().take(7)
+            val ym = row.optStr("yearMonth").take(7)
             val wk = optIntNullable(row, "week")
             if (wk != null && wk > maxWeek) maxWeek = wk
-            if (wk != null && row.optString("isCurrentWeek").trim() == "1") {
+            if (wk != null && row.optStr("isCurrentWeek") == "1") {
                 currentWeek = wk
             }
             if (ym.length != 7 || ym[4] != '-') continue
             for ((dayCol, festCol, remCol) in calDayCols) {
-                val dayNum = row.optString(dayCol).trim().toIntOrNull() ?: continue
+                val dayNum = row.optStr(dayCol).toIntOrNull() ?: continue
                 val iso = String.format(Locale.ENGLISH, "%s-%02d", ym, dayNum)
                 if (wk != null) weeksByDate[iso] = wk
-                val label = row.optString(festCol).trim().ifBlank { row.optString(remCol).trim() }
+                val label = row.optStr(festCol).ifBlank { row.optStr(remCol) }
                 if (label.isNotEmpty()) holidaysByDate[iso] = label
             }
         }

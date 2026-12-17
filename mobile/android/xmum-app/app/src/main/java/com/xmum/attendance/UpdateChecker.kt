@@ -130,7 +130,7 @@ object UpdateChecker {
             if (conn.responseCode != 200) return null
             val body = conn.inputStream.bufferedReader().use { it.readText() }
             val data = JSONObject(body)
-            val tag = data.optString("tag_name").trim()
+            val tag = data.optStr("tag_name")
             if (tag.isEmpty() || !isNewerVersion(tag, currentVersion)) return null
 
             var assetUrl = ""
@@ -138,11 +138,11 @@ object UpdateChecker {
             val assets = data.optJSONArray("assets") ?: JSONArray()
             for (i in 0 until assets.length()) {
                 val a = assets.optJSONObject(i) ?: continue
-                if (a.optString("name") == "XMUM-Attendance-Android.apk") {
-                    val cand = a.optString("browser_download_url").trim()
+                if (a.optStr("name") == "XMUM-Attendance-Android.apk") {
+                    val cand = a.optStr("browser_download_url")
                     if (isAllowedDownloadUrl(cand)) {
                         assetUrl = cand
-                        val digest = a.optString("digest").trim()
+                        val digest = a.optStr("digest")
                         if (digest.lowercase().startsWith("sha256:")) {
                             val hex = digest.substringAfter(':').trim().lowercase()
                             if (hex.length == 64 && hex.all { it in '0'..'9' || it in 'a'..'f' }) {
@@ -153,7 +153,7 @@ object UpdateChecker {
                     break
                 }
             }
-            val fallback = data.optString("html_url").trim().ifBlank {
+            val fallback = data.optStr("html_url").ifBlank {
                 "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest"
             }
             val finalUrl = assetUrl.ifBlank { if (isAllowedDownloadUrl(fallback)) fallback else return null }
