@@ -298,5 +298,10 @@ class AttendanceEngineTest {
         } finally {
             validApk.delete()
         }
+
+        val dnsErr = java.net.UnknownHostException("Unable to resolve host \"release-assets.githubusercontent.com\"")
+        assertTrue(UpdateChecker.isTransientNetworkError(dnsErr))
+        assertFalse(UpdateChecker.isTransientNetworkError(SecurityException("Refusing untrusted")))
+        assertTrue(UpdateChecker.formatUpdateError(dnsErr).contains("Couldn't reach GitHub"))
     }
 }

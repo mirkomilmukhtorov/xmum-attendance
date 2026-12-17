@@ -58,7 +58,7 @@ from .room_ap import (
     send_active_heartbeat,
 )
 from .tray_macos import MacStatusTray
-from .updater import apply_update, check_for_update
+from .updater import apply_update, check_for_update, format_update_error
 from .wifi import (
     ensure_campus_wifi,
     load_last_wifi_user,
@@ -1858,8 +1858,9 @@ def run_gui(args: argparse.Namespace) -> int:
                             btn.set_text("Done") if btn is not None else None,
                         ))
                 except Exception as exc:
-                    root.after(0, lambda exc=exc: (
-                        msg_var.set(f"Update error: {exc}"),
+                    friendly = format_update_error(exc)
+                    root.after(0, lambda msg=friendly: (
+                        msg_var.set(msg),
                         btn.set_disabled(False) if btn is not None else None,
                         btn.set_text("Retry") if btn is not None else None,
                     ))

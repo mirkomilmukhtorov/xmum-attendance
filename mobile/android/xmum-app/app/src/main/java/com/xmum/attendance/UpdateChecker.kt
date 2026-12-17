@@ -5,11 +5,15 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URL
+import java.net.UnknownHostException
 import java.security.MessageDigest
 import java.util.zip.ZipFile
+import javax.net.ssl.SSLException
 
 data class ReleaseUpdate(
     val version: String,
@@ -189,7 +193,77 @@ object UpdateChecker {
         }
     }
 
+    fun isTransientNetworkError(t: Throwable): Boolean {
+        if (t is SecurityException || t is SSLException) return false
+        if (t is UnknownHostException || t is SocketTimeoutException) return true
+        if (t is IOException) return true
+        val msg = t.message?.lowercase().orEmpty()
+        return msg.contains("unable to resolve host") ||
+            msg.contains("nodename nor servname") ||
+            msg.contains("timed out") ||
+            msg.contains("connection reset") ||
+            msg.contains("http 502") ||
+            msg.contains("http 503") ||
+            msg.contains("http 504")
+    }
+
+    fun formatUpdateError(t: Throwable): String {
+        val raw = t.message?.trim().orEmpty()
+        val low = raw.lowercase()
+        return when {
+            t is UnknownHostException || low.contains("unable to resolve host") || low.contains("nodename nor servname") ->
+                "Couldn't reach GitHub — check Wi-Fi and retry."
+            t is SocketTimeoutException || low.contains("timed out") ->
+                "GitHub took too long to respond — please retry."
+            t is SSLException || low.contains("ssl") || low.contains("certificate") ->
+                "Secure connection interrupted — check campus Wi-Fi login."
+            low.contains("http 404") ->
+                "Update file is still uploading on GitHub — retry in a minute."
+            raw.isNotEmpty() -> raw.take(120)
+            else -> "Could not download update."
+        }
+    }
+
     fun downloadApk(
+        url: String,
+        destFile: File,
+        currentVersion: String = "1.0",
+        expectedSha256: String = "",
+        maxAttempts: Int = 3,
+        onProgress: ((DownloadProgress) -> Unit)? = null
+    ): File {
+        if (!isAllowedDownloadUrl(url)) {
+            throw SecurityException("Refusing untrusted update URL")
+        }
+        val attempts = maxAttempts.coerceAtLeast(1)
+        var lastErr: Throwable? = null
+        for (attempt in 1..attempts) {
+            try {
+                return downloadApkOnce(
+                    url = url,
+                    destFile = destFile,
+                    currentVersion = currentVersion,
+                    expectedSha256 = expectedSha256,
+                    onProgress = onProgress
+                )
+            } catch (t: Throwable) {
+                lastErr = t
+                if (attempt < attempts && isTransientNetworkError(t)) {
+                    try {
+                        Thread.sleep(1500L * attempt)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw t
+                    }
+                    continue
+                }
+                throw t
+            }
+        }
+        throw lastErr ?: IllegalStateException("Could not download update.")
+    }
+
+    private fun downloadApkOnce(
         url: String,
         destFile: File,
         currentVersion: String = "1.0",

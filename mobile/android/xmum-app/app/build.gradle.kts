@@ -5,8 +5,8 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val appVersionName = "1.9.7"
-val appVersionCode = 10907
+val appVersionName = "1.9.8"
+val appVersionCode = 10908
 
 android {
     namespace = "com.xmum.attendance"

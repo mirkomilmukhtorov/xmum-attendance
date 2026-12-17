@@ -6,10 +6,13 @@ import json
 import os
 import shlex
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -250,21 +253,29 @@ def check_for_update(
         "Accept": "application/vnd.github+json",
     }
     fetcher = fetch_fn or _default_fetch_json
-
-    try:
-        raw = fetcher(RELEASES_API_URL, headers, timeout)
-        if isinstance(raw, tuple):
-            status, payload = raw
-            if int(status) != 200:
+    attempts = 2 if fetch_fn is None else 1
+    data = None
+    for attempt in range(1, attempts + 1):
+        try:
+            raw = fetcher(RELEASES_API_URL, headers, timeout)
+            if isinstance(raw, tuple):
+                status, payload = raw
+                if int(status) != 200:
+                    return None
+                data = json.loads(payload.decode("utf-8") if isinstance(payload, (bytes, bytearray)) else str(payload))
+            elif isinstance(raw, (bytes, bytearray, str)):
+                data = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
+            elif isinstance(raw, dict):
+                data = raw
+            else:
                 return None
-            data = json.loads(payload.decode("utf-8") if isinstance(payload, (bytes, bytearray)) else str(payload))
-        elif isinstance(raw, (bytes, bytearray, str)):
-            data = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
-        elif isinstance(raw, dict):
-            data = raw
-        else:
+            break
+        except Exception as exc:
+            if attempt < attempts and is_transient_network_error(exc):
+                time.sleep(1.5)
+                continue
             return None
-    except Exception:
+    if not isinstance(data, dict):
         return None
 
     tag = str(data.get("tag_name") or "").strip()
@@ -313,12 +324,74 @@ def check_for_update(
     }
 
 
+def is_transient_network_error(exc: BaseException) -> bool:
+    """Return True if an update error looks like a transient DNS/Wi-Fi/network hiccup."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return int(getattr(exc, "code", 0) or 0) in (408, 429, 500, 502, 503, 504)
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, ssl.SSLError):
+            return False
+        return True
+    if isinstance(exc, (socket.gaierror, socket.timeout, TimeoutError, ConnectionError)):
+        return True
+    low = str(exc or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "nodename nor servname",
+            "temporary failure in name resolution",
+            "getaddrinfo failed",
+            "network is unreachable",
+            "name or service not known",
+            "timed out",
+            "connection reset",
+            "broken pipe",
+            "remote end closed",
+        )
+    )
+
+
+def format_update_error(exc: BaseException) -> str:
+    """Convert raw urllib/socket errors into concise, user-friendly status copy."""
+    if isinstance(exc, urllib.error.HTTPError):
+        code = int(getattr(exc, "code", 0) or 0)
+        if code == 404:
+            return "Update file is still uploading on GitHub — retry in a minute."
+        if code >= 500 or code in (408, 429):
+            return f"GitHub is temporarily busy (HTTP {code}) — please retry."
+        return f"Download failed (HTTP {code})."
+    raw = str(exc or "").strip()
+    low = raw.lower()
+    if any(
+        tok in low
+        for tok in (
+            "nodename nor servname",
+            "temporary failure in name resolution",
+            "getaddrinfo failed",
+            "name or service not known",
+            "network is unreachable",
+            "no route to host",
+        )
+    ):
+        return "Couldn't reach GitHub — wait for Wi-Fi to reconnect, then retry."
+    if "timed out" in low or isinstance(exc, (socket.timeout, TimeoutError)):
+        return "GitHub took too long to respond — please retry."
+    if "ssl" in low or "certificate" in low or isinstance(exc, ssl.SSLError):
+        return "Secure connection interrupted — sign in to campus Wi-Fi and retry."
+    if "connection reset" in low or "remote end closed" in low or "broken pipe" in low:
+        return "Download interrupted while switching Wi-Fi — please retry."
+    return raw or "Could not download update."
+
+
 def _download_file(
     url: str,
     dest: Path,
     on_progress: Optional[Callable[[str], None]] = None,
     on_detail: Optional[Callable[[Dict[str, Any]], None]] = None,
     expected_sha256: str = "",
+    max_attempts: int = 3,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> None:
     if not is_allowed_download_url(url):
         raise ValueError(f"Refusing untrusted update URL: {url}")
@@ -328,91 +401,115 @@ def _download_file(
         urllib.request.HTTPSHandler(context=build_ssl_context()),
         _AllowedRedirectHandler(),
     )
-    hasher = hashlib.sha256()
-    with opener.open(req, timeout=60.0) as resp:
-        total = int(resp.headers.get("Content-Length") or 0)
-        downloaded = 0
-        start_t = time.monotonic()
-        last_emit_t = 0.0
-        last_speed_t = start_t
-        last_speed_bytes = 0
-        ewma_bps = 0.0
-        last_pct = -1
+    attempts = max(1, int(max_attempts))
+    for attempt in range(1, attempts + 1):
+        hasher = hashlib.sha256()
+        try:
+            with opener.open(req, timeout=60.0) as resp:
+                total = int(resp.headers.get("Content-Length") or 0)
+                downloaded = 0
+                start_t = time.monotonic()
+                last_emit_t = 0.0
+                last_speed_t = start_t
+                last_speed_bytes = 0
+                ewma_bps = 0.0
+                last_pct = -1
 
-        if on_detail:
-            on_detail(
-                {
-                    "phase": "downloading",
-                    "progress": 0.0 if total > 0 else None,
-                    "downloadedBytes": 0,
-                    "totalBytes": total,
-                    "speedBps": 0,
-                    "indeterminate": total <= 0,
-                }
-            )
-
-        with open(dest, "wb") as fh:
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                fh.write(chunk)
-                hasher.update(chunk)
-                downloaded += len(chunk)
-                now = time.monotonic()
-
-                dt_speed = now - last_speed_t
-                if dt_speed >= 0.12:
-                    inst_bps = (downloaded - last_speed_bytes) / dt_speed
-                    ewma_bps = inst_bps if ewma_bps <= 0.0 else (0.35 * inst_bps + 0.65 * ewma_bps)
-                    last_speed_t = now
-                    last_speed_bytes = downloaded
-                elif ewma_bps <= 0.0 and (now - start_t) > 0.02:
-                    ewma_bps = downloaded / (now - start_t)
-
-                pct = min(100, int((downloaded * 100) / total)) if total > 0 else -1
-                finished = total > 0 and downloaded >= total
-
-                if on_detail and (finished or last_emit_t == 0.0 or (now - last_emit_t) >= 0.08):
-                    last_emit_t = now
+                if on_detail:
                     on_detail(
                         {
                             "phase": "downloading",
-                            "progress": min(1.0, downloaded / total) if total > 0 else None,
-                            "downloadedBytes": downloaded,
+                            "progress": 0.0 if total > 0 else None,
+                            "downloadedBytes": 0,
                             "totalBytes": total,
-                            "speedBps": int(max(0.0, ewma_bps)),
+                            "speedBps": 0,
                             "indeterminate": total <= 0,
                         }
                     )
 
-                if on_progress and total > 0 and pct != last_pct:
-                    last_pct = pct
-                    on_progress(f"Downloading update… {pct}%")
+                with open(dest, "wb") as fh:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        hasher.update(chunk)
+                        downloaded += len(chunk)
+                        now = time.monotonic()
 
-        if expected_sha256:
-            actual_sha = hasher.hexdigest().lower()
-            if actual_sha != expected_sha256.strip().lower():
-                try:
-                    dest.unlink(missing_ok=True)
-                except Exception:
-                    pass
-                raise RuntimeError("Downloaded update failed checksum verification.")
+                        dt_speed = now - last_speed_t
+                        if dt_speed >= 0.12:
+                            inst_bps = (downloaded - last_speed_bytes) / dt_speed
+                            ewma_bps = inst_bps if ewma_bps <= 0.0 else (0.35 * inst_bps + 0.65 * ewma_bps)
+                            last_speed_t = now
+                            last_speed_bytes = downloaded
+                        elif ewma_bps <= 0.0 and (now - start_t) > 0.02:
+                            ewma_bps = downloaded / (now - start_t)
 
-        if downloaded > 0:
-            if on_progress and total > 0 and last_pct < 100:
-                on_progress("Downloading update… 100%")
-            if on_detail:
-                on_detail(
-                    {
-                        "phase": "downloading",
-                        "progress": 1.0,
-                        "downloadedBytes": downloaded,
-                        "totalBytes": total if total > 0 else downloaded,
-                        "speedBps": int(max(0.0, ewma_bps)),
-                        "indeterminate": False,
-                    }
-                )
+                        pct = min(100, int((downloaded * 100) / total)) if total > 0 else -1
+                        finished = total > 0 and downloaded >= total
+
+                        if on_detail and (finished or last_emit_t == 0.0 or (now - last_emit_t) >= 0.08):
+                            last_emit_t = now
+                            on_detail(
+                                {
+                                    "phase": "downloading",
+                                    "progress": min(1.0, downloaded / total) if total > 0 else None,
+                                    "downloadedBytes": downloaded,
+                                    "totalBytes": total,
+                                    "speedBps": int(max(0.0, ewma_bps)),
+                                    "indeterminate": total <= 0,
+                                }
+                            )
+
+                        if on_progress and total > 0 and pct != last_pct:
+                            last_pct = pct
+                            on_progress(f"Downloading update… {pct}%")
+
+                if expected_sha256:
+                    actual_sha = hasher.hexdigest().lower()
+                    if actual_sha != expected_sha256.strip().lower():
+                        try:
+                            dest.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                        raise RuntimeError("Downloaded update failed checksum verification.")
+
+                if downloaded > 0:
+                    if on_progress and total > 0 and last_pct < 100:
+                        on_progress("Downloading update… 100%")
+                    if on_detail:
+                        on_detail(
+                            {
+                                "phase": "downloading",
+                                "progress": 1.0,
+                                "downloadedBytes": downloaded,
+                                "totalBytes": total if total > 0 else downloaded,
+                                "speedBps": int(max(0.0, ewma_bps)),
+                                "indeterminate": False,
+                            }
+                        )
+                return
+        except Exception as exc:
+            try:
+                dest.unlink(missing_ok=True)
+            except Exception:
+                pass
+            if attempt < attempts and is_transient_network_error(exc):
+                if on_detail:
+                    on_detail(
+                        {
+                            "phase": "connecting",
+                            "progress": 0.0,
+                            "indeterminate": True,
+                            "message": f"Waiting for Wi-Fi… (retry {attempt + 1}/{attempts})",
+                        }
+                    )
+                if on_progress:
+                    on_progress(f"Waiting for Wi-Fi… (retry {attempt + 1}/{attempts})")
+                sleep_fn(2.0 * attempt)
+                continue
+            raise
 
 
 def _verify_macos_app_bundle(app_dir: Path) -> None:

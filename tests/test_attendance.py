@@ -5810,6 +5810,51 @@ console.log("IOS_PARITY_OK");
             self.assertIn("cancel_auto_restart", html_src)
             self.assertIn('data-phase="staged"', html_src)
 
+            # 9. Transient DNS error ([Errno 8] nodename nor servname) retries cleanly and formats human copy
+            import io
+            import socket
+            import urllib.error
+            from xmum_attendance.updater import _download_file, format_update_error, is_transient_network_error
+
+            dns_err = urllib.error.URLError(socket.gaierror(8, "nodename nor servname provided, or not known"))
+            self.assertTrue(is_transient_network_error(dns_err))
+            friendly = format_update_error(dns_err)
+            self.assertIn("Couldn't reach GitHub", friendly)
+            self.assertNotIn("urlopen", friendly)
+
+            dl_attempts = [0]
+            sleeps = []
+
+            class _FakeResp(io.BytesIO):
+                headers = {"Content-Length": "11"}
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+
+            class _FakeOpener:
+                def open(self, _req, timeout=60.0):
+                    dl_attempts[0] += 1
+                    if dl_attempts[0] == 1:
+                        raise dns_err
+                    return _FakeResp(b"hello-world")
+
+            dl_dest = Path(tmp) / "retry_dl.bin"
+            dl_msgs = []
+            with mock.patch("xmum_attendance.updater.urllib.request.build_opener", return_value=_FakeOpener()):
+                _download_file(
+                    "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/download/v1.9.8/XMUM-Attendance-macOS.dmg",
+                    dl_dest,
+                    on_progress=dl_msgs.append,
+                    expected_sha256=hashlib.sha256(b"hello-world").hexdigest(),
+                    max_attempts=3,
+                    sleep_fn=sleeps.append,
+                )
+            self.assertEqual(dl_attempts[0], 2)
+            self.assertEqual(sleeps, [2.0])
+            self.assertEqual(dl_dest.read_bytes(), b"hello-world")
+            self.assertTrue(any("Waiting for Wi-Fi" in m for m in dl_msgs))
+
 
 if __name__ == "__main__":
     unittest.main()

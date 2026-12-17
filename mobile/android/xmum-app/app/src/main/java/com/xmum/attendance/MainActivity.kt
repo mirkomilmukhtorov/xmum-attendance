@@ -162,9 +162,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun currentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.9.7"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.9.8"
         } catch (_: Exception) {
-            "1.9.7"
+            "1.9.8"
         }
     }
 
@@ -727,12 +727,13 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 } catch (exc: Exception) {
-                    if (autoMode) {
+                    if (autoMode && !UpdateChecker.isTransientNetworkError(exc)) {
                         getSharedPreferences("xmum_att_ui", MODE_PRIVATE).edit()
                             .putString("auto_upd_failed_ver", upd.version)
                             .putLong("auto_upd_failed_ts", System.currentTimeMillis())
                             .apply()
                     }
+                    val friendlyErr = UpdateChecker.formatUpdateError(exc)
                     safeUi {
                         updateInProgress = false
                         progTrack.visibility = View.GONE
@@ -750,7 +751,7 @@ class MainActivity : AppCompatActivity() {
                             bar.background = roundedBg(cDangerBg, 16, cDangerBorder, 1)
                             titleTv.setTextColor(cDangerFg)
                             titleTv.text = "Update failed"
-                            noteTv.text = exc.message?.take(120) ?: "Could not download APK."
+                            noteTv.text = friendlyErr
                             btn.text = "Retry"
                             btn.setOnClickListener { startInAppUpdate(autoMode = false) }
                         }

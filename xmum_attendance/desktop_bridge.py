@@ -64,6 +64,8 @@ from .updater import (
     cleanup_staged_update,
     clear_auto_update_failure,
     commit_staged_update,
+    format_update_error,
+    is_transient_network_error,
     record_auto_update_failure,
     should_attempt_auto_update,
     stage_update,
@@ -810,12 +812,30 @@ class DesktopController:
                 self._wifi_cond.wait()
             return self._stop_event.is_set()
 
+    def _wait_until_checkin_settles(self, max_wait: float = 25.0) -> None:
+        deadline = time.monotonic() + max(0.0, float(max_wait))
+        with self._cond:
+            while not self._stop_event.is_set() and self._checkin_in_flight:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self._cond.wait(timeout=min(1.0, rem))
+
     def _update_poll_loop(self) -> None:
         if self._update_check_fn is check_for_update:
             if self._stop_event.wait(0.8):
                 return
+            # Let initial Wi-Fi reconnect & check-in finish so DNS is stable before hitting GitHub
+            self._wait_until_checkin_settles(max_wait=25.0)
+        retried_initial = False
         while not self._stop_event.is_set():
-            self._poll_updates_bg()
+            ok = self._poll_updates_bg()
+            if not ok and not retried_initial and self._update_check_fn is check_for_update:
+                retried_initial = True
+                if self._stop_event.wait(30.0):
+                    break
+                self._wait_until_checkin_settles(max_wait=20.0)
+                continue
             if self._stop_event.wait(self._update_poll_interval):
                 break
 
@@ -1202,8 +1222,10 @@ class DesktopController:
                 if status == "restarting" and self._on_quit is not None:
                     threading.Timer(0.65, self._on_quit).start()
             except Exception as exc:
+                friendly = format_update_error(exc)
                 if auto_mode:
-                    record_auto_update_failure(ver, str(exc), state_path=self._updater_state_path)
+                    if not is_transient_network_error(exc):
+                        record_auto_update_failure(ver, friendly, state_path=self._updater_state_path)
                     with self._cond:
                         if self._update_view is not None:
                             self._update_view.update(
@@ -1228,20 +1250,20 @@ class DesktopController:
                             self._update_view["indeterminate"] = False
                             self._update_view["speedBps"] = 0
                             self._update_view["headline"] = "Update failed"
-                            self._update_view["note"] = str(exc) or "Could not download update."
-                            self._update_view["error"] = str(exc)
+                            self._update_view["note"] = friendly
+                            self._update_view["error"] = friendly
                             self._emit_locked()
 
         threading.Thread(target=run_upd, daemon=True).start()
         return {"ok": True}
 
-    def _poll_updates_bg(self) -> None:
+    def _poll_updates_bg(self) -> bool:
         try:
             info = self._update_check_fn(current_version=__version__)
         except Exception:
-            info = None
+            return False
         if not info or self._stop_event.is_set():
-            return
+            return info is None and not self._stop_event.is_set()
         ver = str(info.get("version") or info.get("latest_version") or info.get("tag") or "").lstrip("vV")
         can_auto = False
         try:
@@ -1253,18 +1275,18 @@ class DesktopController:
         with self._cond:
             cur_uv = self._update_view
             if cur_uv is not None and cur_uv.get("state") in ("updating", "restarting"):
-                return
+                return True
             if self._staged_update is not None:
                 staged_ver = str(self._staged_update.get("version") or "").lstrip("vV")
                 if staged_ver and staged_ver == ver:
-                    return
+                    return True
                 if not self._staged_committed:
                     cleanup_staged_update(self._staged_update)
                 self._staged_update = None
                 self._staged_committed = False
                 self._auto_restart_canceled = False
             if ver and ver == self._dismissed_update_ver:
-                return
+                return True
 
             auto_pref = bool(self._prefs.get("auto_update", True))
             has_asset = bool(info.get("asset_url"))
@@ -1294,6 +1316,7 @@ class DesktopController:
 
         if should_auto_stage:
             self._start_update_worker(auto_mode=True)
+        return True
 
     def _wifi_chip_loop(self) -> None:
         event_driven = False
@@ -1817,6 +1840,7 @@ class DesktopController:
                 with self._cond:
                     if req_id == self._active_req_id:
                         self._checkin_in_flight = False
+                        self._cond.notify_all()
                         self._maybe_start_auto_restart_countdown_locked()
 
         threading.Thread(target=worker, daemon=True).start()
