@@ -156,6 +156,15 @@ def parse_windows_bssid_scan(
     return results
 
 
+def bssid_physical_ap_base(bssid: Any) -> str:
+    """Return the 32-MAC physical AP hardware block base (`last_byte & 0xE0`) for dual-band APs."""
+    mac = normalize_bssid_str(bssid)
+    if not mac:
+        return ""
+    parts = mac.split(":")
+    return f"{':'.join(parts[:5])}:{(int(parts[5], 16) & 0xE0):02x}"
+
+
 def select_best_visible_room_ap(
     visible_aps: Sequence[Dict[str, Any]],
     target_bssids: Sequence[str],
@@ -164,10 +173,11 @@ def select_best_visible_room_ap(
     min_rssi_dbm: int = _MIN_TARGET_RSSI_DBM,
     min_signal_pct: int = _MIN_TARGET_SIGNAL_PCT,
 ) -> List[Dict[str, Any]]:
-    """Return visible campus APs matching target classroom BSSIDs, ordered strongest-first."""
+    """Return visible campus APs matching target classroom BSSIDs (or same physical AP block), strongest-first."""
     target_set = {m for m in (normalize_bssid_str(b) for b in (target_bssids or [])) if m}
     if not target_set:
         return []
+    target_blocks = {blk for blk in (bssid_physical_ap_base(m) for m in target_set) if blk}
 
     cand_list = [str(s or "").strip().lower() for s in (candidates or []) if str(s or "").strip()]
     cand_set = set(cand_list)
@@ -175,7 +185,10 @@ def select_best_visible_room_ap(
 
     for item in visible_aps or []:
         mac = normalize_bssid_str(item.get("bssid"))
-        if not mac or mac not in target_set:
+        if not mac:
+            continue
+        is_exact = mac in target_set
+        if not is_exact and bssid_physical_ap_base(mac) not in target_blocks:
             continue
         ssid = str(item.get("ssid") or "").strip()
         ssid_low = ssid.lower()
@@ -199,14 +212,15 @@ def select_best_visible_room_ap(
         ssid_rank = cand_list.index(ssid_low) if ssid_low in cand_list else len(cand_list)
         # Small +3 dB preference for 5 GHz SSID on near-ties, while stronger 2.4 GHz wall penetration still wins
         score = eff_dbm + (3.0 if "5g" in ssid_low else 0.0)
+        exact_rank = 0 if is_exact else 1
         key = (ssid_low, mac)
         normalized_item = dict(item, ssid=ssid, bssid=mac)
         prev = best_by_key.get(key)
-        if prev is None or (score, -ssid_rank) > (prev[0], -prev[1]):
-            best_by_key[key] = (score, ssid_rank, normalized_item)
+        if prev is None or (-exact_rank, score, -ssid_rank) > (-prev[0], prev[1], -prev[2]):
+            best_by_key[key] = (exact_rank, score, ssid_rank, normalized_item)
 
-    ranked = sorted(best_by_key.values(), key=lambda t: (-t[0], t[1], t[2]["bssid"]))
-    return [t[2] for t in ranked]
+    ranked = sorted(best_by_key.values(), key=lambda t: (t[0], -t[1], t[2], t[3]["bssid"]))
+    return [t[3] for t in ranked]
 
 
 def select_best_visible_campus_aps(
@@ -1330,7 +1344,8 @@ def _connect_macos_bssid(
                     srun_fn = srun_login_fn or ensure_srun_portal_login
                     cur_ip = (iface_ip_fn() or "") if iface_ip_fn is not None else ""
                     srun_fn(user_str, pass_str, ip=cur_ip, force_reauth=False)
-                if actual_bssid and actual_bssid not in target_set:
+                target_blocks = {blk for blk in (bssid_physical_ap_base(m) for m in target_set) if blk}
+                if actual_bssid and actual_bssid not in target_set and bssid_physical_ap_base(actual_bssid) not in target_blocks:
                     # Re-associated to campus Wi-Fi, though macOS roamed to a different AP
                     return {
                         "targeted": False,

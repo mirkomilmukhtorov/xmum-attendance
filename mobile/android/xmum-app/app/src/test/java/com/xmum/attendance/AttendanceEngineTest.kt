@@ -31,6 +31,8 @@ class AttendanceEngineTest {
         assertEquals(84, RoomApManager.rssiToSignalPct(-58))
         assertNull(RoomApManager.rssiToSignalPct(0))
         assertTrue(RoomApManager.isCampusSsid("Student-5G"))
+        assertEquals("bc:62:0e:09:fe:40", RoomApManager.bssidPhysicalApBase("bc:62:0e:09:fe:41"))
+        assertEquals("bc:62:0e:09:fe:40", RoomApManager.bssidPhysicalApBase("bc:62:0e:09:fe:55"))
         assertFalse(RoomApManager.isCampusSsid("Student@APU"))
         assertEquals("5 GHz", RoomApManager.frequencyToBand(5220))
         assertEquals("2.4 GHz", RoomApManager.frequencyToBand(2437))

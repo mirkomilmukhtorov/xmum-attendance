@@ -5515,6 +5515,32 @@ console.log("IOS_PARITY_OK");
         self.assertEqual(len(reauth_calls), 1)
         self.assertEqual(reauth_calls[0].get("preferred_ssid"), "Student")
 
+        # 7. Dual-band same-physical-AP matching (2.4 GHz :41 <-> 5 GHz :55 on the exact same A1#201 AP)
+        from xmum_attendance.room_ap import bssid_physical_ap_base, check_room_ap_match, find_room_for_bssid, is_same_physical_ap, save_local_ap_cache
+
+        self.assertEqual(bssid_physical_ap_base("bc:62:0e:09:fe:41"), "bc:62:0e:09:fe:40")
+        self.assertEqual(bssid_physical_ap_base("bc:62:0e:09:fe:55"), "bc:62:0e:09:fe:40")
+        self.assertTrue(is_same_physical_ap("bc:62:0e:09:fe:41", "bc:62:0e:09:fe:55"))
+        self.assertFalse(is_same_physical_ap("bc:62:0e:09:fe:41", "bc:62:0e:09:fb:f5"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ap_cache = Path(tmp) / "room_aps.json"
+            save_local_ap_cache({"A1#201": [{"roomName": "A1#201", "bssid": "bc:62:0e:09:fe:41", "ssid": "Student", "band": "2.4 GHz", "seenCount": 2}]}, cache_path=ap_cache)
+            m_5g_same = check_room_ap_match("A1#201", {"bssid": "bc:62:0e:09:fe:55", "ssid": "Student", "redacted": False}, sync_enabled=False, cache_path=ap_cache)
+            self.assertEqual(m_5g_same["status"], "matched")
+            self.assertTrue(m_5g_same["same_physical_ap"])
+            self.assertEqual(find_room_for_bssid("bc:62:0e:09:fe:55", cache_path=ap_cache), "A1#201")
+            m_other_ap = check_room_ap_match("A1#201", {"bssid": "bc:62:0e:09:fb:f5", "ssid": "Student", "redacted": False}, sync_enabled=False, cache_path=ap_cache)
+            self.assertEqual(m_other_ap["status"], "different_ap")
+
+        # select_best_visible_room_ap also matches 5 GHz sibling BSSID on the same physical classroom AP
+        vis_dual = [
+            {"ssid": "Student", "bssid": "bc:62:0e:09:fe:55", "rssi_dbm": -51},
+            {"ssid": "Student", "bssid": "bc:62:0e:09:fb:f5", "rssi_dbm": -45},
+        ]
+        matched_dual = select_best_visible_room_ap(vis_dual, ["bc:62:0e:09:fe:41"], candidates=["Student"])
+        self.assertEqual([ap["bssid"] for ap in matched_dual], ["bc:62:0e:09:fe:55"])
+
 
 if __name__ == "__main__":
     unittest.main()

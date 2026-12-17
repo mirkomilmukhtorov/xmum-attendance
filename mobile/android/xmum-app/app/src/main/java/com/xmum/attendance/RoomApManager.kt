@@ -165,6 +165,14 @@ object RoomApManager {
         }
     }
 
+    fun bssidPhysicalApBase(raw: String?): String {
+        val mac = normalizeBssid(raw)
+        if (mac.isEmpty()) return ""
+        val parts = mac.split(":")
+        val baseOctet = parts[5].toInt(16) and 0xE0
+        return "${parts.take(5).joinToString(":")}:${"%02x".format(baseOctet)}"
+    }
+
     fun checkRoomApMatch(
         roomName: String,
         wifi: WifiSnapshot,
@@ -186,11 +194,26 @@ object RoomApManager {
         val cache = loadJson(cacheFile)
         val entries = cache.optJSONArray(normRoom) ?: JSONArray().also { cache.put(normRoom, it) }
         val known = HashSet<String>()
-        for (i in 0 until entries.length()) {
-            val mac = normalizeBssid(entries.optJSONObject(i)?.optString("bssid"))
-            if (mac.isNotEmpty()) known.add(mac)
+        val knownBlocks = HashSet<String>()
+        val otherRoomExact = HashSet<String>()
+        val keys = cache.keys()
+        while (keys.hasNext()) {
+            val rk = keys.next()
+            val arr = cache.optJSONArray(rk) ?: continue
+            for (i in 0 until arr.length()) {
+                val mac = normalizeBssid(arr.optJSONObject(i)?.optString("bssid"))
+                if (mac.isEmpty()) continue
+                if (rk == normRoom) {
+                    known.add(mac)
+                    val blk = bssidPhysicalApBase(mac)
+                    if (blk.isNotEmpty()) knownBlocks.add(blk)
+                } else {
+                    otherRoomExact.add(mac)
+                }
+            }
         }
-        if (wifi.bssid in known) {
+        val curBlock = bssidPhysicalApBase(wifi.bssid)
+        if (wifi.bssid in known || (curBlock.isNotEmpty() && curBlock in knownBlocks && wifi.bssid !in otherRoomExact)) {
             return ApMatchResult("matched", true, wifi.bssid, normRoom)
         }
 
@@ -203,6 +226,10 @@ object RoomApManager {
                 for (i in 0 until aps.length()) {
                     val item = aps.optJSONObject(i) ?: continue
                     val mac = normalizeBssid(item.optString("bssid"))
+                    if (mac.isNotEmpty()) {
+                        val blk = bssidPhysicalApBase(mac)
+                        if (blk.isNotEmpty()) knownBlocks.add(blk)
+                    }
                     if (mac.isNotEmpty() && known.add(mac)) {
                         entries.put(
                             JSONObject().apply {
@@ -221,7 +248,7 @@ object RoomApManager {
         }
 
         if (known.isEmpty()) return ApMatchResult("unknown", false, wifi.bssid, normRoom)
-        return if (wifi.bssid in known) {
+        return if (wifi.bssid in known || (curBlock.isNotEmpty() && curBlock in knownBlocks && wifi.bssid !in otherRoomExact)) {
             ApMatchResult("matched", true, wifi.bssid, normRoom)
         } else {
             ApMatchResult("different_ap", false, wifi.bssid, normRoom)

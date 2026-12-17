@@ -50,6 +50,28 @@ def normalize_bssid(raw: Any) -> str:
     return mac
 
 
+def bssid_physical_ap_base(raw: Any) -> str:
+    """Return the 32-MAC physical AP hardware block base (`last_byte & 0xE0`) for dual-band enterprise APs.
+
+    XMUM's dual-band ceiling APs allocate 32 contiguous virtual BSSIDs per physical unit
+    (e.g. `bc:62:0e:09:fe:41` 2.4 GHz Student and `bc:62:0e:09:fe:55` 5 GHz Student share `bc:62:0e:09:fe:40`).
+    """
+    mac = normalize_bssid(raw)
+    if not mac:
+        return ""
+    parts = mac.split(":")
+    base_octet = int(parts[5], 16) & 0xE0
+    return f"{':'.join(parts[:5])}:{base_octet:02x}"
+
+
+def is_same_physical_ap(bssid_a: Any, bssid_b: Any) -> bool:
+    """Return True if two BSSIDs belong to the same physical dual-band AP hardware block."""
+    base_a = bssid_physical_ap_base(bssid_a)
+    if not base_a:
+        return False
+    return base_a == bssid_physical_ap_base(bssid_b)
+
+
 def parse_windows_wifi_interface(stdout: str) -> Dict[str, Any]:
     """Parse `netsh wlan show interfaces` output for SSID, AP BSSID, Band, and Signal %."""
     ssid = ""
@@ -753,6 +775,15 @@ def find_room_for_bssid(
                 seen = int(item.get("seenCount") or 1)
                 if seen > best_seen:
                     best_room, best_seen = str(room), seen
+    if not best_room:
+        mac_base = bssid_physical_ap_base(mac)
+        if mac_base:
+            for room, entries in cache.items():
+                for item in entries or []:
+                    if bssid_physical_ap_base(item.get("bssid")) == mac_base:
+                        seen = int(item.get("seenCount") or 1)
+                        if seen > best_seen:
+                            best_room, best_seen = str(room), seen
     if best_room or not remote:
         return best_room
     return _remote_room_for_bssid(mac, registry_url=registry_url, fetch_fn=fetch_fn)
@@ -870,16 +901,32 @@ def check_room_ap_match(
         return {"status": "unknown", "message": "Current Wi-Fi BSSID unavailable"}
 
     known: set[str] = set()
+    known_blocks: set[str] = set()
+    other_room_exact: set[str] = set()
     local_cache = load_local_ap_cache(cache_path=cache_path, platform=platform)
-    for item in local_cache.get(norm_room, []):
-        mac = normalize_bssid(item.get("bssid"))
-        if mac:
-            known.add(mac)
+    for r_key, r_items in local_cache.items():
+        if r_key == norm_room:
+            for item in r_items or []:
+                mac = normalize_bssid(item.get("bssid"))
+                if mac:
+                    known.add(mac)
+                    blk = bssid_physical_ap_base(mac)
+                    if blk:
+                        known_blocks.add(blk)
+        else:
+            for item in r_items or []:
+                mac = normalize_bssid(item.get("bssid"))
+                if mac:
+                    other_room_exact.add(mac)
 
-    if current_bssid in known:
+    cur_block = bssid_physical_ap_base(current_bssid)
+    if current_bssid in known or (
+        cur_block and cur_block in known_blocks and current_bssid not in other_room_exact
+    ):
         return {
             "status": "matched",
             "bssid": current_bssid,
+            "same_physical_ap": current_bssid not in known,
             "known_bssids": _sort_room_ap_entries(local_cache.get(norm_room, [])),
             "message": f"Classroom AP matched ({norm_room})",
         }
@@ -898,6 +945,9 @@ def check_room_ap_match(
             if not mac:
                 continue
             known.add(mac)
+            blk = bssid_physical_ap_base(mac)
+            if blk:
+                known_blocks.add(blk)
             if mac not in existing_by_mac:
                 new_entry = {
                     "roomName": norm_room,
@@ -926,10 +976,13 @@ def check_room_ap_match(
             "message": f"No AP mapped for {label} yet",
         }
 
-    if current_bssid in known:
+    if current_bssid in known or (
+        cur_block and cur_block in known_blocks and current_bssid not in other_room_exact
+    ):
         return {
             "status": "matched",
             "bssid": current_bssid,
+            "same_physical_ap": current_bssid not in known,
             "known_bssids": known_sorted,
             "message": f"Classroom AP matched ({norm_room})",
         }

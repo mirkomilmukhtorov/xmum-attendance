@@ -1046,6 +1046,14 @@ function mergeRemoteRoomApsInCache(cache, roomName, remoteAps) {
   return changed;
 }
 
+function bssidPhysicalApBase(raw) {
+  const mac = normalizeBssid(raw);
+  if (!mac) return "";
+  const parts = mac.split(":");
+  const baseOctet = (parseInt(parts[5], 16) & 0xe0).toString(16).padStart(2, "0");
+  return `${parts.slice(0, 5).join(":")}:${baseOctet}`;
+}
+
 async function checkRoomApMatch(roomName, wifi, deps = {}) {
   const normRoom = normalizeRoomName(roomName);
   const ssid = String((wifi && wifi.ssid) || "").trim();
@@ -1070,11 +1078,27 @@ async function checkRoomApMatch(roomName, wifi, deps = {}) {
 
   const cache = loadCache() || {};
   const known = new Set();
-  for (const item of Array.isArray(cache[normRoom]) ? cache[normRoom] : []) {
-    const mac = normalizeBssid(item && item.bssid);
-    if (mac) known.add(mac);
+  const knownBlocks = new Set();
+  const otherRoomExact = new Set();
+  for (const [rKey, items] of Object.entries(cache)) {
+    if (!Array.isArray(items)) continue;
+    for (const item of items) {
+      const mac = normalizeBssid(item && item.bssid);
+      if (!mac) continue;
+      if (rKey === normRoom) {
+        known.add(mac);
+        const blk = bssidPhysicalApBase(mac);
+        if (blk) knownBlocks.add(blk);
+      } else {
+        otherRoomExact.add(mac);
+      }
+    }
   }
-  if (!forceRemote && known.has(currentBssid)) {
+  const curBlock = bssidPhysicalApBase(currentBssid);
+  const isMatched = () =>
+    known.has(currentBssid) || (Boolean(curBlock) && knownBlocks.has(curBlock) && !otherRoomExact.has(currentBssid));
+
+  if (!forceRemote && isMatched()) {
     return { status: "matched", matched: true, source: "local", bssid: currentBssid, roomName: normRoom, knownCount: known.size };
   }
 
@@ -1082,10 +1106,14 @@ async function checkRoomApMatch(roomName, wifi, deps = {}) {
     const remoteAps = await fetchRoomAps(normRoom, registryUrl);
     for (const item of Array.isArray(remoteAps) ? remoteAps : []) {
       const mac = normalizeBssid(item && item.bssid);
-      if (mac) known.add(mac);
+      if (mac) {
+        known.add(mac);
+        const blk = bssidPhysicalApBase(mac);
+        if (blk) knownBlocks.add(blk);
+      }
     }
     const merged = mergeRemoteRoomApsInCache(cache, normRoom, remoteAps);
-    if (known.has(currentBssid)) {
+    if (isMatched()) {
       recordLocalRoomApInCache(cache, normRoom, wifi);
       saveCache(cache);
       return { status: "matched", matched: true, source: "registry", bssid: currentBssid, roomName: normRoom, knownCount: known.size };
