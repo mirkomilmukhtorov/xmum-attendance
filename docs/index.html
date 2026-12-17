@@ -308,6 +308,59 @@
       font-weight: 600;
     }
 
+    .nav-qr-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .nav-qr-btn svg {
+      width: 14px;
+      height: 14px;
+      flex-shrink: 0;
+    }
+
+    .qr-card {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      gap: 14px;
+      padding: 6px 0 4px;
+    }
+
+    .qr-frame {
+      padding: 14px;
+      border-radius: 20px;
+      background: #ffffff;
+      box-shadow: var(--shadow-pill);
+      border: 1px solid var(--apple-hair-strong);
+      line-height: 0;
+    }
+
+    .qr-frame svg {
+      width: 196px;
+      height: 196px;
+      display: block;
+      border-radius: 6px;
+    }
+
+    .qr-url {
+      font-family: var(--font-mono);
+      font-size: 0.8125rem;
+      color: var(--apple-ink);
+      background: var(--apple-band);
+      padding: 6px 12px;
+      border-radius: 999px;
+    }
+
+    .qr-note {
+      margin: 0;
+      font-size: 0.85rem;
+      color: var(--apple-muted);
+      max-width: 34ch;
+    }
+
     /* GPU-only Apple-grade layered parallax planes */
     .parallax-layer {
       will-change: transform;
@@ -1478,6 +1531,10 @@
         min-width: 44px;
         min-height: 44px;
       }
+
+      .nav-qr-btn {
+        display: none;
+      }
     }
 
     @media (max-width: 480px) {
@@ -1571,7 +1628,16 @@
       <nav class="nav-links" aria-label="Primary">
         <a href="#setup">Install</a>
         <a href="#privacy">Privacy</a>
-        <span id="version-label">v1.9.10</span>
+        <button class="nav-qr-btn" type="button" data-open-sheet="qr" aria-label="Open on phone QR code">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="7" height="7" rx="1"></rect>
+            <rect x="14" y="3" width="7" height="7" rx="1"></rect>
+            <rect x="3" y="14" width="7" height="7" rx="1"></rect>
+            <path d="M14 14h3v3h-3zM20 14v3h-1M14 20h3M20 20h1"></path>
+          </svg>
+          <span>Phone</span>
+        </button>
+        <span id="version-label">v1.9.11</span>
       </nav>
     </div>
     <div class="scroll-progress" id="scroll-progress" aria-hidden="true"></div>
@@ -2136,6 +2202,21 @@
           title: "Windows SmartScreen",
           html:
             '<div>On first launch, click <strong>More info → Run anyway</strong>. Future updates install in place inside the app.</div>'
+        },
+        qr: {
+          title: "Open on your phone",
+          html:
+            '<div class="qr-card">' +
+              '<div class="qr-frame">' +
+                '<svg viewBox="0 0 33 33" role="img" aria-label="QR code for https://xmum-att.vercel.app" shape-rendering="crispEdges">' +
+                  '<rect width="33" height="33" fill="#ffffff"/>' +
+                  '<path fill="#1d1d1f" d="M2 2h7v1h-7zM12 2h3v1h-3zM17 2h6v1h-6zM24 2h7v1h-7zM2 3h1v1h-1zM8 3h1v1h-1zM11 3h1v1h-1zM13 3h2v1h-2zM22 3h1v1h-1zM24 3h1v1h-1zM30 3h1v1h-1zM2 4h1v1h-1zM4 4h3v1h-3zM8 4h1v1h-1zM10 4h1v1h-1zM12 4h1v1h-1zM16 4h1v1h-1zM18 4h1v1h-1zM20 4h1v1h-1zM22 4h1v1h-1zM24 4h1v1h-1zM26 4h3v1h-3zM30 4h1v1h-1zM2 5h1v1h-1zM4 5h3v1h-3zM8 5h1v1h-1zM10 5h2v1h-2zM14 5h1v1h-1zM18 5h3v1h-3zM24 5h1v1h-1zM26 5h3v1h-3zM30 5h1v1h-1zM2 6h1v1h-1zM4 6h3v1h-3zM8 6h1v1h-1zM10 6h2v1h-2zM14 6h4v1h-4zM19 6h4v1h-4zM24 6h1v1h-1zM26 6h3v1h-3zM30 6h1v1h-1zM2 7h1v1h-1zM8 7h1v1h-1zM10 7h1v1h-1zM12 7h1v1h-1zM14 7h6v1h-6zM22 7h1v1h-1zM24 7h1v1h-1zM30 7h1v1h-1zM2 8h7v1h-7zM10 8h1v1h-1zM12 8h1v1h-1zM14 8h1v1h-1zM16 8h1v1h-1zM18 8h1v1h-1zM20 8h1v1h-1zM22 8h1v1h-1zM24 8h7v1h-7zM10 9h2v1h-2zM13 9h1v1h-1zM15 9h1v1h-1zM17 9h1v1h-1zM20 9h2v1h-2zM2 10h1v1h-1zM4 10h5v1h-5zM12 10h1v1h-1zM14 10h1v1h-1zM16 10h2v1h-2zM19 10h1v1h-1zM24 10h5v1h-5zM2 11h1v1h-1zM4 11h1v1h-1zM11 11h3v1h-3zM17 11h2v1h-2zM20 11h5v1h-5zM26 11h1v1h-1zM30 11h1v1h-1zM5 12h1v1h-1zM7 12h2v1h-2zM10 12h2v1h-2zM13 12h1v1h-1zM20 12h1v1h-1zM24 12h3v1h-3zM3 13h1v1h-1zM5 13h1v1h-1zM11 13h1v1h-1zM16 13h1v1h-1zM18 13h1v1h-1zM21 13h1v1h-1zM25 13h1v1h-1zM27 13h1v1h-1zM29 13h1v1h-1zM2 14h2v1h-2zM8 14h2v1h-2zM12 14h2v1h-2zM18 14h2v1h-2zM22 14h1v1h-1zM27 14h2v1h-2zM2 15h3v1h-3zM6 15h2v1h-2zM9 15h1v1h-1zM15 15h3v1h-3zM21 15h6v1h-6zM30 15h1v1h-1zM4 16h2v1h-2zM7 16h4v1h-4zM12 16h2v1h-2zM15 16h4v1h-4zM20 16h1v1h-1zM22 16h2v1h-2zM25 16h4v1h-4zM6 17h1v1h-1zM10 17h4v1h-4zM15 17h1v1h-1zM17 17h1v1h-1zM20 17h1v1h-1zM22 17h1v1h-1zM25 17h2v1h-2zM29 17h1v1h-1zM5 18h1v1h-1zM7 18h5v1h-5zM14 18h1v1h-1zM16 18h2v1h-2zM19 18h1v1h-1zM25 18h1v1h-1zM27 18h2v1h-2zM2 19h2v1h-2zM5 19h1v1h-1zM7 19h1v1h-1zM9 19h5v1h-5zM17 19h2v1h-2zM21 19h2v1h-2zM24 19h3v1h-3zM28 19h1v1h-1zM30 19h1v1h-1zM2 20h1v1h-1zM4 20h1v1h-1zM6 20h1v1h-1zM8 20h2v1h-2zM11 20h2v1h-2zM14 20h1v1h-1zM20 20h1v1h-1zM25 20h2v1h-2zM28 20h1v1h-1zM2 21h1v1h-1zM4 21h1v1h-1zM6 21h1v1h-1zM12 21h3v1h-3zM16 21h1v1h-1zM18 21h1v1h-1zM20 21h4v1h-4zM25 21h1v1h-1zM29 21h1v1h-1zM2 22h1v1h-1zM4 22h6v1h-6zM12 22h1v1h-1zM18 22h1v1h-1zM20 22h1v1h-1zM22 22h5v1h-5zM28 22h3v1h-3zM10 23h1v1h-1zM12 23h1v1h-1zM14 23h4v1h-4zM19 23h4v1h-4zM26 23h5v1h-5zM2 24h7v1h-7zM12 24h8v1h-8zM21 24h2v1h-2zM24 24h1v1h-1zM26 24h3v1h-3zM2 25h1v1h-1zM8 25h1v1h-1zM10 25h6v1h-6zM17 25h1v1h-1zM19 25h4v1h-4zM26 25h1v1h-1zM30 25h1v1h-1zM2 26h1v1h-1zM4 26h3v1h-3zM8 26h1v1h-1zM10 26h3v1h-3zM14 26h1v1h-1zM16 26h2v1h-2zM22 26h5v1h-5zM28 26h3v1h-3zM2 27h1v1h-1zM4 27h3v1h-3zM8 27h1v1h-1zM10 27h1v1h-1zM12 27h1v1h-1zM14 27h1v1h-1zM17 27h2v1h-2zM20 27h1v1h-1zM22 27h1v1h-1zM27 27h2v1h-2zM2 28h1v1h-1zM4 28h3v1h-3zM8 28h1v1h-1zM10 28h1v1h-1zM15 28h1v1h-1zM20 28h3v1h-3zM24 28h6v1h-6zM2 29h1v1h-1zM8 29h1v1h-1zM11 29h1v1h-1zM13 29h2v1h-2zM16 29h1v1h-1zM18 29h1v1h-1zM22 29h1v1h-1zM26 29h2v1h-2zM29 29h1v1h-1zM2 30h7v1h-7zM10 30h3v1h-3zM14 30h3v1h-3zM18 30h1v1h-1zM20 30h1v1h-1zM23 30h1v1h-1zM27 30h2v1h-2z"/>' +
+                '</svg>' +
+              '</div>' +
+              '<span class="qr-url">https://xmum-att.vercel.app</span>' +
+              '<p class="qr-note">Point your iPhone or Android camera to open the setup page directly in Safari or Chrome.</p>' +
+              '<button class="sheet-copy" type="button" data-copy="https://xmum-att.vercel.app">Copy link</button>' +
+            '</div>'
         }
       };
 

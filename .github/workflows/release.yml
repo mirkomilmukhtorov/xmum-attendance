@@ -49,6 +49,31 @@ jobs:
             --add-data "xmum_attendance/ui_assets;xmum_attendance/ui_assets" `
             --collect-data certifi `
             app_entry.py
+      - name: Upload unsigned Windows artifact (for optional SignPath)
+        id: upload-win-unsigned
+        if: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' && startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: XMUM-Attendance-Windows-unsigned
+          path: dist/XMUM-Attendance-Windows.exe
+      - name: Sign Windows EXE with SignPath Foundation (optional)
+        if: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' && startsWith(github.ref, 'refs/tags/v') }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'xmum-attendance' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ steps.upload-win-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist-signed
+      - name: Promote signed Windows EXE
+        if: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' && startsWith(github.ref, 'refs/tags/v') }}
+        shell: pwsh
+        run: |
+          $signed = Get-ChildItem -Path dist-signed -Filter "*.exe" -Recurse | Select-Object -First 1
+          if (-not $signed) { throw "SignPath signed EXE not found in dist-signed" }
+          Copy-Item -Force $signed.FullName dist/XMUM-Attendance-Windows.exe
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:

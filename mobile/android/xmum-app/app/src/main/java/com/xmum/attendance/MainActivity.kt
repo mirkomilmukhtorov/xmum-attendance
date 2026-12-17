@@ -3,6 +3,8 @@ package com.xmum.attendance
 import android.Manifest
 import android.animation.ObjectAnimator
 import android.annotation.SuppressLint
+import android.appwidget.AppWidgetManager
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -62,6 +64,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var cardShell: LinearLayout
     private lateinit var cardContainer: LinearLayout
     private lateinit var footerContainer: LinearLayout
+    private lateinit var widgetPromptSlot: LinearLayout
 
     private var activeReqId = 0
     private var currentSession: PortalSession? = null
@@ -164,9 +167,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun currentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.9.10"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.9.11"
         } catch (_: Exception) {
-            "1.9.10"
+            "1.9.11"
         }
     }
 
@@ -295,6 +298,16 @@ class MainActivity : AppCompatActivity() {
             ).apply { topMargin = dp(14) }
         }
         body.addView(footerContainer)
+
+        widgetPromptSlot = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(12) }
+        }
+        body.addView(widgetPromptSlot)
 
         scroll.addView(body)
         root.addView(scroll)
@@ -432,6 +445,7 @@ class MainActivity : AppCompatActivity() {
             pendingInstallApk = null
             launchApkInstaller(apk)
         }
+        refreshWidgetPrompt()
     }
 
     override fun onDestroy() {
@@ -852,6 +866,90 @@ class MainActivity : AppCompatActivity() {
         footerContainer.addView(checkBtn)
         footerContainer.addView(portalBtn)
         footerContainer.addView(switchBtn)
+        refreshWidgetPrompt()
+    }
+
+    private fun refreshWidgetPrompt() {
+        if (!::widgetPromptSlot.isInitialized) return
+        if (isLoginScreen || credStore.load() == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            widgetPromptSlot.removeAllViews()
+            widgetPromptSlot.visibility = View.GONE
+            return
+        }
+        val pref = getSharedPreferences("xmum_att_ui", MODE_PRIVATE)
+        if (pref.getBoolean("hide_widget_prompt", false)) {
+            widgetPromptSlot.removeAllViews()
+            widgetPromptSlot.visibility = View.GONE
+            return
+        }
+        val awm = AppWidgetManager.getInstance(this)
+        val provider = ComponentName(this, AttendanceWidgetProvider::class.java)
+        val alreadyPinned = try {
+            awm.getAppWidgetIds(provider).isNotEmpty()
+        } catch (_: Exception) {
+            false
+        }
+        val canPin = try {
+            awm.isRequestPinAppWidgetSupported
+        } catch (_: Exception) {
+            false
+        }
+        if (alreadyPinned || !canPin) {
+            widgetPromptSlot.removeAllViews()
+            widgetPromptSlot.visibility = View.GONE
+            return
+        }
+
+        widgetPromptSlot.removeAllViews()
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(cInfoBg, 16, Color.parseColor("#C6DDFB"), 1)
+            setPadding(dp(14), dp(10), dp(12), dp(10))
+        }
+        val copy = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+        copy.addView(TextView(this).apply {
+            text = "1-tap Home Screen check-in"
+            setTextColor(cInfoFg)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(null, Typeface.BOLD)
+        })
+        copy.addView(TextView(this).apply {
+            text = "Add the XMUM Attendance widget"
+            setTextColor(cMuted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+        })
+        val hideTv = TextView(this).apply {
+            text = "Hide"
+            setTextColor(cMuted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setOnClickListener {
+                pref.edit().putBoolean("hide_widget_prompt", true).apply()
+                widgetPromptSlot.removeAllViews()
+                widgetPromptSlot.visibility = View.GONE
+            }
+        }
+        val pinBtn = makeButton("Add Widget", primary = true) {
+            try {
+                awm.requestPinAppWidget(provider, null, null)
+            } catch (_: Exception) {
+            }
+        }.apply {
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            minHeight = dp(34)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+        }
+        row.addView(copy)
+        row.addView(hideTv)
+        row.addView(pinBtn)
+        widgetPromptSlot.addView(row)
+        widgetPromptSlot.visibility = View.VISIBLE
     }
 
     private fun showLoginScreen(prefillUser: String = "", errorMessage: String = "") {
@@ -870,6 +968,7 @@ class MainActivity : AppCompatActivity() {
         headerMeta.text = "v${currentVersionName()}"
         cardContainer.removeAllViews()
         footerContainer.removeAllViews()
+        refreshWidgetPrompt()
 
         cardContainer.addView(TextView(this).apply {
             text = "Sign in"

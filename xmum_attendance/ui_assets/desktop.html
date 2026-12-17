@@ -779,6 +779,53 @@
     }
 
     /* Main Apple elevated sheet */
+    .install-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 14px;
+      background: var(--info-bg);
+      border: 1px solid var(--info-border);
+      margin-bottom: 10px;
+    }
+
+    .install-banner[data-state="error"] {
+      background: var(--danger-bg);
+      border-color: var(--danger-border);
+    }
+
+    .install-banner-copy {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .install-banner-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--info-fg);
+      line-height: 1.25;
+    }
+
+    .install-banner[data-state="error"] .install-banner-title {
+      color: var(--danger-fg);
+    }
+
+    .install-banner-note {
+      margin-top: 2px;
+      font-size: 11.5px;
+      color: var(--muted);
+      line-height: 1.3;
+    }
+
+    .install-banner-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
     .main-card {
       flex: 1;
       min-height: 0;
@@ -1851,7 +1898,7 @@
         </div>
         <div class="brand-text">
           <h1 class="brand-title">XMUM Attendance</h1>
-          <p class="brand-meta" id="brand-meta">v1.9.10</p>
+          <p class="brand-meta" id="brand-meta">v1.9.11</p>
         </div>
       </div>
       <div class="wifi-chip" id="wifi-chip" data-state="checking" role="status" aria-live="polite">
@@ -2263,6 +2310,7 @@
         dismissPending: false,
       };
       let hudNode = null;
+      let installNode = null;
 
       function prefersReducedMotion() {
         return Boolean(reducedMotionQuery && reducedMotionQuery.matches);
@@ -2712,6 +2760,49 @@
         if (elUnl) elUnl.hidden = !hud.showUnlock;
       }
 
+      function renderInstallPrompt(prompt) {
+        if (!prompt) {
+          if (installNode && installNode.parentNode) installNode.parentNode.removeChild(installNode);
+          installNode = null;
+          return;
+        }
+        if (!installNode || installNode.parentNode !== elTopStack) {
+          installNode = document.createElement("div");
+          installNode.className = "install-banner";
+          installNode.id = "install-banner";
+          installNode.setAttribute("role", "region");
+          installNode.setAttribute("aria-label", "App installation");
+          installNode.innerHTML = `
+            <div class="install-banner-copy">
+              <div class="install-banner-title" id="inst-title"></div>
+              <div class="install-banner-note" id="inst-note"></div>
+            </div>
+            <div class="install-banner-actions">
+              <button type="button" class="btn btn-ghost" id="btn-inst-dismiss">Later</button>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-inst-apply"></button>
+            </div>`;
+          installNode.querySelector("#btn-inst-apply").addEventListener("click", () => {
+            sendAction("install_to_apps");
+          });
+          installNode.querySelector("#btn-inst-dismiss").addEventListener("click", () => {
+            sendAction("dismiss_install_prompt");
+          });
+          elTopStack.appendChild(installNode);
+        }
+        const st = String(prompt.state || "ready");
+        const busy = st === "installing" || st === "restarting";
+        installNode.setAttribute("data-state", st);
+        const tEl = installNode.querySelector("#inst-title");
+        const nEl = installNode.querySelector("#inst-note");
+        const bApply = installNode.querySelector("#btn-inst-apply");
+        const bDismiss = installNode.querySelector("#btn-inst-dismiss");
+        tEl.textContent = String(prompt.headline || "Install Attendance");
+        nEl.textContent = String(prompt.note || "");
+        bApply.disabled = busy;
+        bApply.textContent = st === "installing" ? "Installing…" : (st === "restarting" ? "Reopening…" : (st === "error" ? "Retry" : String(prompt.ctaLabel || "Install")));
+        bDismiss.hidden = busy;
+      }
+
       function renderTopStack(nextState) {
         const upd = nextState.update;
         if (!upd) {
@@ -2721,6 +2812,7 @@
           updCtrl.dismissPending = false;
           patchUpdateBanner(upd);
         }
+        renderInstallPrompt(nextState.installPrompt);
         renderHudNode(Boolean(nextState.hudEnabled), nextState.hud);
       }
 

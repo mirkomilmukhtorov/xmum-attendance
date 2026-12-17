@@ -5855,6 +5855,113 @@ console.log("IOS_PARITY_OK");
             self.assertEqual(dl_dest.read_bytes(), b"hello-world")
             self.assertTrue(any("Waiting for Wi-Fi" in m for m in dl_msgs))
 
+    def test_macos_move_to_apps_and_windows_start_menu_install_prompts(self):
+        import argparse
+        from xmum_attendance.desktop_bridge import DesktopController
+        from xmum_attendance.updater import detect_install_location_prompt, install_app_to_standard_location
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            (fake_home / "Downloads").mkdir(parents=True)
+            (fake_home / "Applications").mkdir(parents=True)
+            (fake_home / "Desktop").mkdir(parents=True)
+            fake_local_app = Path(tmp) / "LocalAppData"
+
+            # 1. macOS DMG & Downloads prompt; /Applications returns None
+            p_dmg = detect_install_location_prompt(
+                {"mode": "macos_app", "app_path": Path("/Volumes/XMUM Attendance/Attendance.app")},
+                home_dir=fake_home,
+            )
+            self.assertIsNotNone(p_dmg)
+            self.assertEqual(p_dmg["kind"], "macos_move_apps")
+
+            p_dl = detect_install_location_prompt(
+                {"mode": "macos_app", "app_path": fake_home / "Downloads" / "Attendance.app"},
+                home_dir=fake_home,
+            )
+            self.assertIsNotNone(p_dl)
+            self.assertEqual(p_dl["kind"], "macos_move_apps")
+
+            self.assertIsNone(
+                detect_install_location_prompt(
+                    {"mode": "macos_app", "app_path": Path("/Applications/Attendance.app")},
+                    home_dir=fake_home,
+                )
+            )
+
+            # 2. Windows Downloads prompts; LocalAppData\XMUM-Attendance returns None
+            win_dl_exe = fake_home / "Downloads" / "XMUM-Attendance-Windows.exe"
+            win_dl_exe.write_bytes(b"MZ" + b"\x00" * 64)
+            p_win = detect_install_location_prompt(
+                {"mode": "windows_exe", "exe_path": win_dl_exe},
+                home_dir=fake_home,
+                local_appdata=str(fake_local_app),
+            )
+            self.assertIsNotNone(p_win)
+            self.assertEqual(p_win["kind"], "windows_install_local")
+
+            win_installed = fake_local_app / "XMUM-Attendance" / "XMUM-Attendance-Windows.exe"
+            self.assertIsNone(
+                detect_install_location_prompt(
+                    {"mode": "windows_exe", "exe_path": win_installed},
+                    home_dir=fake_home,
+                    local_appdata=str(fake_local_app),
+                )
+            )
+
+            # 3. Windows install_app_to_standard_location copies EXE & invokes shortcut creation + relaunch
+            ps_calls = []
+            popens = []
+            with (
+                mock.patch("xmum_attendance.updater.subprocess.run", side_effect=lambda cmd, **kw: ps_calls.append(cmd)),
+                mock.patch("xmum_attendance.updater.subprocess.Popen", side_effect=lambda cmd, **kw: popens.append(cmd)),
+            ):
+                res_win = install_app_to_standard_location(
+                    {"mode": "windows_exe", "exe_path": win_dl_exe},
+                    home_dir=fake_home,
+                    local_appdata=str(fake_local_app),
+                )
+            self.assertEqual(res_win["status"], "restarting")
+            self.assertTrue(win_installed.is_file())
+            self.assertTrue(any("CreateShortcut" in " ".join(c) for c in ps_calls))
+            self.assertEqual(popens, [[str(win_installed)]])
+
+            # 4. DesktopController exposes installPrompt, handles install_to_apps & dismiss_install_prompt
+            args = argparse.Namespace(reset=False, no_ap_sync=True, no_wifi_refresh=True, no_wifi_switch=True, status=True, code="", ap_hud=False)
+            quits = []
+            saved_prefs = {}
+            ctrl = DesktopController(
+                args,
+                on_quit=lambda: quits.append(True),
+                load_creds_fn=lambda: ("CST2309001", "pw"),
+                list_accounts_fn=lambda: ["CST2309001"],
+                load_prefs_fn=lambda: {"refresh_wifi": True, "auto_checkin_ap": False},
+                save_prefs_fn=lambda p: saved_prefs.update(p),
+                install_prompt_fn=lambda: dict(p_dmg),
+                install_move_fn=lambda: {"status": "restarting", "message": "Moved to Applications…"},
+                enable_background_threads=False,
+            )
+            self.assertEqual(ctrl.get_state()["installPrompt"]["kind"], "macos_move_apps")
+            self.assertTrue(ctrl.handle_action({"action": "install_to_apps"})["ok"])
+            deadline = time.time() + 2.0
+            while time.time() < deadline and not quits:
+                time.sleep(0.02)
+            self.assertEqual(len(quits), 1)
+            self.assertEqual(ctrl.get_state()["installPrompt"]["state"], "restarting")
+
+            ctrl2 = DesktopController(
+                args,
+                load_creds_fn=lambda: ("CST2309001", "pw"),
+                list_accounts_fn=lambda: ["CST2309001"],
+                load_prefs_fn=lambda: {"refresh_wifi": True, "auto_checkin_ap": False},
+                save_prefs_fn=lambda p: saved_prefs.update(p),
+                install_prompt_fn=lambda: dict(p_dmg),
+                enable_background_threads=False,
+            )
+            self.assertTrue(ctrl2.handle_action({"action": "dismiss_install_prompt"})["ok"])
+            self.assertIsNone(ctrl2.get_state()["installPrompt"])
+            self.assertTrue(saved_prefs.get("dismiss_install_prompt"))
+
 
 if __name__ == "__main__":
     unittest.main()

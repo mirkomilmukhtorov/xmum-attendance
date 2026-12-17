@@ -843,3 +843,200 @@ def apply_update(
 
     webbrowser.open(release_url)
     return {"status": "opened_browser", "message": "Opened download page in browser."}
+
+
+def detect_install_location_prompt(
+    install_info: Optional[Dict[str, Any]] = None,
+    *,
+    home_dir: Optional[Path] = None,
+    local_appdata: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Suggest moving a packaged app out of DMG/Downloads into Applications or LocalAppData."""
+    info = install_info or detect_install_mode()
+    mode = info.get("mode", "manual")
+    home = (home_dir or Path.home()).resolve()
+
+    if mode == "macos_app":
+        raw_path = Path(info["app_path"])
+        try:
+            app_path = raw_path.resolve()
+        except Exception:
+            app_path = raw_path
+        raw_str = str(raw_path)
+        norm_lower = f"{raw_str} {app_path}".lower()
+        apps_sys = Path("/Applications")
+        apps_user = home / "Applications"
+        try:
+            in_apps = (
+                app_path.parent == apps_sys
+                or raw_path.parent == apps_sys
+                or app_path.parent == apps_user
+            )
+        except Exception:
+            in_apps = False
+        if in_apps:
+            return None
+        from_dmg = raw_str.startswith("/Volumes/") or str(app_path).startswith("/Volumes/")
+        from_transloc = "apptranslocation" in norm_lower
+        from_downloads = (home / "Downloads") in app_path.parents
+        from_desktop = (home / "Desktop") in app_path.parents
+        if not (from_dmg or from_transloc or from_downloads or from_desktop):
+            return None
+        target_dir = apps_sys if os.access(apps_sys, os.W_OK) else apps_user
+        return {
+            "kind": "macos_move_apps",
+            "state": "ready",
+            "headline": "Move to Applications",
+            "note": (
+                "Running from disk image — move to Applications for automatic updates."
+                if from_dmg
+                else "Move out of Downloads so automatic updates and shortcuts stay intact."
+            ),
+            "ctaLabel": "Move now",
+            "targetDir": str(target_dir),
+            "sourcePath": raw_str,
+        }
+
+    if mode == "windows_exe":
+        exe_path = Path(info["exe_path"])
+        base_str = local_appdata if local_appdata is not None else (os.environ.get("LOCALAPPDATA") or str(home / "AppData" / "Local"))
+        target_dir = Path(base_str) / "XMUM-Attendance"
+        try:
+            if str(exe_path.parent).lower() == str(target_dir).lower():
+                return None
+        except Exception:
+            pass
+        parts_low = [p.lower() for p in exe_path.parts]
+        in_temp_or_dl = any(seg in ("downloads", "desktop", "temp", "tmp") for seg in parts_low)
+        if not in_temp_or_dl:
+            return None
+        return {
+            "kind": "windows_install_local",
+            "state": "ready",
+            "headline": "Install to Start Menu & Desktop",
+            "note": "Moves Attendance out of Downloads and adds Start Menu + Desktop shortcuts.",
+            "ctaLabel": "Install",
+            "targetDir": str(target_dir),
+            "sourcePath": str(exe_path),
+        }
+
+    return None
+
+
+def _ps_single_quote(val: str) -> str:
+    return "'" + str(val).replace("'", "''") + "'"
+
+
+def install_app_to_standard_location(
+    install_info: Optional[Dict[str, Any]] = None,
+    *,
+    home_dir: Optional[Path] = None,
+    local_appdata: Optional[str] = None,
+    pid: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Copy/move the running packaged app into Applications (macOS) or LocalAppData + shortcuts (Windows)."""
+    info = install_info or detect_install_mode()
+    prompt = detect_install_location_prompt(info, home_dir=home_dir, local_appdata=local_appdata)
+    if not prompt:
+        return {"status": "already_installed", "message": "Already installed in standard location."}
+
+    home = (home_dir or Path.home()).resolve()
+    target_pid = int(pid if pid is not None else os.getpid())
+    kind = prompt["kind"]
+
+    if kind == "macos_move_apps":
+        app_path = Path(info["app_path"])
+        target_dir = Path(prompt["targetDir"])
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target_app = target_dir / "Attendance.app"
+        backup_app = target_dir / ".Attendance.app.prev"
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix="xmum-move-"))
+        staged_app = tmp_dir / "Attendance.app"
+        try:
+            subprocess.run(["ditto", str(app_path), str(staged_app)], check=True)
+            subprocess.run(["xattr", "-cr", str(staged_app)], check=False)
+            _verify_macos_app_bundle(staged_app)
+        except Exception:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
+
+        can_remove_src = (
+            not str(app_path).startswith("/Volumes/")
+            and "apptranslocation" not in str(app_path).lower()
+            and ((home / "Downloads") in app_path.parents or (home / "Desktop") in app_path.parents)
+        )
+        rm_src_line = f"  rm -rf {shlex.quote(str(app_path))}\n" if can_remove_src else ""
+        move_script = tmp_dir / "move.sh"
+        move_script.write_text(
+            "#!/bin/sh\n"
+            f"PID={target_pid}\n"
+            "while kill -0 \"$PID\" 2>/dev/null; do sleep 0.2; done\n"
+            f"TARGET={shlex.quote(str(target_app))}\n"
+            f"STAGED={shlex.quote(str(staged_app))}\n"
+            f"BACKUP={shlex.quote(str(backup_app))}\n"
+            f"TMPDIR={shlex.quote(str(tmp_dir))}\n"
+            "rm -rf \"$BACKUP\"\n"
+            "if [ -e \"$TARGET\" ]; then mv \"$TARGET\" \"$BACKUP\" || exit 1; fi\n"
+            "if mv \"$STAGED\" \"$TARGET\"; then\n"
+            "  rm -rf \"$BACKUP\"\n"
+            f"{rm_src_line}"
+            "  rm -rf \"$TMPDIR\"\n"
+            "  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f \"$TARGET\" >/dev/null 2>&1 || true\n"
+            "  open -a \"$TARGET\"\n"
+            "else\n"
+            "  if [ -e \"$BACKUP\" ]; then mv \"$BACKUP\" \"$TARGET\"; fi\n"
+            "  rm -rf \"$TMPDIR\"\n"
+            "  exit 1\n"
+            "fi\n",
+            encoding="utf-8",
+        )
+        os.chmod(move_script, 0o700)
+        subprocess.Popen(["/bin/sh", str(move_script)], start_new_session=True)
+        return {
+            "status": "restarting",
+            "targetPath": str(target_app),
+            "message": f"Moved to {target_dir.name} — reopening Attendance…",
+        }
+
+    if kind == "windows_install_local":
+        exe_path = Path(info["exe_path"])
+        target_dir = Path(prompt["targetDir"])
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target_exe = target_dir / "XMUM-Attendance-Windows.exe"
+        tmp_copy = target_dir / "XMUM-Attendance-Windows.exe.tmp"
+        shutil.copy2(str(exe_path), str(tmp_copy))
+        tmp_copy.replace(target_exe)
+
+        appdata = os.environ.get("APPDATA") or str(home / "AppData" / "Roaming")
+        start_menu_lnk = Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "XMUM Attendance.lnk"
+        desktop_lnk = home / "Desktop" / "XMUM Attendance.lnk"
+        start_menu_lnk.parent.mkdir(parents=True, exist_ok=True)
+
+        ps_cmd = (
+            "$ws = New-Object -ComObject WScript.Shell; "
+            f"foreach ($lnkPath in @({_ps_single_quote(str(start_menu_lnk))}, {_ps_single_quote(str(desktop_lnk))})) {{ "
+            "try { "
+            "$sc = $ws.CreateShortcut($lnkPath); "
+            f"$sc.TargetPath = {_ps_single_quote(str(target_exe))}; "
+            f"$sc.WorkingDirectory = {_ps_single_quote(str(target_dir))}; "
+            f"$sc.IconLocation = {_ps_single_quote(str(target_exe) + ',0')}; "
+            "$sc.Description = 'XMUM Attendance'; "
+            "$sc.Save(); "
+            "} catch {} }"
+        )
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+            capture_output=True,
+            check=False,
+            creationflags=creationflags,
+        )
+        subprocess.Popen([str(target_exe)], close_fds=True)
+        return {
+            "status": "restarting",
+            "targetPath": str(target_exe),
+            "message": "Installed to Start Menu & Desktop — reopening…",
+        }
+
+    return {"status": "already_installed", "message": "No move required."}

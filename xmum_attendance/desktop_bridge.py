@@ -64,7 +64,9 @@ from .updater import (
     cleanup_staged_update,
     clear_auto_update_failure,
     commit_staged_update,
+    detect_install_location_prompt,
     format_update_error,
+    install_app_to_standard_location,
     is_transient_network_error,
     record_auto_update_failure,
     should_attempt_auto_update,
@@ -254,6 +256,8 @@ class DesktopController:
         update_stage_fn: Callable[..., Dict[str, Any]] = stage_update,
         update_commit_fn: Callable[..., Dict[str, Any]] = commit_staged_update,
         can_auto_update_fn: Callable[[], bool] = can_auto_update,
+        install_prompt_fn: Callable[[], Optional[Dict[str, Any]]] = detect_install_location_prompt,
+        install_move_fn: Callable[[], Dict[str, Any]] = install_app_to_standard_location,
         updater_state_path: Optional[Path] = None,
         auto_restart_delay: float = 4.0,
         update_poll_interval: float = 4 * 3600.0,
@@ -316,6 +320,8 @@ class DesktopController:
         self._update_stage_fn = update_stage_fn
         self._update_commit_fn = update_commit_fn
         self._can_auto_update_fn = can_auto_update_fn
+        self._install_prompt_fn = install_prompt_fn
+        self._install_move_fn = install_move_fn
         self._updater_state_path = updater_state_path
         self._auto_restart_delay = max(0.05, float(auto_restart_delay))
         self._update_poll_interval = max(1.0, float(update_poll_interval))
@@ -395,6 +401,14 @@ class DesktopController:
             else None
         )
         self._update_view: Optional[Dict[str, Any]] = None
+        self._install_prompt: Optional[Dict[str, Any]] = None
+        if not self._prefs.get("dismiss_install_prompt", False):
+            try:
+                detected_prompt = self._install_prompt_fn()
+                if isinstance(detected_prompt, dict):
+                    self._install_prompt = dict(detected_prompt)
+            except Exception:
+                self._install_prompt = None
 
     def _emit_locked(self) -> None:
         self._seq += 1
@@ -438,6 +452,7 @@ class DesktopController:
                 "wifiChip": dict(self._wifi_chip),
                 "hud": dict(self._hud_snap) if self._hud_snap is not None else None,
                 "update": dict(self._update_view) if self._update_view is not None else None,
+                "installPrompt": dict(self._install_prompt) if self._install_prompt is not None else None,
             }
 
     def wait_for_change(self, last_seq: int, timeout: float = 20.0) -> Optional[Dict[str, Any]]:
@@ -2282,6 +2297,54 @@ class DesktopController:
                 self._auto_restart_canceled = True
                 self._auto_restart_seq += 1
                 self._update_view = None
+                self._emit_locked()
+            return {"ok": True}
+
+        if action == "install_to_apps":
+            with self._cond:
+                if self._install_prompt is None:
+                    return {"ok": False, "error": "No install action available"}
+                if self._install_prompt.get("state") in ("installing", "restarting"):
+                    return {"ok": True}
+                self._install_prompt["state"] = "installing"
+                self._install_prompt["note"] = "Installing and setting up shortcuts…"
+                self._install_prompt["error"] = ""
+                self._emit_locked()
+
+            def run_move() -> None:
+                try:
+                    res = self._install_move_fn()
+                    st = str(res.get("status") or "")
+                    with self._cond:
+                        if self._install_prompt is not None:
+                            if st == "restarting":
+                                self._install_prompt["state"] = "restarting"
+                                self._install_prompt["headline"] = "Installed"
+                                self._install_prompt["note"] = str(res.get("message") or "Reopening Attendance…")
+                            else:
+                                self._install_prompt = None
+                            self._emit_locked()
+                    if st == "restarting" and self._on_quit is not None:
+                        threading.Timer(0.45, self._on_quit).start()
+                except Exception as exc:
+                    with self._cond:
+                        if self._install_prompt is not None:
+                            self._install_prompt["state"] = "error"
+                            self._install_prompt["note"] = str(exc) or "Could not move app."
+                            self._install_prompt["error"] = str(exc)
+                            self._emit_locked()
+
+            threading.Thread(target=run_move, daemon=True).start()
+            return {"ok": True}
+
+        if action == "dismiss_install_prompt":
+            with self._cond:
+                self._install_prompt = None
+                self._prefs["dismiss_install_prompt"] = True
+                try:
+                    self._save_prefs(self._prefs)
+                except Exception:
+                    pass
                 self._emit_locked()
             return {"ok": True}
 
