@@ -104,7 +104,8 @@ data class CachedPortalSession(
     val session: PortalSession?,
     val semesterId: String,
     val savedAtMs: Long,
-    val semesterSavedAtMs: Long
+    val semesterSavedAtMs: Long,
+    val openClass: ClassSession? = null
 )
 
 data class CheckinOutcome(
@@ -175,6 +176,7 @@ object AttendanceClient {
     const val PORTAL_ATTENDANCE_URL = "$ACAD_BASE/pc/#/ly-cea-mlxyjw-jxgc-ktkq/student/myAttendance?index=grd"
     const val SESSION_CACHE_TTL_MS = 4L * 60L * 60L * 1000L
     const val SEMESTER_CACHE_TTL_MS = 14L * 24L * 60L * 60L * 1000L
+    const val OPEN_CLASS_CACHE_TTL_MS = 3L * 60L * 1000L
     private const val PREWARM_MIN_INTERVAL_MS = 10_000L
     private val prewarmInFlight = AtomicBoolean(false)
     private val lastPrewarmMs = AtomicLong(0L)
@@ -446,11 +448,13 @@ object AttendanceClient {
     fun serializeSessionCache(
         session: PortalSession?,
         semesterId: String,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        openClass: ClassSession? = null
     ): String? {
         val cleanToken = session?.authToken?.trim().orEmpty()
         val cleanSem = semesterId.trim()
-        if (cleanToken.isEmpty() && cleanSem.isEmpty()) return null
+        val validOpen = openClass?.takeIf { !it.settingId.isNullOrBlank() }
+        if (cleanToken.isEmpty() && cleanSem.isEmpty() && validOpen == null) return null
         val obj = JSONObject()
         obj.put("version", 1)
         if (cleanToken.isNotEmpty() && session != null) {
@@ -471,12 +475,34 @@ object AttendanceClient {
             obj.put("semesterId", cleanSem)
             obj.put("semesterSavedAtMs", nowMs)
         }
+        if (validOpen != null) {
+            val ocObj = JSONObject().apply {
+                put("arrangeDate", validOpen.arrangeDate)
+                put("courseCode", validOpen.courseCode)
+                put("courseName", validOpen.courseName)
+                put("roomName", validOpen.roomName)
+                put("roomNumber", validOpen.roomNumber)
+                put("startClassTime", validOpen.startClassTime)
+                put("endClassTime", validOpen.endClassTime)
+                put("settingId", validOpen.settingId)
+                put("attendanceStatus", validOpen.attendanceStatus)
+                put("signInStatus", validOpen.signInStatus)
+                put("studentCourseSign", validOpen.studentCourseSign)
+                put("isEnd", validOpen.isEnd)
+                put("teacherMarkedAbsentLocked", validOpen.teacherMarkedAbsentLocked)
+                put("courseId", validOpen.courseId)
+                put("week", validOpen.week)
+            }
+            obj.put("openClass", ocObj)
+            obj.put("openClassSavedAtMs", nowMs)
+        }
         return obj.toString()
     }
 
     fun deserializeSessionCache(
         raw: String?,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        todayIso: String? = null
     ): CachedPortalSession? {
         if (raw.isNullOrBlank()) return null
         return try {
@@ -488,7 +514,41 @@ object AttendanceClient {
 
             val sessValid = token.isNotEmpty() && savedAt > 0L && (nowMs - savedAt) in 0L..SESSION_CACHE_TTL_MS
             val semValid = sem.isNotEmpty() && semSavedAt > 0L && (nowMs - semSavedAt) in 0L..SEMESTER_CACHE_TTL_MS
-            if (!sessValid && !semValid) return null
+            val ocObj = obj.optJSONObject("openClass")
+            val ocSavedAt = obj.optLong("openClassSavedAtMs", 0L)
+            val cleanToday = todayIso?.trim()?.take(10).orEmpty()
+            val restoredOpen: ClassSession? = if (
+                ocObj != null &&
+                ocSavedAt > 0L &&
+                (nowMs - ocSavedAt) in 0L..OPEN_CLASS_CACHE_TTL_MS
+            ) {
+                val sid = ocObj.optStr("settingId").ifBlank { null }
+                val ocDate = ocObj.optStr("arrangeDate").take(10)
+                if (sid != null && (cleanToday.isEmpty() || ocDate.isEmpty() || ocDate == cleanToday)) {
+                    ClassSession(
+                        arrangeDate = ocObj.optStr("arrangeDate"),
+                        courseCode = ocObj.optStr("courseCode"),
+                        courseName = ocObj.optStr("courseName"),
+                        roomName = ocObj.optStr("roomName"),
+                        roomNumber = ocObj.optStr("roomNumber"),
+                        startClassTime = ocObj.optStr("startClassTime"),
+                        endClassTime = ocObj.optStr("endClassTime"),
+                        settingId = sid,
+                        attendanceStatus = ocObj.optStr("attendanceStatus"),
+                        signInStatus = ocObj.optStr("signInStatus"),
+                        studentCourseSign = ocObj.optStr("studentCourseSign"),
+                        isEnd = isTruthyFlag(ocObj.opt("isEnd")),
+                        teacherMarkedAbsentLocked = isTruthyFlag(ocObj.opt("teacherMarkedAbsentLocked")),
+                        courseId = ocObj.optStr("courseId"),
+                        week = ocObj.optStr("week")
+                    )
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+            if (!sessValid && !semValid && restoredOpen == null) return null
 
             val restoredSession = if (sessValid) {
                 val cookies = ConcurrentHashMap<String, String>()
@@ -519,7 +579,8 @@ object AttendanceClient {
                 session = restoredSession,
                 semesterId = if (semValid) sem else "",
                 savedAtMs = if (sessValid) savedAt else 0L,
-                semesterSavedAtMs = if (semValid) semSavedAt else 0L
+                semesterSavedAtMs = if (semValid) semSavedAt else 0L,
+                openClass = restoredOpen
             )
         } catch (_: Exception) {
             null
@@ -805,13 +866,15 @@ object AttendanceClient {
         nowDateIso: String = getMytDateIso(),
         nowHHmm: String = getMytHHmm(),
         prefetchedClasses: List<ClassSession>? = null,
-        verify: Boolean = true
+        verify: Boolean = true,
+        speculativePrefetch: Boolean = false
     ): CheckinOutcome {
         var sess = existingSession ?: loginCas(username, password)
         var sem = existingSemester?.takeIf { it.isNotBlank() } ?: fetchCurrentSemester(sess)
         var reauthed = existingSession == null
-        val classes = if (!statusOnly && existingSession != null && !prefetchedClasses.isNullOrEmpty()) {
-            prefetchedClasses
+        val usedPrefetch = !statusOnly && existingSession != null && !prefetchedClasses.isNullOrEmpty()
+        val classes = if (usedPrefetch) {
+            prefetchedClasses!!
         } else {
             try {
                 fetchDailyClasses(sess, dateIso, sem)
@@ -837,6 +900,23 @@ object AttendanceClient {
         open = prioritizeOpenClasses(open, nowHHmm)
 
         if (open.isEmpty()) {
+            if (usedPrefetch && speculativePrefetch) {
+                return runAttendanceCheckin(
+                    username = username,
+                    password = password,
+                    code = code,
+                    statusOnly = statusOnly,
+                    dateIso = dateIso,
+                    existingSession = sess,
+                    existingSemester = sem,
+                    targetSettingId = targetSettingId,
+                    nowDateIso = nowDateIso,
+                    nowHHmm = nowHHmm,
+                    prefetchedClasses = null,
+                    verify = verify,
+                    speculativePrefetch = false
+                )
+            }
             val activeSigned = classes.firstOrNull { isClassActiveNow(it, nowHHmm) && it.isSignedIn }
             if (activeSigned != null) {
                 return CheckinOutcome("already_signed_in", dateIso, sem, classes, primaryClass = activeSigned, session = sess)
@@ -953,6 +1033,24 @@ object AttendanceClient {
                 primaryRefreshed = refreshed
                 break
             }
+        }
+
+        if (usedPrefetch && speculativePrefetch && !isPinError(primaryFailMsg)) {
+            return runAttendanceCheckin(
+                username = username,
+                password = password,
+                code = code,
+                statusOnly = statusOnly,
+                dateIso = dateIso,
+                existingSession = sess,
+                existingSemester = sem,
+                targetSettingId = targetSettingId,
+                nowDateIso = nowDateIso,
+                nowHHmm = nowHHmm,
+                prefetchedClasses = null,
+                verify = verify,
+                speculativePrefetch = false
+            )
         }
 
         return CheckinOutcome(

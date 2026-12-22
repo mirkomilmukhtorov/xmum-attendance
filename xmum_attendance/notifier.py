@@ -10,7 +10,9 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from ._platform import parse_hhmm_minutes as _hhmm_to_minutes, run_cmd
 from .client import (
+    ACAD_BASE_URL,
     AuthError,
+    HttpTransport,
     PortalError,
     _is_truthy_flag,
     close_session,
@@ -20,7 +22,10 @@ from .client import (
     is_class_ended,
     is_open_for_student,
     is_signed_in,
+    login_cas_http,
+    restore_portal_session,
     select_open_classes,
+    serialize_portal_session,
 )
 
 
@@ -123,11 +128,13 @@ def compute_next_poll_delay(
     today_iso: Optional[str] = None,
     lead_minutes: int = 10,
     active_interval: float = 8.0,
+    opening_interval: float = 2.0,
+    opening_window: Tuple[int, int] = (-1, 2),
     resync_interval: float = 3600.0,
     day_done_interval: float = 10800.0,
     rollover_offset_minutes: int = 5,
 ) -> Tuple[float, Optional[Dict[str, Any]]]:
-    """Compute adaptive poll interval: 8s inside [start-10m, end], otherwise sleep until next start-10m (hourly resync) or overnight."""
+    """Compute adaptive poll interval: 2s in opening burst [start-1m, start+2m], 8s in [start-10m, end], else sleep."""
     for c in classes or []:
         if is_open_for_student(c, today_iso=today_iso, now_hhmm=now_hhmm):
             return float(active_interval), c
@@ -144,13 +151,19 @@ def compute_next_poll_delay(
         and not is_class_ended(c, today_iso=today_iso, now_hhmm=now_hhmm)
     ]
 
+    open_pre, open_post = int(opening_window[0]), int(opening_window[1])
+    best_active: Optional[Tuple[float, Dict[str, Any]]] = None
     for c in unsigned:
         start_m = _hhmm_to_minutes(str(c.get("startClassTime") or ""))
         end_m = _hhmm_to_minutes(str(c.get("endClassTime") or ""))
         if start_m is None or end_m is None:
             continue
-        if (start_m - lead_minutes) <= now_m <= end_m:
-            return float(active_interval), c
+        if (start_m + open_pre) <= now_m <= min(end_m, start_m + open_post):
+            return min(float(active_interval), max(1.0, float(opening_interval))), c
+        if (start_m - lead_minutes) <= now_m <= end_m and best_active is None:
+            best_active = (float(active_interval), c)
+    if best_active is not None:
+        return best_active
 
     next_candidates: List[Tuple[int, Dict[str, Any]]] = []
     for c in unsigned:
@@ -180,13 +193,18 @@ class AttendanceWatcher:
         on_status_update: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_error: Optional[Callable[[Exception], None]] = None,
         active_interval: float = 8.0,
+        opening_interval: float = 2.0,
         resync_interval: float = 3600.0,
         day_done_interval: float = 10800.0,
         error_backoff: Tuple[float, ...] = (20.0, 60.0, 300.0, 900.0, 1800.0),
         active_error_cap: float = 60.0,
         wake_check_interval: float = 60.0,
         lead_minutes: int = 10,
+        session_refresh_age_sec: float = 3.5 * 3600.0,
+        initial_session: Optional[Dict[str, Any]] = None,
+        initial_semester_id: Optional[str] = None,
         check_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+        login_fn: Optional[Callable[[str, str], Dict[str, Any]]] = None,
         notify_fn: Callable[[str, str], bool] = send_notification,
         now_fn: Callable[[], Tuple[str, str, int, int]] = get_kl_now,
         time_fn: Callable[[], float] = time.time,
@@ -197,26 +215,63 @@ class AttendanceWatcher:
         self.on_status_update = on_status_update
         self.on_error = on_error
         self.active_interval = float(active_interval)
+        self.opening_interval = float(opening_interval)
         self.resync_interval = float(resync_interval)
         self.day_done_interval = float(day_done_interval)
         self.error_backoff = tuple(float(x) for x in error_backoff) or (20.0,)
         self.active_error_cap = float(active_error_cap)
         self.wake_check_interval = max(0.01, float(wake_check_interval))
         self.lead_minutes = int(lead_minutes)
+        self.session_refresh_age_sec = max(60.0, float(session_refresh_age_sec))
         self.check_fn = check_fn
+        self.login_fn = login_fn
         self.notify_fn = notify_fn
         self.now_fn = now_fn
         self.time_fn = time_fn
 
         self.notified_keys: Set[str] = set()
         self._last_date: str = ""
-        self._session: Optional[Dict[str, Any]] = None
-        self._semester_id: Optional[str] = None
+        # Clone any seeded session onto its own HttpTransport so stop() never closes caller's transport.
+        seeded_sess: Optional[Dict[str, Any]] = None
+        if isinstance(initial_session, dict):
+            ser = serialize_portal_session(initial_session, semester_id=str(initial_semester_id or ""))
+            if ser:
+                seeded_sess = restore_portal_session(ser, prewarm=False)
+        self._session: Optional[Dict[str, Any]] = seeded_sess
+        self._session_created_at: float = self.time_fn() if seeded_sess is not None else 0.0
+        self._semester_id: Optional[str] = str(initial_semester_id).strip() if initial_semester_id else None
         self._last_classes: List[Dict[str, Any]] = []
         self._consecutive_errors: int = 0
         self._last_delay: float = self.resync_interval
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
+
+    def prepare_for_class_window(self) -> bool:
+        """Proactively refresh an aging (>3.5h) session and pre-warm acad.xmu.edu.my TLS before class opens."""
+        if self._stop_event.is_set() or self.check_fn is not None:
+            return False
+        now_t = self.time_fn()
+        refreshed = False
+        if self._session is None or (
+            self._session_created_at > 0.0 and (now_t - self._session_created_at) >= self.session_refresh_age_sec
+        ):
+            try:
+                auth_fn = self.login_fn or login_cas_http
+                fresh = auth_fn(self.username, self.password)
+                if isinstance(fresh, dict):
+                    close_session(self._session)
+                    self._session = fresh
+                    self._session_created_at = self.time_fn()
+                    refreshed = True
+            except AuthError:
+                raise
+            except Exception:
+                pass
+        if isinstance(self._session, dict):
+            tr = self._session.get("transport")
+            if isinstance(tr, HttpTransport):
+                tr.prewarm_async(ACAD_BASE_URL)
+        return refreshed
 
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive() and not self._stop_event.is_set()
@@ -244,6 +299,7 @@ class AttendanceWatcher:
             new_sess = outcome.get("session")
             if new_sess is not self._session:
                 close_session(self._session)
+                self._session_created_at = self.time_fn() if new_sess is not None else 0.0
             self._session = new_sess
             self._semester_id = outcome.get("semester_id")
 
@@ -287,6 +343,7 @@ class AttendanceWatcher:
             today_iso=date_now,
             lead_minutes=self.lead_minutes,
             active_interval=self.active_interval,
+            opening_interval=self.opening_interval,
             resync_interval=self.resync_interval,
             day_done_interval=self.day_done_interval,
         )
@@ -354,6 +411,16 @@ class AttendanceWatcher:
             if evt.is_set():
                 break
             self._sleep_until(self.time_fn() + wait_sec, stop_event=evt)
+            if not evt.is_set() and wait_sec >= 45.0:
+                try:
+                    self.prepare_for_class_window()
+                except AuthError as exc:
+                    close_session(self._session)
+                    self._session = None
+                    if self.on_error is not None and not evt.is_set():
+                        self.on_error(exc)
+                    evt.set()
+                    break
 
     def start(self) -> None:
         if self.is_running():

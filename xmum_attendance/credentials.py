@@ -24,6 +24,182 @@ _SESSION_CACHE_LOCK = threading.Lock()
 _KEYCHAIN_CACHE_LOCK = threading.RLock()
 _KEYCHAIN_MEM_CACHE: Dict[Tuple[str, str], Tuple[str, str]] = {}
 _KEYCHAIN_ANY_CACHE: Dict[str, Tuple[str, str]] = {}
+_SEC_FRAMEWORK_CTX: Optional[Dict[str, Any]] = None
+_SEC_FRAMEWORK_LOCK = threading.Lock()
+_ERR_SEC_SUCCESS = 0
+
+
+def _get_macos_security_ctx() -> Optional[Dict[str, Any]]:
+    """Lazily load macOS Security.framework + CoreFoundation ctypes bindings for ~2ms native Keychain access."""
+    global _SEC_FRAMEWORK_CTX
+    if sys.platform != "darwin":
+        return None
+    if _SEC_FRAMEWORK_CTX is not None:
+        return _SEC_FRAMEWORK_CTX
+    with _SEC_FRAMEWORK_LOCK:
+        if _SEC_FRAMEWORK_CTX is not None:
+            return _SEC_FRAMEWORK_CTX
+        try:
+            cf = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+            sec = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/Security.framework/Security")
+
+            cf_str = cf.CFStringCreateWithCString
+            cf_str.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+            cf_str.restype = ctypes.c_void_p
+
+            cf_data_create = cf.CFDataCreate
+            cf_data_create.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long]
+            cf_data_create.restype = ctypes.c_void_p
+
+            cf_data_len = cf.CFDataGetLength
+            cf_data_len.argtypes = [ctypes.c_void_p]
+            cf_data_len.restype = ctypes.c_long
+
+            cf_data_ptr = cf.CFDataGetBytePtr
+            cf_data_ptr.argtypes = [ctypes.c_void_p]
+            cf_data_ptr.restype = ctypes.POINTER(ctypes.c_ubyte)
+
+            cf_dict_new = cf.CFDictionaryCreateMutable
+            cf_dict_new.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
+            cf_dict_new.restype = ctypes.c_void_p
+
+            cf_dict_set = cf.CFDictionarySetValue
+            cf_dict_set.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+
+            cf_release = cf.CFRelease
+            cf_release.argtypes = [ctypes.c_void_p]
+
+            sec_copy = sec.SecItemCopyMatching
+            sec_copy.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+            sec_copy.restype = ctypes.c_int32
+
+            sec_add = sec.SecItemAdd
+            sec_add.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+            sec_add.restype = ctypes.c_int32
+
+            sec_del = sec.SecItemDelete
+            sec_del.argtypes = [ctypes.c_void_p]
+            sec_del.restype = ctypes.c_int32
+
+            def _sym(lib: Any, name: str) -> Any:
+                return ctypes.c_void_p.in_dll(lib, name).value
+
+            _SEC_FRAMEWORK_CTX = {
+                "cf_str": cf_str,
+                "cf_data_create": cf_data_create,
+                "cf_data_len": cf_data_len,
+                "cf_data_ptr": cf_data_ptr,
+                "cf_dict_new": cf_dict_new,
+                "cf_dict_set": cf_dict_set,
+                "cf_release": cf_release,
+                "sec_copy": sec_copy,
+                "sec_add": sec_add,
+                "sec_del": sec_del,
+                "key_cbs": ctypes.c_void_p.in_dll(cf, "kCFTypeDictionaryKeyCallBacks"),
+                "val_cbs": ctypes.c_void_p.in_dll(cf, "kCFTypeDictionaryValueCallBacks"),
+                "kCFBooleanTrue": _sym(cf, "kCFBooleanTrue"),
+                "kSecClass": _sym(sec, "kSecClass"),
+                "kSecClassGenericPassword": _sym(sec, "kSecClassGenericPassword"),
+                "kSecAttrService": _sym(sec, "kSecAttrService"),
+                "kSecAttrAccount": _sym(sec, "kSecAttrAccount"),
+                "kSecValueData": _sym(sec, "kSecValueData"),
+                "kSecReturnData": _sym(sec, "kSecReturnData"),
+                "kSecMatchLimit": _sym(sec, "kSecMatchLimit"),
+                "kSecMatchLimitOne": _sym(sec, "kSecMatchLimitOne"),
+                "kSecUseAuthenticationUI": _sym(sec, "kSecUseAuthenticationUI"),
+                "kSecUseAuthenticationUIFail": _sym(sec, "kSecUseAuthenticationUIFail"),
+            }
+            return _SEC_FRAMEWORK_CTX
+        except Exception:
+            return None
+
+
+def _keychain_native_load(service: str, account: str) -> Optional[str]:
+    """Silent non-interactive Keychain lookup via SecItemCopyMatching (~2ms, never shows ACL prompt)."""
+    ctx = _get_macos_security_ctx()
+    if ctx is None or not service or not account:
+        return None
+    refs: list[Any] = []
+    out = ctypes.c_void_p(0)
+    try:
+        q = ctx["cf_dict_new"](None, 0, ctypes.byref(ctx["key_cbs"]), ctypes.byref(ctx["val_cbs"]))
+        if not q:
+            return None
+        refs.append(q)
+        svc_cf = ctx["cf_str"](None, service.encode("utf-8"), 0x08000100)
+        acct_cf = ctx["cf_str"](None, account.encode("utf-8"), 0x08000100)
+        if not svc_cf or not acct_cf:
+            return None
+        refs.extend([svc_cf, acct_cf])
+        ctx["cf_dict_set"](q, ctx["kSecClass"], ctx["kSecClassGenericPassword"])
+        ctx["cf_dict_set"](q, ctx["kSecAttrService"], svc_cf)
+        ctx["cf_dict_set"](q, ctx["kSecAttrAccount"], acct_cf)
+        ctx["cf_dict_set"](q, ctx["kSecReturnData"], ctx["kCFBooleanTrue"])
+        ctx["cf_dict_set"](q, ctx["kSecMatchLimit"], ctx["kSecMatchLimitOne"])
+        ctx["cf_dict_set"](q, ctx["kSecUseAuthenticationUI"], ctx["kSecUseAuthenticationUIFail"])
+        st = int(ctx["sec_copy"](q, ctypes.byref(out)))
+        if st != _ERR_SEC_SUCCESS or not out.value:
+            return None
+        refs.append(out.value)
+        n = int(ctx["cf_data_len"](out.value))
+        if n <= 0:
+            return None
+        ptr = ctx["cf_data_ptr"](out.value)
+        raw = bytes(ptr[:n]).decode("utf-8", errors="strict")
+        return _decode_keychain_secret(raw)
+    except Exception:
+        return None
+    finally:
+        for ref in reversed(refs):
+            try:
+                ctx["cf_release"](ref)
+            except Exception:
+                pass
+
+
+def _keychain_native_save(service: str, account: str, password: str) -> bool:
+    """Save generic password via Security.framework SecItemAdd so signed Attendance.app owns the ACL."""
+    ctx = _get_macos_security_ctx()
+    if ctx is None or not service or not account or not password:
+        return False
+    refs: list[Any] = []
+    try:
+        svc_cf = ctx["cf_str"](None, service.encode("utf-8"), 0x08000100)
+        acct_cf = ctx["cf_str"](None, account.encode("utf-8"), 0x08000100)
+        encoded = _encode_keychain_secret(password).encode("utf-8")
+        val_cf = ctx["cf_data_create"](None, encoded, len(encoded))
+        if not svc_cf or not acct_cf or not val_cf:
+            return False
+        refs.extend([svc_cf, acct_cf, val_cf])
+
+        dq = ctx["cf_dict_new"](None, 0, ctypes.byref(ctx["key_cbs"]), ctypes.byref(ctx["val_cbs"]))
+        if dq:
+            refs.append(dq)
+            ctx["cf_dict_set"](dq, ctx["kSecClass"], ctx["kSecClassGenericPassword"])
+            ctx["cf_dict_set"](dq, ctx["kSecAttrService"], svc_cf)
+            ctx["cf_dict_set"](dq, ctx["kSecAttrAccount"], acct_cf)
+            ctx["sec_del"](dq)
+
+        aq = ctx["cf_dict_new"](None, 0, ctypes.byref(ctx["key_cbs"]), ctypes.byref(ctx["val_cbs"]))
+        if not aq:
+            return False
+        refs.append(aq)
+        ctx["cf_dict_set"](aq, ctx["kSecClass"], ctx["kSecClassGenericPassword"])
+        ctx["cf_dict_set"](aq, ctx["kSecAttrService"], svc_cf)
+        ctx["cf_dict_set"](aq, ctx["kSecAttrAccount"], acct_cf)
+        ctx["cf_dict_set"](aq, ctx["kSecValueData"], val_cf)
+        st = int(ctx["sec_add"](aq, None))
+        if st != _ERR_SEC_SUCCESS:
+            return False
+        return _keychain_native_load(service, account) == password
+    except Exception:
+        return False
+    finally:
+        for ref in reversed(refs):
+            try:
+                ctx["cf_release"](ref)
+            except Exception:
+                pass
 
 
 def clear_keychain_mem_cache() -> None:
@@ -207,6 +383,12 @@ def _keychain_save(
     runner = run_fn or _default_security_run
     use_mem = run_fn is None or run_fn is _default_security_run
     clean_u = str(username or "").strip().upper()
+    if sys.platform == "darwin" and run_fn is None and getattr(sys, "frozen", False):
+        if _keychain_native_save(service, clean_u, password):
+            with _KEYCHAIN_CACHE_LOCK:
+                _KEYCHAIN_MEM_CACHE[(service, clean_u)] = (clean_u, password)
+                _KEYCHAIN_ANY_CACHE[service] = (clean_u, password)
+            return True
     _keychain_delete(service=service, account=clean_u, run_fn=runner)
     encoded = _encode_keychain_secret(password)
     hex_secret = encoded.encode("utf-8").hex()
@@ -255,6 +437,14 @@ def _keychain_load(
         raw_acct = m.group(1).strip()
         lookup_acct = raw_acct
     clean_acct = raw_acct.upper()
+    if sys.platform == "darwin" and run_fn is None and lookup_acct:
+        native_pw = _keychain_native_load(service, lookup_acct)
+        if native_pw:
+            if use_mem:
+                with _KEYCHAIN_CACHE_LOCK:
+                    _KEYCHAIN_MEM_CACHE[(service, clean_acct)] = (clean_acct, native_pw)
+                    _KEYCHAIN_ANY_CACHE.setdefault(service, (clean_acct, native_pw))
+            return clean_acct, native_pw
     rc_pw, pw_out, _ = runner(["find-generic-password", "-s", service, "-a", lookup_acct, "-w"], None)
     if rc_pw != 0:
         return "", ""
@@ -982,6 +1172,7 @@ def clear_schedule_cache(
 
 _PORTAL_SESSION_TTL_SEC = 4 * 3600
 _SEMESTER_CACHE_TTL_SEC = 14 * 24 * 3600
+_OPEN_CLASS_CACHE_TTL_SEC = 180.0
 
 
 def default_session_cache_path(platform: Optional[str] = None) -> Path:
@@ -1040,8 +1231,9 @@ def load_portal_session(
     cache_path: Optional[Path] = None,
     platform: Optional[str] = None,
     now_ts: Optional[float] = None,
+    today_iso: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Load persisted Academic Portal session token/cookies and cached semester ID for fast cold launches."""
+    """Load persisted Academic Portal session token/cookies, semester ID, and optional fresh (<3m) open class."""
     user = str(username or "").strip().upper()
     if not user:
         return None
@@ -1057,10 +1249,10 @@ def load_portal_session(
     saved_at = float(entry.get("savedAt") or 0.0)
     sem_saved_at = float(entry.get("semesterSavedAt") or saved_at or 0.0)
     sem_id = str(entry.get("semesterId") or "").strip()
-    sem_valid = bool(sem_id) and sem_saved_at > 0 and (ref_now - sem_saved_at) <= _SEMESTER_CACHE_TTL_SEC
+    sem_valid = bool(sem_id) and sem_saved_at > 0 and 0.0 <= (ref_now - sem_saved_at) <= _SEMESTER_CACHE_TTL_SEC
 
     auth_token = str(entry.get("authToken") or "").strip()
-    sess_valid = bool(auth_token) and saved_at > 0 and (ref_now - saved_at) <= _PORTAL_SESSION_TTL_SEC
+    sess_valid = bool(auth_token) and saved_at > 0 and 0.0 <= (ref_now - saved_at) <= _PORTAL_SESSION_TTL_SEC
 
     if not sess_valid and not sem_valid:
         return None
@@ -1075,6 +1267,18 @@ def load_portal_session(
         out["cookies"] = list(entry.get("cookies") or []) if isinstance(entry.get("cookies"), list) else []
         out["extra_headers"] = dict(entry.get("extraHeaders") or {}) if isinstance(entry.get("extraHeaders"), dict) else {}
         out["saved_at"] = saved_at
+        raw_open = entry.get("openClass")
+        open_saved_at = float(entry.get("openClassSavedAt") or 0.0)
+        if (
+            isinstance(raw_open, dict)
+            and raw_open.get("settingId")
+            and open_saved_at > 0.0
+            and 0.0 <= (ref_now - open_saved_at) <= _OPEN_CLASS_CACHE_TTL_SEC
+        ):
+            open_date = str(raw_open.get("arrangeDate") or raw_open.get("dateIso") or "").strip()[:10]
+            if not today_iso or not open_date or open_date == str(today_iso).strip()[:10]:
+                out["open_class"] = dict(raw_open)
+                out["open_class_saved_at"] = open_saved_at
     return out
 
 
@@ -1083,17 +1287,19 @@ def save_portal_session(
     payload: Dict[str, Any],
     *,
     semester_id: str = "",
+    open_class: Optional[Dict[str, Any]] = None,
+    clear_open_class: bool = False,
     cache_path: Optional[Path] = None,
     platform: Optional[str] = None,
     now_ts: Optional[float] = None,
 ) -> Optional[Path]:
-    """Persist encrypted/0600 Academic Portal session token, cookies, and semester ID locally."""
+    """Persist encrypted/0600 Academic Portal session token, cookies, semester ID, and optional open class slot."""
     user = str(username or "").strip().upper()
     if not user or not isinstance(payload, dict):
         return None
     auth_token = str(payload.get("auth_token") or payload.get("authToken") or "").strip()
     sem_clean = str(semester_id or payload.get("semester_id") or payload.get("semesterId") or "").strip()
-    if not auth_token and not sem_clean:
+    if not auth_token and not sem_clean and open_class is None and not clear_open_class:
         return None
 
     plat = platform or sys.platform
@@ -1114,11 +1320,56 @@ def save_portal_session(
         if sem_clean:
             entry["semesterId"] = sem_clean
             entry["semesterSavedAt"] = ref_now
+        if clear_open_class:
+            entry.pop("openClass", None)
+            entry.pop("openClassSavedAt", None)
+        elif isinstance(open_class, dict) and str(open_class.get("settingId") or "").strip():
+            entry["openClass"] = {
+                "settingId": str(open_class.get("settingId") or "").strip(),
+                "courseCode": str(open_class.get("courseCode") or "").strip(),
+                "courseName": str(open_class.get("courseName") or "").strip(),
+                "roomName": str(open_class.get("roomName") or "").strip(),
+                "roomNumber": str(open_class.get("roomNumber") or open_class.get("roomIdRanges") or "").strip(),
+                "arrangeDate": str(open_class.get("arrangeDate") or open_class.get("dateIso") or "").strip()[:10],
+                "startClassTime": str(open_class.get("startClassTime") or open_class.get("startTime") or "").strip()[:5],
+                "endClassTime": str(open_class.get("endClassTime") or open_class.get("endTime") or "").strip()[:5],
+                "attendanceStatus": "0",
+                "signInStatus": "0",
+            }
+            entry["openClassSavedAt"] = ref_now
         accounts[user] = entry
         try:
             return _write_session_store(target, accounts, plat)
         except Exception:
             return None
+
+
+def clear_cached_open_class(
+    username: str,
+    *,
+    cache_path: Optional[Path] = None,
+    platform: Optional[str] = None,
+) -> None:
+    """Clear only the short-TTL cached open class slot while preserving the warm portal session."""
+    user = str(username or "").strip().upper()
+    if not user:
+        return
+    plat = platform or sys.platform
+    target = cache_path or default_session_cache_path(platform=plat)
+    with _SESSION_CACHE_LOCK:
+        if not target.is_file():
+            return
+        accounts = _read_session_store(target, plat)
+        entry = accounts.get(user)
+        if isinstance(entry, dict) and ("openClass" in entry or "openClassSavedAt" in entry):
+            entry = dict(entry)
+            entry.pop("openClass", None)
+            entry.pop("openClassSavedAt", None)
+            accounts[user] = entry
+            try:
+                _write_session_store(target, accounts, plat)
+            except Exception:
+                pass
 
 
 def clear_portal_session(

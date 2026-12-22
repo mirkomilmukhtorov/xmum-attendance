@@ -1064,12 +1064,25 @@ class MainActivity : AppCompatActivity() {
             val (user, pass) = creds
             var useSess = sessSnapshot
             var useSem = semSnapshot
+            var diskOpenClass: ClassSession? = null
             if (useSess == null || useSem.isNullOrBlank()) {
-                val cached = credStore.loadSessionCache(user)
+                val cached = credStore.loadSessionCache(user, todayIso = todayIsoNow)
                 if (cached != null) {
                     if (useSess == null && cached.session != null) useSess = cached.session
                     if (useSem.isNullOrBlank() && cached.semesterId.isNotBlank()) useSem = cached.semesterId
+                    if (sessSnapshot == null && cached.openClass != null) diskOpenClass = cached.openClass
                 }
+            }
+            val speculativeClasses = if (
+                freshPrefetched == null &&
+                targetSettingId == null &&
+                pinCode.isEmpty() &&
+                useSess != null &&
+                diskOpenClass != null
+            ) {
+                listOf(diskOpenClass)
+            } else {
+                null
             }
             val wifi = RoomApManager.readCurrentWifiInfo(this)
             try {
@@ -1081,8 +1094,9 @@ class MainActivity : AppCompatActivity() {
                     existingSession = useSess,
                     existingSemester = useSem,
                     targetSettingId = targetSettingId,
-                    prefetchedClasses = freshPrefetched,
-                    verify = false
+                    prefetchedClasses = freshPrefetched ?: speculativeClasses,
+                    verify = false,
+                    speculativePrefetch = (freshPrefetched == null && speculativeClasses != null)
                 )
                 if (reqId != activeReqId || epoch != sessionEpoch) return@runBg
 
@@ -1093,9 +1107,21 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (reqId != activeReqId || epoch != sessionEpoch) return@runBg
 
-                // Persist encrypted session + report verified AP off the critical UI path
+                // Persist encrypted session + 3-min openClass cache + report verified AP off the critical UI path
+                val cacheOpenCls = if (outcome.status == "failed" && !outcome.primaryClass?.settingId.isNullOrBlank()) {
+                    outcome.primaryClass
+                } else {
+                    null
+                }
+                val clearOpen = outcome.status == "signed_in" || outcome.status == "already_signed_in" || outcome.status == "none_open"
                 runBg {
-                    credStore.saveSessionCache(user, outcome.session, outcome.semesterId)
+                    credStore.saveSessionCache(
+                        username = user,
+                        session = outcome.session,
+                        semesterId = outcome.semesterId,
+                        openClass = cacheOpenCls,
+                        clearOpenClass = clearOpen
+                    )
                     if ((outcome.status == "signed_in" || outcome.status == "already_signed_in") && roomName.isNotEmpty()) {
                         RoomApManager.reportVerifiedRoomAp(roomName, wifi, apCacheFile)
                     }

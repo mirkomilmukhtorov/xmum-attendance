@@ -1062,24 +1062,46 @@ def run_cli(args: argparse.Namespace) -> int:
             daemon=True,
         ).start()
 
-    def _load_cached_session_for(user: str) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+    def _load_cached_session_for(user: str) -> tuple[Optional[Dict[str, Any]], Optional[str], Optional[Dict[str, Any]]]:
         try:
-            cached = load_portal_session(user)
+            today_iso_now = get_kl_now()[0]
+            cached = load_portal_session(user, today_iso=today_iso_now)
             if isinstance(cached, dict):
                 sem_c = str(cached.get("semester_id") or "").strip() or None
                 sess_c = restore_portal_session(cached, prewarm=True) if cached.get("session_valid") else None
-                return sess_c, sem_c
+                open_c = cached.get("open_class") if (sess_c is not None and isinstance(cached.get("open_class"), dict)) else None
+                if open_c is not None and not is_open_for_student(open_c, today_iso=today_iso_now):
+                    open_c = None
+                return sess_c, sem_c, open_c
         except Exception:
             pass
-        return None, None
+        return None, None, None
 
-    def _save_cached_session_for(user: str, sess_obj: Optional[Dict[str, Any]], sem_val: Optional[str]) -> None:
+    def _save_cached_session_for(
+        user: str,
+        sess_obj: Optional[Dict[str, Any]],
+        sem_val: Optional[str],
+        *,
+        classes: Optional[List[Dict[str, Any]]] = None,
+        clear_open: bool = False,
+    ) -> None:
         if not isinstance(sess_obj, dict) or not isinstance(sess_obj.get("transport"), HttpTransport):
             return
         try:
             ser = serialize_portal_session(sess_obj, semester_id=str(sem_val or ""))
             if ser:
-                save_portal_session(user, ser, semester_id=str(sem_val or ""))
+                open_cls = None
+                if not clear_open and classes:
+                    open_list = select_open_classes(classes)
+                    if open_list:
+                        open_cls = dict(open_list[0])
+                save_portal_session(
+                    user,
+                    ser,
+                    semester_id=str(sem_val or ""),
+                    open_class=open_cls,
+                    clear_open_class=clear_open,
+                )
         except Exception:
             pass
 
@@ -1089,7 +1111,7 @@ def run_cli(args: argparse.Namespace) -> int:
             return 0
         _safe_print(f"Background runner for {username}: signs in during class windows, then exits until the next one.")
         prefs_w = load_prefs()
-        init_sess, init_sem = _load_cached_session_for(username)
+        init_sess, init_sem, _ = _load_cached_session_for(username)
 
         def _bg_checkin(
             u: str,
@@ -1143,7 +1165,19 @@ def run_cli(args: argparse.Namespace) -> int:
     prefs = load_prefs()
     do_refresh = (not args.no_wifi_refresh) and bool(prefs.get("refresh_wifi", True))
     sync_on = not args.no_ap_sync
-    cli_sess, cli_sem = _load_cached_session_for(username)
+    cli_sess, cli_sem, cli_open = _load_cached_session_for(username)
+    cli_prefetched = (
+        {
+            "status": "status_only",
+            "date_iso": get_kl_now()[0],
+            "semester_id": cli_sem,
+            "classes": [dict(cli_open)],
+            "session": cli_sess,
+            "speculative": True,
+        }
+        if (not status_mode and cli_sess is not None and cli_sem and isinstance(cli_open, dict))
+        else None
+    )
 
     if not args.no_wifi_switch and not status_mode:
         _safe_print("Checking campus Wi-Fi...")
@@ -1162,6 +1196,7 @@ def run_cli(args: argparse.Namespace) -> int:
             session=cli_sess,
             semester_id=cli_sem,
             date_iso=target_date,
+            prefetched=cli_prefetched,
             fast_verify=True,
             on_status=lambda m: _safe_print(m),
             on_detail=lambda m: _safe_print(m),
@@ -1176,7 +1211,14 @@ def run_cli(args: argparse.Namespace) -> int:
         return 1
 
     if isinstance(outcome, dict) and outcome.get("session") is not None:
-        _save_cached_session_for(username, outcome.get("session"), outcome.get("semester_id"))
+        st_out = str(outcome.get("status") or "")
+        _save_cached_session_for(
+            username,
+            outcome.get("session"),
+            outcome.get("semester_id"),
+            classes=outcome.get("classes"),
+            clear_open=(st_out in ("signed_in", "already_signed_in", "none_open")),
+        )
 
     if wifi.get("switched") and not wifi.get("on_campus"):
         _safe_print(f"Switched to {wifi.get('ssid')}, waiting for campus network...")

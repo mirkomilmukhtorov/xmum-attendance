@@ -36,7 +36,8 @@ jobs:
           python-version: "3.11"
       - name: Install PyInstaller, certifi & pywebview
         run: python -m pip install --upgrade pip pyinstaller certifi pywebview
-      - name: Build Windows 10/11 EXE
+      - name: Build Windows 10/11 EXE & Fast-Launch Bundle
+        shell: pwsh
         run: |
           pyinstaller --noconfirm --clean --onefile --windowed `
             --name "XMUM-Attendance-Windows" `
@@ -49,6 +50,22 @@ jobs:
             --add-data "xmum_attendance/ui_assets;xmum_attendance/ui_assets" `
             --collect-data certifi `
             app_entry.py
+
+          pyinstaller --noconfirm --clean --onedir --windowed `
+            --distpath "dist-onedir" `
+            --workpath "build-onedir" `
+            --name "XMUM-Attendance-Windows" `
+            --icon "assets/icon.ico" `
+            --add-data "assets/icon.png;assets" `
+            --add-data "assets/icon-52.png;assets" `
+            --add-data "assets/icon-64.png;assets" `
+            --add-data "assets/icon-180.png;assets" `
+            --add-data "assets/icon.ico;assets" `
+            --add-data "xmum_attendance/ui_assets;xmum_attendance/ui_assets" `
+            --collect-data certifi `
+            app_entry.py
+
+          Compress-Archive -Path "dist-onedir/XMUM-Attendance-Windows" -DestinationPath "dist/XMUM-Attendance-Windows.zip" -Force
       - name: Check optional SignPath Foundation config
         id: signpath-check
         shell: pwsh
@@ -91,6 +108,11 @@ jobs:
         with:
           name: XMUM-Attendance-Windows
           path: dist/XMUM-Attendance-Windows.exe
+      - name: Upload Windows fast-launch ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: XMUM-Attendance-Windows-Zip
+          path: dist/XMUM-Attendance-Windows.zip
 
   build-macos:
     needs: test
@@ -253,6 +275,7 @@ jobs:
           generate_release_notes: true
           files: |
             release-assets/XMUM-Attendance-Windows/XMUM-Attendance-Windows.exe
+            release-assets/XMUM-Attendance-Windows-Zip/XMUM-Attendance-Windows.zip
             release-assets/XMUM-Attendance-macOS/XMUM-Attendance-macOS.dmg
             release-assets/XMUM-Attendance-Android/XMUM-Attendance-Android.apk
             mobile/ios/XMUM-Attendance-Scriptable.js

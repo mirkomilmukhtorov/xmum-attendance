@@ -31,6 +31,11 @@
       "permanent": false
     },
     {
+      "source": "/dl/XMUM-Attendance-Windows.zip",
+      "destination": "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest/download/XMUM-Attendance-Windows.zip",
+      "permanent": false
+    },
+    {
       "source": "/dl/XMUM-Attendance-macOS.dmg",
       "destination": "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/latest/download/XMUM-Attendance-macOS.dmg",
       "permanent": false

@@ -1903,7 +1903,7 @@
           </svg>
           <span>Phone</span>
         </button>
-        <span id="version-label">v1.9.24</span>
+        <span id="version-label">v1.9.25</span>
       </nav>
     </div>
     <div class="scroll-progress" id="scroll-progress" aria-hidden="true"></div>
@@ -1984,14 +1984,14 @@
             </div>
 
             <div class="action-group" data-actions="windows">
-              <a class="apple-pill apple-pill--icon" href="https://xmum-att.vercel.app/dl/XMUM-Attendance-Windows.exe" data-dl-hint="windows">
+              <a class="apple-pill apple-pill--icon" href="https://xmum-att.vercel.app/dl/XMUM-Attendance-Windows.zip" data-dl-hint="windows">
                 <svg class="btn-dl-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.25v7.75"/><path d="M4.75 7.25 8 10.5l3.25-3.25"/><path d="M2.75 13h10.5"/></svg>
-                <span>Download for Windows</span>
+                <span>Download for Windows (Fast ZIP)</span>
               </a>
-              <button class="apple-link" type="button" data-open-sheet="windows">
-                <span>First-run notes</span>
+              <a class="apple-link" href="https://xmum-att.vercel.app/dl/XMUM-Attendance-Windows.exe" data-dl-hint="windows">
+                <span>Single-file EXE</span>
                 <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
-              </button>
+              </a>
             </div>
           </div>
 
@@ -2287,7 +2287,7 @@
         },
         windows: {
           title: "Next step on Windows",
-          html: "When SmartScreen appears on first open, click <strong>More info → Run anyway</strong> (only needed once). Future updates install automatically."
+          html: "Extract the ZIP and open <strong>XMUM-Attendance-Windows.exe</strong> for instant launch (no single-file unpacking). When SmartScreen appears once, click <strong>More info → Run anyway</strong>. Future updates install automatically."
         },
         android: {
           title: "Next step on Android",
@@ -2563,9 +2563,9 @@
             '<div class="sheet-cmd"><code>curl -fsSL https://xmum-att.vercel.app/termux.sh | bash</code><button class="sheet-copy" type="button" data-copy="curl -fsSL https://xmum-att.vercel.app/termux.sh | bash">Copy</button></div>'
         },
         windows: {
-          title: "Windows SmartScreen",
+          title: "Windows SmartScreen & Fast Launch",
           html:
-            '<div>On first launch, click <strong>More info → Run anyway</strong>. Future updates install in place inside the app.</div>'
+            '<div>Use the <strong>Fast ZIP</strong> bundle for instant launch without PyInstaller one-file extraction, or grab the single-file <strong>EXE</strong>. On first launch, click <strong>More info → Run anyway</strong>. Future updates install in place inside the app.</div>'
         },
         qr: {
           title: "Open on your phone",
@@ -2585,6 +2585,7 @@
       };
 
       // Swap this URL with an iCloud Share link (https://www.icloud.com/shortcuts/...) anytime for 1-tap open from Telegram
+      var IOS_SETUP_SHORTCUT_URL = "https://xmum-att.vercel.app/dl/Install%20XMUM%20Attendance.shortcut";
       var IOS_SHORTCUT_URL = "https://xmum-att.vercel.app/dl/XMUM%20Attendance.shortcut";
 
       var iosSteps = [
@@ -2598,11 +2599,11 @@
         },
         {
           id: "shortcut",
-          title: "2. Add Shortcut",
-          sub: "Installs everything, saves login in Keychain, and auto-updates",
+          title: "2. Install & Add Shortcut",
+          sub: "Downloads script, saves login in Keychain, and opens the fast 1-tap Shortcut",
           action: "Add",
-          href: IOS_SHORTCUT_URL,
-          external: /^https:\/\/(www\.)?icloud\.com\//i.test(IOS_SHORTCUT_URL)
+          href: IOS_SETUP_SHORTCUT_URL,
+          external: /^https:\/\/(www\.)?icloud\.com\//i.test(IOS_SETUP_SHORTCUT_URL)
         }
       ];
 
@@ -2672,6 +2673,7 @@
             '<strong>Optional · Add to Home Screen:</strong> In Apple Shortcuts, tap <strong>⋯</strong> on <em>XMUM Attendance</em> → <strong>Share</strong> → <strong>Add to Home Screen</strong> (or add a Home / Lock Screen Shortcuts widget).' +
           '</div>' +
           '<div class="sheet-subfoot">' +
+            '<a href="' + IOS_SHORTCUT_URL + '">Fast check-in Shortcut ›</a>' +
             '<a href="https://xmum-att.vercel.app/run">Safari Home Screen launcher ›</a>' +
             '<a href="https://xmum-att.vercel.app/dl/XMUM%20Attendance.mobileconfig">Icon profile ›</a>' +
             (done.length > 0 ? '<button type="button" class="sheet-copy" id="ios-reset-steps">Reset</button>' : '') +

@@ -504,8 +504,8 @@ class AttendanceEngineTest {
 
     @Test
     fun wave6BuildConfigVersionAndUnpaddedBssidAndManifestHardening() {
-        assertEquals("1.9.24", BuildConfig.VERSION_NAME)
-        assertEquals(10924, BuildConfig.VERSION_CODE)
+        assertEquals("1.9.25", BuildConfig.VERSION_NAME)
+        assertEquals(10925, BuildConfig.VERSION_CODE)
         assertEquals("bc:62:0e:09:fe:41", RoomApManager.normalizeBssid("bc:62:e:9:fe:41"))
         assertEquals("00:0a:0b:0c:0d:0e", RoomApManager.normalizeBssid("0:a:b:c:d:e"))
         assertEquals("", RoomApManager.normalizeBssid("00:00:00:00:00:00"))
@@ -548,5 +548,67 @@ class AttendanceEngineTest {
         assertTrue(AttendanceClient.isSessionExpiredError(PortalError("Academic session expired (HTTP 401)")))
         assertTrue(AttendanceClient.isSessionExpiredError(PortalError("Academic API HTTP 302 on /query")))
         assertFalse(AttendanceClient.isSessionExpiredError(PortalError("Network error: connect timed out")))
+    }
+
+    @Test
+    fun round2OpenClassThreeMinuteCacheTtlAndDateGuard() {
+        val baseMs = 1_770_000_000_000L
+        val cookies = java.util.concurrent.ConcurrentHashMap<String, String>()
+        cookies["JSESSIONID"] = "sid-oc-1"
+        val sess = PortalSession(
+            authToken = "bearer-oc-1",
+            cookies = cookies,
+            extraHeaders = mapOf("loginuserid" to "u123")
+        )
+        val openCls = ClassSession(
+            arrangeDate = "2026-12-22",
+            courseCode = "SWE301",
+            courseName = "Fast Systems",
+            roomName = "A2#G11",
+            roomNumber = "211",
+            startClassTime = "10:00",
+            endClassTime = "12:00",
+            settingId = "s_open_1",
+            attendanceStatus = "0",
+            signInStatus = "0"
+        )
+        val raw = AttendanceClient.serializeSessionCache(
+            session = sess,
+            semesterId = "2026/09",
+            nowMs = baseMs,
+            openClass = openCls
+        )
+        assertNotNull(raw)
+
+        // Fresh (<3 min) and same date: restores openClass
+        val fresh = AttendanceClient.deserializeSessionCache(
+            raw,
+            nowMs = baseMs + 90_000L,
+            todayIso = "2026-12-22"
+        )
+        assertNotNull(fresh)
+        assertNotNull(fresh!!.openClass)
+        assertEquals("s_open_1", fresh.openClass!!.settingId)
+        assertEquals("A2#G11", fresh.openClass!!.roomName)
+
+        // Wrong date: drops openClass while keeping 4h session
+        val wrongDate = AttendanceClient.deserializeSessionCache(
+            raw,
+            nowMs = baseMs + 90_000L,
+            todayIso = "2026-12-23"
+        )
+        assertNotNull(wrongDate)
+        assertNotNull(wrongDate!!.session)
+        assertNull(wrongDate.openClass)
+
+        // Expired (>3 min, <4h): drops openClass while keeping 4h session
+        val expiredOpen = AttendanceClient.deserializeSessionCache(
+            raw,
+            nowMs = baseMs + 200_000L,
+            todayIso = "2026-12-22"
+        )
+        assertNotNull(expiredOpen)
+        assertNotNull(expiredOpen!!.session)
+        assertNull(expiredOpen.openClass)
     }
 }

@@ -26,7 +26,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-APP_VERSION = "1.9.24"
+APP_VERSION = "1.9.25"
 REPO_SLUG = "mirkomilmukhtorov/xmum-attendance"
 RELEASES_API_URL = f"https://api.github.com/repos/{REPO_SLUG}/releases/latest"
 AP_REGISTRY_URL = "https://xmum-ap.149-118-48-80.sslip.io"
@@ -35,6 +35,7 @@ AP_CACHE_PATH = Path.home() / ".xmum-attendance-room-aps.json"
 SESSION_CACHE_PATH = Path.home() / ".xmum-attendance-session.json"
 SESSION_CACHE_TTL_SEC = 4 * 3600.0
 SEMESTER_CACHE_TTL_SEC = 14 * 86400.0
+OPEN_CLASS_CACHE_TTL_SEC = 180.0
 MIN_REPORT_SIGNAL_PCT = 55
 UPDATE_CHECK_INTERVAL_SEC = 86400.0
 ALLOWED_UPDATE_HOSTS = {
@@ -196,13 +197,27 @@ def _enable_tcp_nodelay(conn: Any) -> None:
             pass
 
 
+_SSL_CTX_LOCK = threading.Lock()
+_SHARED_SSL_CTX: Optional[ssl.SSLContext] = None
+
+
+def _get_ssl_ctx() -> ssl.SSLContext:
+    global _SHARED_SSL_CTX
+    if _SHARED_SSL_CTX is not None:
+        return _SHARED_SSL_CTX
+    with _SSL_CTX_LOCK:
+        if _SHARED_SSL_CTX is None:
+            _SHARED_SSL_CTX = ssl.create_default_context()
+        return _SHARED_SSL_CTX
+
+
 class _KeepAliveTransport:
     """Stdlib HTTP/1.1 keep-alive transport with CookieJar, gzip, TCP_NODELAY, and TLS pre-warming."""
 
     def __init__(self, timeout: float = 15.0):
         self.timeout = timeout
         self.cookie_jar = http.cookiejar.CookieJar()
-        self.ctx = ssl.create_default_context()
+        self.ctx = _get_ssl_ctx()
         self._pool_lock = threading.Lock()
         self._cookie_lock = threading.Lock()
         self._pool: Dict[Tuple[str, str, int], List[http.client.HTTPConnection]] = {}
@@ -450,6 +465,7 @@ def load_session_cache(
     *,
     cache_path: Path = SESSION_CACHE_PATH,
     now_ts: Optional[float] = None,
+    today_iso: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     user = str(username or "").strip().upper()
     if not user:
@@ -476,6 +492,17 @@ def load_session_cache(
         out["auth_token"] = token
         out["cookies"] = list(entry.get("cookies") or []) if isinstance(entry.get("cookies"), list) else []
         out["extra_headers"] = dict(entry.get("extraHeaders") or {}) if isinstance(entry.get("extraHeaders"), dict) else {}
+        raw_open = entry.get("openClass")
+        open_saved_at = float(entry.get("openClassSavedAt") or 0.0)
+        if (
+            isinstance(raw_open, dict)
+            and raw_open.get("settingId")
+            and open_saved_at > 0.0
+            and 0.0 <= (ref_now - open_saved_at) <= OPEN_CLASS_CACHE_TTL_SEC
+        ):
+            open_date = str(raw_open.get("arrangeDate") or "").strip()[:10]
+            if not today_iso or not open_date or open_date == str(today_iso).strip()[:10]:
+                out["open_class"] = dict(raw_open)
     return out
 
 
@@ -486,13 +513,15 @@ def save_session_cache(
     cookies: Optional[List[Dict[str, Any]]] = None,
     extra_headers: Optional[Dict[str, str]] = None,
     semester_id: str = "",
+    open_class: Optional[Dict[str, Any]] = None,
+    clear_open_class: bool = False,
     cache_path: Path = SESSION_CACHE_PATH,
     now_ts: Optional[float] = None,
 ) -> None:
     user = str(username or "").strip().upper()
     tok = str(auth_token or "").strip()
     sem = str(semester_id or "").strip()
-    if not user or (not tok and not sem):
+    if not user or (not tok and not sem and open_class is None and not clear_open_class):
         return
     ref_now = int(now_ts if now_ts is not None else time.time())
     root = _load_json_file(cache_path)
@@ -506,6 +535,23 @@ def save_session_cache(
     if sem:
         entry["semesterId"] = sem
         entry["semesterSavedAt"] = ref_now
+    if clear_open_class:
+        entry.pop("openClass", None)
+        entry.pop("openClassSavedAt", None)
+    elif isinstance(open_class, dict) and str(open_class.get("settingId") or "").strip():
+        entry["openClass"] = {
+            "settingId": str(open_class.get("settingId") or "").strip(),
+            "courseCode": str(open_class.get("courseCode") or "").strip(),
+            "courseName": str(open_class.get("courseName") or "").strip(),
+            "roomName": str(open_class.get("roomName") or "").strip(),
+            "roomNumber": str(open_class.get("roomNumber") or open_class.get("roomIdRanges") or "").strip(),
+            "arrangeDate": str(open_class.get("arrangeDate") or "").strip()[:10],
+            "startClassTime": str(open_class.get("startClassTime") or open_class.get("startTime") or "").strip()[:5],
+            "endClassTime": str(open_class.get("endClassTime") or open_class.get("endTime") or "").strip()[:5],
+            "attendanceStatus": "0",
+            "signInStatus": "0",
+        }
+        entry["openClassSavedAt"] = ref_now
     accounts[user] = entry
     try:
         _save_json_file(cache_path, {"version": 1, "accounts": accounts})
@@ -1252,6 +1298,8 @@ def main() -> int:
         return dict(wifi_box["info"])
 
     transport = _KeepAliveTransport(timeout=15.0)
+    # Kick off acad.xmu.edu.my TLS handshake immediately while creds/session hydrate
+    transport.prewarm_async(ACAD_BASE)
 
     def _build_api_headers(auth_tok: str, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         hdrs = {
@@ -1353,11 +1401,12 @@ def main() -> int:
         date_iso = now_kl.strftime("%Y-%m-%d")
         inferred_sem = f"{now_kl.year}/09" if now_kl.month >= 9 else (f"{now_kl.year - 1}/09" if now_kl.month == 1 else (f"{now_kl.year}/02" if now_kl.month <= 3 else f"{now_kl.year}/04"))
 
-        cached_sess = load_session_cache(username)
+        cached_sess = load_session_cache(username, today_iso=date_iso)
         used_cached_sess = False
         token = ""
         extra_hdrs: Dict[str, str] = {}
         sem = ""
+        cached_open_cls: Optional[Dict[str, Any]] = None
 
         if isinstance(cached_sess, dict):
             if cached_sess.get("semester_id"):
@@ -1367,10 +1416,64 @@ def main() -> int:
                 extra_hdrs = dict(cached_sess.get("extra_headers") or {})
                 transport.import_cookies(list(cached_sess.get("cookies") or []))
                 used_cached_sess = True
+                oc_raw = cached_sess.get("open_class")
+                if isinstance(oc_raw, dict) and _is_open_for_student(oc_raw, today_iso=date_iso, now_hhmm=now_kl.strftime("%H:%M")):
+                    cached_open_cls = dict(oc_raw)
 
         if not token:
             token, extra_hdrs = _authenticate_cas()
         api_headers = _build_api_headers(token, extra_hdrs)
+
+        # Ultra-fast 1-POST cold path: if a fresh (<3m) open settingId is cached with a warm session, submit first.
+        if used_cached_sess and sem and cached_open_cls is not None:
+            spec_body: Dict[str, Any] = {
+                "menuType": "4",
+                "settingId": str(cached_open_cls["settingId"]),
+                "roomNumber": str(cached_open_cls.get("roomNumber") or ""),
+                "studentId": username,
+                "attendanceStatus": "1",
+                "modifySource": "2",
+            }
+            if pin:
+                spec_body["quickResponse"] = pin
+            try:
+                s_st, s_raw = _acad_request(
+                    f"{ACAD_BASE}/mobile/api/jwxt-ktkq/mobile/attendanceStudent/updateStuAttendance?_t={int(time.time()*1000)}",
+                    method="POST",
+                    headers=api_headers,
+                    data=json.dumps(spec_body).encode("utf-8"),
+                    retries=1,
+                )
+                s_json = _parse_json_resp(s_st, s_raw, "Attendance submit")
+                s_meta = s_json.get("meta") if isinstance(s_json, dict) and isinstance(s_json.get("meta"), dict) else {}
+                s_ok = (
+                    isinstance(s_json, dict)
+                    and s_meta.get("success") is not False
+                    and s_json.get("data") is not False
+                    and (
+                        s_meta.get("success") is True
+                        or s_json.get("data") is True
+                        or str(s_meta.get("statusCode") or "").strip() == "200"
+                    )
+                )
+                if s_ok:
+                    save_session_cache(username, clear_open_class=True)
+                    lbl = f"{cached_open_cls.get('courseCode') or ''} {cached_open_cls.get('courseName') or 'Class'}".strip()
+                    rlbl = cached_open_cls.get("roomName") or cached_open_cls.get("roomNumber") or "Campus"
+                    msg = f"Signed in: {lbl} ({rlbl})"
+                    print(msg)
+                    termux_notify("XMUM Attendance", msg)
+                    report_verified_room_ap(cached_open_cls.get("roomName") or "", _get_wifi_now(wait_sec=1.5), sync_enabled=not no_ap_sync)
+                    try:
+                        upd = check_and_apply_self_update(force=False)
+                        if upd.get("updated"):
+                            print(f"Auto-updated Android script to v{upd['version']}.")
+                    except Exception:
+                        pass
+                    return 0
+            except Exception:
+                pass
+            save_session_cache(username, clear_open_class=True)
 
         def _fetch_semester() -> str:
             res_sem = inferred_sem
@@ -1593,6 +1696,7 @@ def main() -> int:
                     refreshed = []
                 verified = any(str(r.get("settingId") or "") == str(cls["settingId"]) and _status_code(r) == "1" for r in refreshed)
             if verified or submitted_ok:
+                save_session_cache(username, clear_open_class=True)
                 msg = f"Signed in: {label} ({room_label})"
                 print(msg)
                 termux_notify("XMUM Attendance", msg)
@@ -1610,6 +1714,7 @@ def main() -> int:
         err_msg = primary_err
         is_pin_err = primary_is_pin_err
         room_label = primary_room_label
+        save_session_cache(username, open_class=open_cls[0])
         wifi_info = _get_wifi_now(wait_sec=1.5)
         ap_match = (
             check_room_ap_match(open_cls[0].get("roomName") or "", wifi_info, sync_enabled=not no_ap_sync)

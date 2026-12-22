@@ -384,10 +384,25 @@ class CredentialStore(context: Context) {
         return next.active
     }
 
-    fun saveSessionCache(username: String, session: PortalSession?, semesterId: String): Boolean {
+    fun saveSessionCache(
+        username: String,
+        session: PortalSession?,
+        semesterId: String,
+        openClass: ClassSession? = null,
+        clearOpenClass: Boolean = false
+    ): Boolean {
         val cleanUser = username.trim().uppercase()
         if (cleanUser.isEmpty()) return false
-        val rawJson = AttendanceClient.serializeSessionCache(session, semesterId) ?: return false
+        val effectiveOpen = when {
+            clearOpenClass -> null
+            openClass != null -> openClass
+            else -> loadSessionCache(cleanUser, todayIso = AttendanceClient.getMytDateIso())?.openClass
+        }
+        val rawJson = AttendanceClient.serializeSessionCache(
+            session = session,
+            semesterId = semesterId,
+            openClass = effectiveOpen
+        ) ?: return false
         return try {
             val key = getOrCreateKey(DEFAULT_KEY_ALIAS)
             val cipher = Cipher.getInstance(TRANSFORMATION)
@@ -402,7 +417,7 @@ class CredentialStore(context: Context) {
         }
     }
 
-    fun loadSessionCache(username: String): CachedPortalSession? {
+    fun loadSessionCache(username: String, todayIso: String? = null): CachedPortalSession? {
         val cleanUser = username.trim().uppercase()
         if (cleanUser.isEmpty()) return null
         val rawEnv = prefs.getString("$KEY_SESSION_PREFIX$cleanUser", null) ?: return null
@@ -413,7 +428,7 @@ class CredentialStore(context: Context) {
             val ka = obj.optStr("ka").ifBlank { DEFAULT_KEY_ALIAS }
             if (ct.isEmpty() || iv.isEmpty()) return null
             val plain = decrypt(EncryptedAccountRecord(ct = ct, iv = iv, keyAlias = ka)) ?: return null
-            AttendanceClient.deserializeSessionCache(plain)
+            AttendanceClient.deserializeSessionCache(plain, todayIso = todayIso)
         } catch (_: Exception) {
             null
         }

@@ -2475,12 +2475,13 @@ const expectedRsa = process.argv[2];
 
         wf = mod.build_shortcut_dict()
         actions = wf["WFWorkflowActions"]
-        # Starts with self-installing inline Scriptable bootstrap before the 3-pass check-in repeat loop
-        self.assertEqual(actions[0]["WFWorkflowActionIdentifier"], "dk.simonbs.Scriptable.RunScriptInlineIntent")
-        boot_params = actions[0]["WFWorkflowActionParameters"]
-        self.assertFalse(boot_params["runInApp"])
-        self.assertIn("XMUM Attendance.js", boot_params["script"])
-        self.assertIn("NEED_LOGIN", boot_params["script"])
+        # Fast single-spawn path: starts directly with the 3-pass repeat loop (no Step-0 RunScriptInlineIntent)
+        self.assertFalse(
+            any(a["WFWorkflowActionIdentifier"] == "dk.simonbs.Scriptable.RunScriptInlineIntent" for a in actions),
+            "Main check-in Shortcut must not spawn a second inline Scriptable runtime",
+        )
+        self.assertEqual(actions[0]["WFWorkflowActionIdentifier"], "is.workflow.actions.repeat.count")
+        self.assertEqual(actions[0]["WFWorkflowActionParameters"]["WFRepeatCount"], 3)
         self.assertTrue(
             any(
                 a["WFWorkflowActionIdentifier"] == "is.workflow.actions.url"
@@ -2488,7 +2489,7 @@ const expectedRsa = process.argv[2];
                 for a in actions
             )
         )
-        outer_repeat = next(a for a in actions if a["WFWorkflowActionIdentifier"] == "is.workflow.actions.repeat.count")
+        outer_repeat = actions[0]
         self.assertEqual(outer_repeat["WFWorkflowActionParameters"]["WFRepeatCount"], 3)
 
         # Verify balanced control flow groups (Repeat / If)
@@ -2531,14 +2532,15 @@ const expectedRsa = process.argv[2];
             for a in actions
             if a["WFWorkflowActionIdentifier"] == "is.workflow.actions.detect.text"
         }
-        self.assertEqual(len(detect_uuids), 4)
+        self.assertEqual(len(detect_uuids), 3)
         cond_starts = [
             a["WFWorkflowActionParameters"]
             for a in actions
             if a["WFWorkflowActionIdentifier"] == "is.workflow.actions.conditional"
             and a["WFWorkflowActionParameters"].get("WFControlFlowMode") == 0
         ]
-        self.assertEqual(len(cond_starts), 5)
+        self.assertEqual(len(cond_starts), 4)
+        self.assertIn("NEED_LOGIN", {cp["WFConditionalActionString"] for cp in cond_starts})
         for cp in cond_starts:
             self.assertIn(cp["WFInput"]["Variable"]["Value"]["OutputUUID"], detect_uuids)
             self.assertIn(cp["WFCondition"], (99, 999))
@@ -6714,10 +6716,15 @@ const mod = require({json.dumps(str(ios_script))});
         bmod = importlib.util.module_from_spec(bspec)
         bspec.loader.exec_module(bmod)
         wf_special = bmod.build_shortcut_dict(script_name='XMUM & "Test"#1')
-        boot_script = wf_special["WFWorkflowActions"][0]["WFWorkflowActionParameters"]["script"]
-        url_action = wf_special["WFWorkflowActions"][3]["WFWorkflowActionParameters"]["WFURLActionURL"]
+        url_action = next(
+            a["WFWorkflowActionParameters"]["WFURLActionURL"]
+            for a in wf_special["WFWorkflowActions"]
+            if a["WFWorkflowActionIdentifier"] == "is.workflow.actions.url"
+        )
+        setup_special = bmod.build_setup_shortcut_dict(script_name='XMUM & "Test"#1')
+        setup_script = setup_special["WFWorkflowActions"][0]["WFWorkflowActionParameters"]["script"]
         self.assertIn("XMUM%20%26%20%22Test%22%231", url_action)
-        self.assertIn(r'\"Test\"', boot_script)
+        self.assertIn(r'\"Test\"', setup_script)
 
         # 14. iOS Scriptable Wave 2 fixes (folded Set-Cookie, non-interactive reset, null release, bestFinal parity)
         if shutil.which("node"):
@@ -8237,6 +8244,420 @@ const mod = require({json.dumps(str(ios_script))});
 """
             proc_m = subprocess.run(["node", "-e", node_fast], capture_output=True, text=True, check=False)
             self.assertEqual(proc_m.returncode, 0, f"iOS fast-signin node test failed:\n{proc_m.stderr}\n{proc_m.stdout}")
+
+    def test_round2_seven_speed_optimizations(self):
+        import datetime as _dt
+        import importlib.util
+        import zipfile
+        from xmum_attendance import client as client_mod
+        from xmum_attendance import credentials as cred_mod
+        from xmum_attendance import notifier as notif_mod
+        from xmum_attendance import updater as upd_mod
+
+        repo_root = Path(__file__).resolve().parent.parent
+
+        # 1. Windows --onedir fast bundle detection, check_for_update, ZipSlip guard, staging & commit
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dl_onedir = tmp_path / "Downloads" / "XMUM-Attendance-Windows"
+            (dl_onedir / "_internal").mkdir(parents=True)
+            exe_onedir = dl_onedir / "XMUM-Attendance-Windows.exe"
+            exe_onedir.write_bytes(b"MZ" + b"\x00" * 60_000)
+
+            info_od = upd_mod.detect_install_mode(executable=str(exe_onedir), platform="win32", frozen=True)
+            self.assertEqual(info_od["mode"], "windows_onedir")
+            self.assertEqual(info_od["app_dir"], dl_onedir.resolve())
+            self.assertTrue(upd_mod.can_auto_update(info_od))
+
+            prompt_od = upd_mod.detect_install_location_prompt(
+                info_od,
+                home_dir=tmp_path,
+                local_appdata=str(tmp_path / "AppData" / "Local"),
+            )
+            self.assertIsNotNone(prompt_od)
+            self.assertEqual(prompt_od["kind"], "windows_install_local")
+            self.assertEqual(prompt_od["sourcePath"], str(dl_onedir.resolve()))
+
+            # Onefile install (no _internal dir) remains windows_exe
+            onefile_exe = tmp_path / "Downloads" / "XMUM-Attendance-Windows.exe"
+            onefile_exe.write_bytes(b"MZ" + b"\x00" * 1024)
+            info_of = upd_mod.detect_install_mode(executable=str(onefile_exe), platform="win32", frozen=True)
+            self.assertEqual(info_of["mode"], "windows_exe")
+
+            # check_for_update returns both asset_url (.exe) and onedir_asset_url (.zip)
+            fake_sha = "a" * 64
+            rel_payload = {
+                "tag_name": "v9.9.9",
+                "html_url": "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/tag/v9.9.9",
+                "assets": [
+                    {
+                        "name": "XMUM-Attendance-Windows.exe",
+                        "browser_download_url": "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/download/v9.9.9/XMUM-Attendance-Windows.exe",
+                        "size": 15000000,
+                    },
+                    {
+                        "name": "XMUM-Attendance-Windows.zip",
+                        "browser_download_url": "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/download/v9.9.9/XMUM-Attendance-Windows.zip",
+                        "digest": f"sha256:{fake_sha}",
+                        "size": 16000000,
+                    },
+                ],
+            }
+            upd_meta = upd_mod.check_for_update(
+                current_version="1.0.0",
+                platform="win32",
+                fetch_fn=lambda _u, _h, _t: (200, json.dumps(rel_payload).encode()),
+            )
+            self.assertIsNotNone(upd_meta)
+            self.assertTrue(upd_meta["asset_url"].endswith("XMUM-Attendance-Windows.exe"))
+            self.assertTrue(upd_meta["onedir_asset_url"].endswith("XMUM-Attendance-Windows.zip"))
+            self.assertEqual(upd_meta["onedir_asset_sha256"], fake_sha)
+
+            # ZipSlip path traversal must be blocked
+            bad_zip = tmp_path / "bad.zip"
+            with zipfile.ZipFile(bad_zip, "w") as zf:
+                zf.writestr("../escape.exe", b"MZevil")
+            with self.assertRaises(RuntimeError):
+                upd_mod._safe_extract_windows_onedir_zip(bad_zip, tmp_path / "ext_bad")
+
+            # Valid --onedir zip stages and generates atomic swap batch script
+            good_zip = tmp_path / "good.zip"
+            with zipfile.ZipFile(good_zip, "w") as zf:
+                zf.writestr("XMUM-Attendance-Windows/XMUM-Attendance-Windows.exe", b"MZ" + b"\x00" * 60_000)
+                zf.writestr("XMUM-Attendance-Windows/_internal/python311.dll", b"dll")
+
+            def fake_dl(_url, dest, **_kw):
+                shutil.copy2(good_zip, dest)
+
+            with mock.patch.object(upd_mod, "_download_file", side_effect=fake_dl):
+                staged = upd_mod.stage_update(upd_meta, install_info=info_od)
+            self.assertEqual(staged["status"], "staged")
+            self.assertEqual(staged["mode"], "windows_onedir")
+            self.assertTrue((Path(staged["staged_dir"]) / "_internal" / "python311.dll").is_file())
+
+            with mock.patch.object(upd_mod.subprocess, "Popen") as mock_popen:
+                res_commit = upd_mod.commit_staged_update(staged, relaunch=True, pid=4242)
+            self.assertEqual(res_commit["status"], "restarting")
+            mock_popen.assert_called_once()
+            bat_file = dl_onedir.parent / "_xmum_update.bat"
+            self.assertTrue(bat_file.is_file())
+            bat_text = bat_file.read_text(encoding="utf-8")
+            self.assertIn("PYINSTALLER_RESET_ENVIRONMENT=1", bat_text)
+            self.assertIn('start "" "!EXE!"', bat_text)
+            upd_mod.cleanup_staged_update(staged)
+            self.assertFalse(Path(staged["tmp_dir"]).exists())
+
+        # 3. Singleton SSLContext & early prewarm transport handoff
+        self.assertIs(client_mod.build_ssl_context(), client_mod.build_ssl_context())
+        fake_t = client_mod.HttpTransport(timeout=5.0)
+        with client_mod._EARLY_PREWARM_LOCK:
+            client_mod._EARLY_PREWARM_TRANSPORT = fake_t
+            client_mod._EARLY_PREWARM_TS = time.monotonic()
+        adopted = client_mod.take_early_prewarm_transport()
+        self.assertIs(adopted, fake_t)
+        self.assertIsNone(client_mod.take_early_prewarm_transport())
+        fake_t.close()
+
+        # 4. Native macOS Keychain helper returns cleanly without hanging/prompting for missing test key
+        if sys.platform == "darwin":
+            val = cred_mod._keychain_native_load("com.xmum.attendance.nonexistent.test.svc", "NOUSER")
+            self.assertIsNone(val)
+
+        # 5. Android headless widget & XmumApplication registration checks
+        manifest_text = (repo_root / "mobile" / "android" / "xmum-app" / "app" / "src" / "main" / "AndroidManifest.xml").read_text(encoding="utf-8")
+        self.assertIn('android:name=".XmumApplication"', manifest_text)
+        self.assertIn("android.permission.POST_NOTIFICATIONS", manifest_text)
+        widget_text = (
+            repo_root / "mobile" / "android" / "xmum-app" / "app" / "src" / "main" / "java" / "com" / "xmum" / "attendance" / "AttendanceWidgetProvider.kt"
+        ).read_text(encoding="utf-8")
+        self.assertIn("ACTION_WIDGET_CHECKIN", widget_text)
+        self.assertIn("goAsync()", widget_text)
+        self.assertIn("PendingIntent.getBroadcast", widget_text)
+
+        # 6. Pre-class watcher: 2s opening burst window + proactive >3.5h refresh + isolated seeded transport
+        sched = [{"startClassTime": "09:00", "endClassTime": "11:00", "arrangeDate": "2026-12-22", "attendanceStatus": ""}]
+        self.assertEqual(notif_mod.compute_next_poll_delay(sched, "08:50", today_iso="2026-12-22")[0], 8.0)
+        self.assertEqual(notif_mod.compute_next_poll_delay(sched, "08:59", today_iso="2026-12-22")[0], 2.0)
+        self.assertEqual(notif_mod.compute_next_poll_delay(sched, "09:02", today_iso="2026-12-22")[0], 2.0)
+        self.assertEqual(notif_mod.compute_next_poll_delay(sched, "09:03", today_iso="2026-12-22")[0], 8.0)
+
+        caller_transport = client_mod.HttpTransport(timeout=5.0)
+        caller_closed = []
+        orig_caller_close = caller_transport.close
+        caller_transport.close = lambda: (caller_closed.append(1), orig_caller_close())
+        caller_session = {
+            "transport": caller_transport,
+            "auth_token": "old-tok",
+            "extra_headers": {"loginuserid": "u1"},
+        }
+        prewarm_calls = []
+        login_calls = []
+
+        def fake_login(_u, _p):
+            login_calls.append(1)
+            t2 = client_mod.HttpTransport(timeout=5.0)
+            t2.prewarm_async = lambda url: prewarm_calls.append(url)
+            return {"transport": t2, "auth_token": "fresh-tok", "extra_headers": {}}
+
+        watcher = notif_mod.AttendanceWatcher(
+            username="CST2309001",
+            password="pw",
+            initial_session=caller_session,
+            initial_semester_id="2026/09",
+            login_fn=fake_login,
+            session_refresh_age_sec=100.0,
+        )
+        # Seeded session is cloned onto its own transport
+        self.assertIsNot(watcher._session["transport"], caller_transport)
+        # Simulate >3.5h old session: prepare_for_class_window proactively refreshes + prewarms
+        watcher._session_created_at = time.time() - 500.0
+        watcher.prepare_for_class_window()
+        self.assertEqual(len(login_calls), 1)
+        self.assertEqual(watcher._session["auth_token"], "fresh-tok")
+        self.assertTrue(any("acad.xmu.edu.my" in u for u in prewarm_calls))
+        watcher.stop()
+        # Stopping watcher never touched caller's transport
+        self.assertEqual(caller_closed, [])
+        orig_caller_close()
+
+        # 7. 3-min open settingId disk cache (Desktop + Speculative 1-POST & Fallback + Termux + iOS)
+        open_cls = {
+            "arrangeDate": "2026-12-22",
+            "courseCode": "SWE301",
+            "courseName": "Fast Systems",
+            "roomName": "A2#G11",
+            "roomNumber": "211",
+            "startClassTime": "10:00",
+            "endClassTime": "12:00",
+            "settingId": "s_spec_1",
+            "attendanceStatus": "0",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_path = Path(tmp) / "sess.json"
+            s_obj = {"transport": client_mod.HttpTransport(timeout=5.0), "auth_token": "tok-oc", "extra_headers": {}}
+            t0 = 1_770_000_000.0
+            self.assertTrue(
+                cred_mod.save_portal_session(
+                    "CST2309001",
+                    s_obj,
+                    semester_id="2026/09",
+                    open_class=open_cls,
+                    cache_path=sc_path,
+                    platform="linux",
+                    now_ts=t0,
+                )
+            )
+            hit = cred_mod.load_portal_session(
+                "CST2309001", cache_path=sc_path, platform="linux", now_ts=t0 + 60.0, today_iso="2026-12-22"
+            )
+            self.assertIsNotNone(hit)
+            self.assertEqual(hit["open_class"]["settingId"], "s_spec_1")
+            # Wrong date drops open_class but preserves session
+            wrong_day = cred_mod.load_portal_session(
+                "CST2309001", cache_path=sc_path, platform="linux", now_ts=t0 + 60.0, today_iso="2026-12-23"
+            )
+            self.assertIsNone(wrong_day.get("open_class"))
+            self.assertEqual(wrong_day.get("auth_token"), "tok-oc")
+            # >180s TTL expires open_class but preserves session
+            expired_oc = cred_mod.load_portal_session(
+                "CST2309001", cache_path=sc_path, platform="linux", now_ts=t0 + 200.0, today_iso="2026-12-22"
+            )
+            self.assertIsNone(expired_oc.get("open_class"))
+            self.assertEqual(expired_oc.get("auth_token"), "tok-oc")
+            # clear_open_class wipes open_class immediately
+            cred_mod.save_portal_session(
+                "CST2309001",
+                s_obj,
+                semester_id="2026/09",
+                clear_open_class=True,
+                cache_path=sc_path,
+                platform="linux",
+                now_ts=t0 + 10.0,
+            )
+            cleared = cred_mod.load_portal_session(
+                "CST2309001", cache_path=sc_path, platform="linux", now_ts=t0 + 20.0, today_iso="2026-12-22"
+            )
+            self.assertIsNone(cleared.get("open_class"))
+            client_mod.close_session(s_obj)
+
+        # Speculative 1-POST hit (0 query/opt!) and automatic fallback on stale settingId rejection
+        kl_now = _dt.datetime(2026, 12, 22, 10, 15, tzinfo=_dt.timezone(_dt.timedelta(hours=8)))
+        calls_hit = []
+        sess_spec = {"transport": client_mod.HttpTransport(timeout=5.0), "auth_token": "tok-s", "extra_headers": {}}
+        with mock.patch.object(
+            client_mod,
+            "acad_request",
+            side_effect=lambda _s, path, method="POST", body=None: (
+                calls_hit.append((path, body)) or {"meta": {"success": True, "statusCode": 200}, "data": True}
+            ),
+        ):
+            res_hit = client_mod.run_attendance_checkin(
+                "CST2309001",
+                "pw",
+                date_iso="2026-12-22",
+                session=sess_spec,
+                semester_id="2026/09",
+                prefetched={"date": "2026-12-22", "classes": [open_cls], "speculative": True},
+                verify=False,
+                now=kl_now,
+            )
+        self.assertEqual(res_hit["status"], "signed_in")
+        self.assertEqual([p for p, _ in calls_hit], ["/mobile/api/jwxt-ktkq/mobile/attendanceStudent/updateStuAttendance"])
+
+        calls_fb = []
+        fresh_cls = dict(open_cls, settingId="s_live_2")
+
+        def fake_acad_fb(_s, path, method="POST", body=None):
+            calls_fb.append((path, (body or {}).get("settingId")))
+            if path.endswith("query/opt"):
+                return {"meta": {"success": True, "statusCode": 200}, "data": {"records": [fresh_cls]}}
+            if (body or {}).get("settingId") == "s_spec_1":
+                return {"meta": {"success": False, "message": "Attendance slot closed"}, "data": False}
+            return {"meta": {"success": True, "statusCode": 200}, "data": True}
+
+        with mock.patch.object(client_mod, "acad_request", side_effect=fake_acad_fb):
+            res_fb = client_mod.run_attendance_checkin(
+                "CST2309001",
+                "pw",
+                date_iso="2026-12-22",
+                session=sess_spec,
+                semester_id="2026/09",
+                prefetched={"date": "2026-12-22", "classes": [open_cls], "speculative": True},
+                verify=False,
+                now=kl_now,
+            )
+        self.assertEqual(res_fb["status"], "signed_in")
+        self.assertEqual(res_fb["results"][0]["settingId"], "s_live_2")
+        self.assertEqual(
+            [p.rsplit("/", 1)[-1] for p, _ in calls_fb],
+            ["updateStuAttendance", "opt", "updateStuAttendance"],
+        )
+        client_mod.close_session(sess_spec)
+
+        # Termux open_class 3-min cache & singleton SSLContext
+        t_spec = importlib.util.spec_from_file_location("xmum_termux_r2", repo_root / "mobile" / "android" / "android_checkin.py")
+        t_mod = importlib.util.module_from_spec(t_spec)
+        t_spec.loader.exec_module(t_mod)
+        self.assertIs(t_mod._get_ssl_ctx(), t_mod._get_ssl_ctx())
+        with tempfile.TemporaryDirectory() as tmp:
+            tc_path = Path(tmp) / "termux_sess.json"
+            t0 = 1_770_000_000.0
+            t_mod.save_session_cache(
+                "CST2309001",
+                auth_token="t-tok",
+                semester_id="2026/09",
+                open_class=open_cls,
+                cache_path=tc_path,
+                now_ts=t0,
+            )
+            thit = t_mod.load_session_cache("CST2309001", cache_path=tc_path, now_ts=t0 + 45.0, today_iso="2026-12-22")
+            self.assertIsNotNone(thit)
+            self.assertEqual(thit["open_class"]["settingId"], "s_spec_1")
+            texp = t_mod.load_session_cache("CST2309001", cache_path=tc_path, now_ts=t0 + 200.0, today_iso="2026-12-22")
+            self.assertIsNone(texp.get("open_class"))
+            self.assertTrue(texp.get("session_valid"))
+            self.assertEqual(texp.get("auth_token"), "t-tok")
+
+        # iOS Scriptable 3-min openClass cache + speculative 1-POST + fallback
+        if shutil.which("node"):
+            ios_script = repo_root / "mobile" / "ios" / "XMUM-Attendance-Scriptable.js"
+            node_r2 = f"""
+const assert = require("assert");
+const mod = require({json.dumps(str(ios_script))});
+(async () => {{
+  const kv = new Map();
+  const fakeKc = {{
+    contains: (k) => kv.has(k),
+    get: (k) => kv.get(k),
+    set: (k, v) => kv.set(k, String(v)),
+    remove: (k) => kv.delete(k),
+  }};
+  const store = mod.createSessionCacheStore(fakeKc);
+  const baseMs = 1770000000000;
+  const openCls = {{
+    arrangeDate: "2026-12-03",
+    courseCode: "SWE301",
+    courseName: "Fast Systems",
+    roomName: "A2#G11",
+    roomNumber: "211",
+    startClassTime: "10:00",
+    endClassTime: "12:00",
+    settingId: "s_ios_spec_1",
+    attendanceStatus: "0",
+  }};
+  const sess = {{ authToken: "ios-tok-r2", cookieMap: new Map([["JSESSIONID", "sid1"]]), extraHeaders: {{}} }};
+  store.save("CST2309001", sess, "2026/09", baseMs, {{ openClass: openCls }});
+
+  const hit = store.load("CST2309001", baseMs + 60000, "2026-12-03");
+  assert.ok(hit && hit.openClass && hit.openClass.settingId === "s_ios_spec_1");
+  const wrongDay = store.load("CST2309001", baseMs + 60000, "2026-12-04");
+  assert.strictEqual(wrongDay.openClass, null);
+  const expired = store.load("CST2309001", baseMs + 200000, "2026-12-03");
+  assert.strictEqual(expired.openClass, null);
+  assert.ok(expired.session);
+
+  // Speculative 1-POST hit: 0 fetchClasses, 1 submitAttendance
+  let fetches = 0, submits = 0;
+  const r1 = await mod.executeAttendanceFlow(
+    mod.parseShortcutParam({{ mode: "checkin", ssid: "Student-5G", bssid: "aa:bb:cc:dd:ee:11", rssi: -55 }}),
+    {{
+      creds: {{ username: "CST2309001", password: "pw" }},
+      interactive: false,
+      loadSession: () => ({{ session: sess, semesterId: "2026/09", openClass: openCls }}),
+      saveSession: () => {{}},
+      loginCas: async () => sess,
+      fetchSemester: async () => "2026/09",
+      fetchClasses: async () => {{ fetches++; return [openCls]; }},
+      submitAttendance: async () => {{ submits++; return {{ meta: {{ success: true, statusCode: 200 }}, data: true }}; }},
+      notify: async () => {{}},
+      setShortcutOutput: () => {{}},
+      loadCache: () => ({{}}),
+      saveCache: () => {{}},
+      fetchRoomAps: async () => [],
+      postRoomAp: async () => ({{ ok: true }}),
+      nowDate: () => new Date("2026-12-03T02:15:00Z"),
+      sleepFn: async () => {{}},
+    }}
+  );
+  assert.strictEqual(r1.outcome, "signed_in");
+  assert.strictEqual(fetches, 0, "speculative 1-POST hit must skip fetchClasses");
+  assert.strictEqual(submits, 1);
+
+  // Speculative rejection falls back seamlessly to live fetchClasses + submit
+  fetches = 0; submits = 0;
+  const freshCls = {{ ...openCls, settingId: "s_ios_live_2" }};
+  const r2 = await mod.executeAttendanceFlow(
+    mod.parseShortcutParam({{ mode: "checkin", ssid: "Student-5G", bssid: "aa:bb:cc:dd:ee:11", rssi: -55 }}),
+    {{
+      creds: {{ username: "CST2309001", password: "pw" }},
+      interactive: false,
+      loadSession: () => ({{ session: sess, semesterId: "2026/09", openClass: openCls }}),
+      saveSession: () => {{}},
+      loginCas: async () => sess,
+      fetchSemester: async () => "2026/09",
+      fetchClasses: async () => {{ fetches++; return [freshCls]; }},
+      submitAttendance: async (_s, body) => {{
+        submits++;
+        if (body.settingId === "s_ios_spec_1") return {{ meta: {{ success: false, message: "Closed" }}, data: false }};
+        return {{ meta: {{ success: true, statusCode: 200 }}, data: true }};
+      }},
+      notify: async () => {{}},
+      setShortcutOutput: () => {{}},
+      loadCache: () => ({{}}),
+      saveCache: () => {{}},
+      fetchRoomAps: async () => [],
+      postRoomAp: async () => ({{ ok: true }}),
+      nowDate: () => new Date("2026-12-03T02:15:00Z"),
+      sleepFn: async () => {{}},
+    }}
+  );
+  assert.strictEqual(r2.outcome, "signed_in");
+  assert.strictEqual(fetches, 1);
+  assert.strictEqual(submits, 2);
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+            proc_r2 = subprocess.run(["node", "-e", node_r2], capture_output=True, text=True, check=False)
+            self.assertEqual(proc_r2.returncode, 0, f"iOS round-2 node test failed:\n{proc_r2.stderr}\n{proc_r2.stdout}")
 
 
 if __name__ == "__main__":

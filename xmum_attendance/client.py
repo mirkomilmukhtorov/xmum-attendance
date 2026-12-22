@@ -605,13 +605,13 @@ def restore_portal_session(
     timeout: float = 15.0,
     prewarm: bool = False,
 ) -> Optional[Dict[str, Any]]:
-    """Rebuild a live session dict (with fresh HttpTransport + restored cookies) from persisted cache."""
+    """Rebuild a live session dict (adopting an early pre-warmed HttpTransport if ready) from persisted cache."""
     if not isinstance(cached, dict) or not cached.get("session_valid", True):
         return None
     auth_token = str(cached.get("auth_token") or "").strip()
     if not auth_token:
         return None
-    tr = HttpTransport(timeout=timeout)
+    tr = take_early_prewarm_transport(timeout=timeout) or HttpTransport(timeout=timeout)
     raw_cookies = cached.get("cookies")
     if isinstance(raw_cookies, list):
         tr.import_cookies(raw_cookies)
@@ -625,6 +625,35 @@ def restore_portal_session(
         "extra_headers": extra_headers,
         "restored": True,
     }
+
+
+_EARLY_PREWARM_LOCK = threading.Lock()
+_EARLY_PREWARM_TRANSPORT: Optional[HttpTransport] = None
+
+
+def prewarm_acad_early(*, timeout: float = 15.0) -> Optional[HttpTransport]:
+    """Start an early process-wide TLS handshake to acad.xmu.edu.my at app entry before imports/UI settle."""
+    global _EARLY_PREWARM_TRANSPORT
+    with _EARLY_PREWARM_LOCK:
+        if _EARLY_PREWARM_TRANSPORT is not None and not _EARLY_PREWARM_TRANSPORT._closed:
+            return _EARLY_PREWARM_TRANSPORT
+        tr = HttpTransport(timeout=timeout)
+        _EARLY_PREWARM_TRANSPORT = tr
+    tr.prewarm_async(ACAD_BASE_URL)
+    return tr
+
+
+def take_early_prewarm_transport(*, timeout: Optional[float] = None) -> Optional[HttpTransport]:
+    """Claim the early pre-warmed HttpTransport once (returns None if already claimed or not started)."""
+    global _EARLY_PREWARM_TRANSPORT
+    with _EARLY_PREWARM_LOCK:
+        tr = _EARLY_PREWARM_TRANSPORT
+        _EARLY_PREWARM_TRANSPORT = None
+    if tr is None or tr._closed:
+        return None
+    if timeout is not None:
+        tr.timeout = timeout
+    return tr
 
 
 def close_session(session: Optional[Dict[str, Any]]) -> None:
@@ -662,7 +691,7 @@ def login_cas_http(
         raise AuthError("Missing Student ID or CAS password", cas_code="MISSING")
 
     created_transport = transport is None
-    tr = transport or HttpTransport()
+    tr = transport or take_early_prewarm_transport() or HttpTransport()
     u = str(username).strip().upper()
     enc_pass = encrypt_cas_password(password)
 
@@ -1610,10 +1639,25 @@ def run_attendance_checkin(
         login_fn=login_fn,
         now=now,
     )
-    target_date = fetched.get("date_iso") or target_date
-    sess = fetched["session"]
-    sem = fetched["semester_id"]
+    target_date = fetched.get("date_iso") or fetched.get("date") or target_date
+    sess = fetched.get("session") or session
+    sem = fetched.get("semester_id") or semester_id
     classes = fetched["classes"]
+    if sess is None:
+        fetched = fetch_classes_for_date(
+            username,
+            password,
+            date_iso=target_date,
+            session=session,
+            semester_id=semester_id,
+            login_fn=login_fn,
+            now=now,
+        )
+        prefetched = None
+        target_date = fetched.get("date_iso") or target_date
+        sess = fetched["session"]
+        sem = fetched["semester_id"]
+        classes = fetched["classes"]
 
     if status_only:
         return fetched
@@ -1625,6 +1669,21 @@ def run_attendance_checkin(
         target_setting_id=target_setting_id,
     )
     if not open_classes:
+        if isinstance(prefetched, dict) and prefetched.get("speculative"):
+            return run_attendance_checkin(
+                username,
+                password,
+                code=code,
+                status_only=False,
+                login_fn=login_fn,
+                now=now,
+                session=sess,
+                semester_id=sem,
+                date_iso=target_date,
+                prefetched=None,
+                target_setting_id=target_setting_id,
+                verify=verify,
+            )
         now_m = _to_minutes(time_hhmm)
         def _is_same_day(cls: Dict[str, Any]) -> bool:
             arr = str(cls.get("arrangeDate") or "").strip()[:10]
@@ -1714,6 +1773,27 @@ def run_attendance_checkin(
         )
 
     any_submitted = any(r["submitted"] for r in results)
+    if (
+        isinstance(prefetched, dict)
+        and prefetched.get("speculative")
+        and not any_submitted
+        and not any(any(k in str(r.get("message") or "").lower() for k in ("code", "pin", "验证码", "签到码", "口令")) for r in results)
+    ):
+        # Speculative 3-min cached settingId was rejected or stale: fall back cleanly to live query/opt.
+        return run_attendance_checkin(
+            username,
+            password,
+            code=code,
+            status_only=False,
+            login_fn=login_fn,
+            now=now,
+            session=sess,
+            semester_id=sem,
+            date_iso=target_date,
+            prefetched=None,
+            target_setting_id=target_setting_id,
+            verify=verify,
+        )
     if not verify and any_submitted:
         # Fast path: updateStuAttendance already confirmed success; avoid blocking on a 2nd query/opt RTT.
         # Callers can run fetch_daily_classes asynchronously to reconcile UI state.

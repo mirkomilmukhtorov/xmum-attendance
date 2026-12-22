@@ -17,6 +17,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+import zipfile
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
@@ -104,7 +105,10 @@ def detect_install_mode(
                 return {"mode": "macos_app", "app_path": parent}
 
     if is_frozen and plat == "win32":
-        return {"mode": "windows_exe", "exe_path": Path(exe).resolve()}
+        exe_path = Path(exe).resolve()
+        if (exe_path.parent / "_internal").is_dir():
+            return {"mode": "windows_onedir", "exe_path": exe_path, "app_dir": exe_path.parent}
+        return {"mode": "windows_exe", "exe_path": exe_path}
 
     repo_root = pkg_dir or Path(__file__).resolve().parent.parent
     if (repo_root / ".git").exists():
@@ -157,6 +161,9 @@ def can_auto_update(install_info: Optional[Dict[str, Any]] = None) -> bool:
     if mode == "windows_exe":
         exe_path = Path(info["exe_path"])
         return _is_dir_writable(exe_path.parent)
+    if mode == "windows_onedir":
+        app_dir = Path(info.get("app_dir") or Path(info["exe_path"]).parent)
+        return _is_dir_writable(app_dir) and _is_dir_writable(app_dir.parent)
     return False
 
 
@@ -317,30 +324,34 @@ def check_for_update(
     elif plat == "win32":
         target_asset = "XMUM-Attendance-Windows.exe"
 
-    asset_url = ""
-    asset_name = ""
-    asset_sha256 = ""
-    asset_size = 0
-    if target_asset:
+    def _find_asset(name: str) -> Tuple[str, str, str, int]:
+        if not name:
+            return "", "", "", 0
         for asset in data.get("assets") or []:
-            if asset.get("name") == target_asset:
+            if asset.get("name") == name:
                 candidate = str(asset.get("browser_download_url") or "")
                 if is_allowed_download_url(candidate):
-                    asset_url = candidate
-                    asset_name = target_asset
+                    sha = ""
                     raw_digest = str(asset.get("digest") or "").strip()
                     if raw_digest.lower().startswith("sha256:"):
                         cand_hex = raw_digest.split(":", 1)[1].strip().lower()
                         if len(cand_hex) == 64 and all(ch in "0123456789abcdef" for ch in cand_hex):
-                            asset_sha256 = cand_hex
+                            sha = cand_hex
                     try:
-                        asset_size = int(asset.get("size") or 0)
+                        size = int(asset.get("size") or 0)
                     except (TypeError, ValueError):
-                        asset_size = 0
+                        size = 0
+                    return candidate, name, sha, size
                 break
+        return "", "", "", 0
+
+    asset_url, asset_name, asset_sha256, asset_size = _find_asset(target_asset)
+    onedir_url, onedir_name, onedir_sha256, onedir_size = (
+        _find_asset("XMUM-Attendance-Windows.zip") if plat == "win32" else ("", "", "", 0)
+    )
 
     html_url = str(data.get("html_url") or f"https://github.com/{REPO_SLUG}/releases/latest")
-    return {
+    result = {
         "version": tag.lstrip("vV"),
         "tag": tag,
         "release_url": html_url,
@@ -351,6 +362,12 @@ def check_for_update(
         "notes": str(data.get("body") or ""),
         "preserves_login_note": "Saved login & settings stay preserved.",
     }
+    if onedir_url:
+        result["onedir_asset_url"] = onedir_url
+        result["onedir_asset_name"] = onedir_name
+        result["onedir_asset_sha256"] = onedir_sha256
+        result["onedir_asset_size"] = onedir_size
+    return result
 
 
 def is_transient_network_error(exc: BaseException) -> bool:
@@ -560,8 +577,8 @@ def _verify_macos_app_bundle(app_dir: Path) -> None:
         raise RuntimeError("Staged Attendance.app is missing its executable.")
 
 
-def _verify_windows_exe(exe_file: Path) -> None:
-    if not exe_file.is_file() or exe_file.stat().st_size < 500_000:
+def _verify_windows_exe(exe_file: Path, *, min_size: int = 500_000) -> None:
+    if not exe_file.is_file() or exe_file.stat().st_size < min_size:
         exe_file.unlink(missing_ok=True)
         raise RuntimeError("Downloaded executable appears incomplete.")
     with open(exe_file, "rb") as fh:
@@ -569,6 +586,60 @@ def _verify_windows_exe(exe_file: Path) -> None:
     if magic != b"MZ":
         exe_file.unlink(missing_ok=True)
         raise RuntimeError("Downloaded file is not a valid Windows executable.")
+
+
+def _safe_extract_windows_onedir_zip(zip_path: Path, dest_dir: Path, exe_name: str = "XMUM-Attendance-Windows.exe") -> Path:
+    """Safely extract a PyInstaller --onedir ZIP (blocking ZipSlip & symlinks) and return its bundle root."""
+    dest_root = dest_dir.resolve()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for member in zf.infolist():
+            raw_name = member.filename
+            if not raw_name:
+                continue
+            norm = raw_name.replace("\\", "/")
+            if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):
+                raise RuntimeError(f"Unsafe absolute path in update archive: {raw_name}")
+            parts = [p for p in norm.split("/") if p and p != "."]
+            if any(p == ".." for p in parts):
+                raise RuntimeError(f"Unsafe path traversal in update archive: {raw_name}")
+            unix_mode = (member.external_attr >> 16) & 0o170000
+            if unix_mode == 0o120000:
+                raise RuntimeError(f"Unsafe symlink entry in update archive: {raw_name}")
+            target = (dest_root / Path(*parts)).resolve() if parts else dest_root
+            if target != dest_root and dest_root not in target.parents:
+                raise RuntimeError(f"Archive entry escapes extraction root: {raw_name}")
+            if member.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(member, "r") as src, open(target, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+
+    candidates = [dest_root / "XMUM-Attendance-Windows", dest_root]
+    for cand in candidates:
+        exe_file = cand / exe_name
+        if not exe_file.is_file():
+            exe_file = cand / "XMUM-Attendance-Windows.exe"
+        if exe_file.is_file() and (cand / "_internal").is_dir():
+            _verify_windows_exe(exe_file, min_size=50_000)
+            return cand
+    raise RuntimeError("Staged Windows bundle is missing XMUM-Attendance-Windows.exe or _internal.")
+
+
+def _resolve_stage_asset(mode: str, update_info: Dict[str, Any]) -> Tuple[str, str]:
+    if mode == "windows_onedir":
+        zurl = str(update_info.get("onedir_asset_url") or "")
+        zsha = str(update_info.get("onedir_asset_sha256") or "").strip().lower()
+        if zurl and is_allowed_download_url(zurl):
+            return zurl, zsha
+        fallback_url = str(update_info.get("asset_url") or "")
+        if fallback_url.lower().endswith(".zip") and is_allowed_download_url(fallback_url):
+            return fallback_url, str(update_info.get("asset_sha256") or "").strip().lower()
+        return "", ""
+    return (
+        str(update_info.get("asset_url") or ""),
+        str(update_info.get("asset_sha256") or "").strip().lower(),
+    )
 
 
 def stage_update(
@@ -580,8 +651,7 @@ def stage_update(
     """Download, verify, and unpack a desktop release without interrupting the running app."""
     info = install_info or detect_install_mode()
     mode = info.get("mode", "manual")
-    asset_url = str(update_info.get("asset_url") or "")
-    expected_sha256 = str(update_info.get("asset_sha256") or "").strip().lower()
+    asset_url, expected_sha256 = _resolve_stage_asset(mode, update_info)
     ver = str(update_info.get("version") or update_info.get("tag") or "").strip().lstrip("vV")
 
     def emit_phase(
@@ -683,6 +753,40 @@ def stage_update(
             }
         except Exception:
             tmp_exe.unlink(missing_ok=True)
+            raise
+
+    if mode == "windows_onedir":
+        exe_path = Path(info["exe_path"])
+        app_dir = Path(info.get("app_dir") or exe_path.parent)
+        if not _is_dir_writable(app_dir) or not _is_dir_writable(app_dir.parent):
+            return {"status": "unsupported", "mode": mode, "reason": "not_writable"}
+        tmp_dir = Path(tempfile.mkdtemp(prefix=".xmum-onedir-stage-", dir=str(app_dir.parent)))
+        zip_path = tmp_dir / "XMUM-Attendance-Windows.zip"
+        extract_dir = tmp_dir / "extracted"
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            emit_phase("connecting", "Connecting to GitHub…", progress=0.0, indeterminate=True)
+            _download_file(
+                asset_url,
+                zip_path,
+                on_progress=on_progress,
+                on_detail=on_detail,
+                expected_sha256=expected_sha256,
+            )
+            emit_phase("installing", "Extracting fast-launch update…", progress=1.0, indeterminate=True)
+            bundle_root = _safe_extract_windows_onedir_zip(zip_path, extract_dir, exe_name=exe_path.name)
+            zip_path.unlink(missing_ok=True)
+            return {
+                "status": "staged",
+                "mode": "windows_onedir",
+                "version": ver,
+                "app_dir": str(app_dir),
+                "exe_name": exe_path.name,
+                "staged_dir": str(bundle_root),
+                "tmp_dir": str(tmp_dir),
+            }
+        except Exception:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
             raise
 
     return {"status": "unsupported", "mode": mode, "reason": "unsupported_mode"}
@@ -801,6 +905,76 @@ def commit_staged_update(
             "message": "Update ready — restarting Attendance…" if relaunch else "Update will install on exit.",
         }
 
+    if mode == "windows_onedir":
+        app_dir = Path(str(staged_info["app_dir"]))
+        staged_dir = Path(str(staged_info["staged_dir"]))
+        tmp_dir = Path(str(staged_info["tmp_dir"]))
+        exe_name = str(staged_info.get("exe_name") or "XMUM-Attendance-Windows.exe")
+        if not staged_dir.is_dir() or not (staged_dir / exe_name).is_file():
+            raise RuntimeError("Staged Windows app folder is no longer available.")
+        old_dir = app_dir.parent / f"{app_dir.name}.old"
+        bat_path = app_dir.parent / "_xmum_update.bat"
+        src_esc = str(staged_dir).replace("%", "%%")
+        dst_esc = str(app_dir).replace("%", "%%")
+        old_esc = str(old_dir).replace("%", "%%")
+        tmp_esc = str(tmp_dir).replace("%", "%%")
+        exe_esc = str(app_dir / exe_name).replace("%", "%%")
+        relaunch_line = 'set "PYINSTALLER_RESET_ENVIRONMENT=1"\r\nstart "" "!EXE!"\r\n' if relaunch else ""
+        bat_path.write_text(
+            "@echo off\r\n"
+            "chcp 65001 >NUL\r\n"
+            "setlocal disabledelayedexpansion\r\n"
+            f'set "SRC={src_esc}"\r\n'
+            f'set "DST={dst_esc}"\r\n'
+            f'set "OLD={old_esc}"\r\n'
+            f'set "STAGE_TMP={tmp_esc}"\r\n'
+            f'set "EXE={exe_esc}"\r\n'
+            "setlocal enabledelayedexpansion\r\n"
+            f':wait\r\ntasklist /FI "PID eq {target_pid}" 2>NUL | find "{target_pid}" >NUL\r\n'
+            "if not errorlevel 1 (\r\n  ping -n 2 127.0.0.1 >NUL\r\n  goto wait\r\n)\r\n"
+            "set RETRIES=0\r\n"
+            ":swap\r\n"
+            'if exist "!OLD!" rmdir /S /Q "!OLD!" >NUL 2>&1\r\n'
+            'set "SWAP_OK=0"\r\n'
+            'if exist "!SRC!" (\r\n'
+            '  if exist "!DST!" move /Y "!DST!" "!OLD!" >NUL 2>&1\r\n'
+            '  if not exist "!DST!" (\r\n'
+            '    move /Y "!SRC!" "!DST!" >NUL 2>&1\r\n'
+            '    if not errorlevel 1 if exist "!DST!" set "SWAP_OK=1"\r\n'
+            "  )\r\n"
+            ")\r\n"
+            'if "!SWAP_OK!"=="0" (\r\n'
+            "  set /a RETRIES+=1\r\n"
+            "  if !RETRIES! LSS 15 (\r\n"
+            "    ping -n 2 127.0.0.1 >NUL\r\n"
+            "    goto swap\r\n"
+            "  )\r\n"
+            '  if not exist "!DST!" if exist "!OLD!" move /Y "!OLD!" "!DST!" >NUL 2>&1\r\n'
+            '  if exist "!STAGE_TMP!" rmdir /S /Q "!STAGE_TMP!" >NUL 2>&1\r\n'
+            "  goto done\r\n"
+            ")\r\n"
+            'if exist "!OLD!" rmdir /S /Q "!OLD!" >NUL 2>&1\r\n'
+            'if exist "!STAGE_TMP!" rmdir /S /Q "!STAGE_TMP!" >NUL 2>&1\r\n'
+            f"{relaunch_line}"
+            ":done\r\n"
+            "endlocal\r\n"
+            'del "%~f0"\r\n',
+            encoding="utf-8",
+            newline="",
+        )
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        bat_env = _clean_relaunch_env()
+        bat_env["XMUM_UPD_BAT"] = str(bat_path)
+        subprocess.Popen(
+            ["cmd", "/d", "/c", "call", "%XMUM_UPD_BAT%"],
+            creationflags=creationflags,
+            env=bat_env,
+        )
+        return {
+            "status": "restarting" if relaunch else "scheduled_on_quit",
+            "message": "Update ready — restarting Attendance…" if relaunch else "Update will install on exit.",
+        }
+
     raise ValueError(f"Unsupported staged update mode: {mode}")
 
 
@@ -810,7 +984,7 @@ def cleanup_staged_update(staged_info: Optional[Dict[str, Any]]) -> None:
         return
     mode = str(staged_info.get("mode") or "")
     try:
-        if mode == "macos_app" and staged_info.get("tmp_dir"):
+        if mode in ("macos_app", "windows_onedir") and staged_info.get("tmp_dir"):
             shutil.rmtree(str(staged_info["tmp_dir"]), ignore_errors=True)
         elif mode == "windows_exe" and staged_info.get("staged_exe"):
             Path(str(staged_info["staged_exe"])).unlink(missing_ok=True)
@@ -827,7 +1001,7 @@ def apply_update(
     """Download and install the new release matching the active installation type."""
     info = install_info or detect_install_mode()
     mode = info.get("mode", "manual")
-    asset_url = str(update_info.get("asset_url") or "")
+    asset_url, _ = _resolve_stage_asset(mode, update_info)
     release_url = str(update_info.get("release_url") or f"https://github.com/{REPO_SLUG}/releases/latest")
 
     def emit_phase(
@@ -906,7 +1080,7 @@ def apply_update(
             return {"status": "manual_dmg", "message": "Drag Attendance.app to Applications first so 1-click updates work."}
         return {"status": "manual_dmg", "message": "Opened installer DMG. Drag Attendance.app to Applications."}
 
-    if mode == "windows_exe":
+    if mode in ("windows_exe", "windows_onedir"):
         staged = stage_update(
             update_info,
             on_progress=on_progress,
@@ -977,12 +1151,13 @@ def detect_install_location_prompt(
             "sourcePath": raw_str,
         }
 
-    if mode == "windows_exe":
+    if mode in ("windows_exe", "windows_onedir"):
         exe_path = Path(info["exe_path"])
+        app_dir = Path(info.get("app_dir") or exe_path.parent)
         base_str = local_appdata if local_appdata is not None else (os.environ.get("LOCALAPPDATA") or str(home / "AppData" / "Local"))
         target_dir = Path(base_str) / "XMUM-Attendance"
         try:
-            if str(exe_path.parent).lower() == str(target_dir).lower():
+            if str(app_dir).lower() == str(target_dir).lower():
                 return None
         except Exception:
             pass
@@ -997,7 +1172,7 @@ def detect_install_location_prompt(
             "note": "Moves Attendance out of Downloads and adds Start Menu + Desktop shortcuts.",
             "ctaLabel": "Install",
             "targetDir": str(target_dir),
-            "sourcePath": str(exe_path),
+            "sourcePath": str(app_dir if mode == "windows_onedir" else exe_path),
         }
 
     return None
@@ -1077,30 +1252,56 @@ def install_app_to_standard_location(
     if kind == "windows_install_local":
         exe_path = Path(info["exe_path"])
         target_dir = Path(prompt["targetDir"])
-        target_dir.mkdir(parents=True, exist_ok=True)
         target_exe = target_dir / "XMUM-Attendance-Windows.exe"
-        tmp_copy = target_dir / "XMUM-Attendance-Windows.exe.tmp"
-        old_exe = target_dir / "XMUM-Attendance-Windows.exe.old"
-        try:
-            shutil.copy2(str(exe_path), str(tmp_copy))
+        if info.get("mode") == "windows_onedir":
+            src_dir = Path(info.get("app_dir") or exe_path.parent)
+            target_dir.parent.mkdir(parents=True, exist_ok=True)
+            tmp_dir = target_dir.parent / f".{target_dir.name}.tmp"
+            old_dir = target_dir.parent / f".{target_dir.name}.old"
+            shutil.rmtree(tmp_dir, ignore_errors=True)
             try:
-                tmp_copy.replace(target_exe)
-            except PermissionError:
-                if target_exe.is_file():
+                shutil.copytree(str(src_dir), str(tmp_dir))
+                if old_dir.exists():
+                    shutil.rmtree(old_dir, ignore_errors=True)
+                if target_dir.exists():
+                    target_dir.replace(old_dir)
+                tmp_dir.replace(target_dir)
+                if old_dir.exists():
+                    shutil.rmtree(old_dir, ignore_errors=True)
+            except Exception:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                if not target_dir.exists() and old_dir.exists():
                     try:
-                        if old_exe.exists():
-                            old_exe.unlink()
+                        old_dir.replace(target_dir)
                     except Exception:
                         pass
-                    target_exe.replace(old_exe)
-                tmp_copy.replace(target_exe)
-        except Exception:
+                raise
+            if not target_exe.is_file():
+                target_exe = target_dir / exe_path.name
+        else:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            tmp_copy = target_dir / "XMUM-Attendance-Windows.exe.tmp"
+            old_exe = target_dir / "XMUM-Attendance-Windows.exe.old"
             try:
-                if tmp_copy.exists():
-                    tmp_copy.unlink()
+                shutil.copy2(str(exe_path), str(tmp_copy))
+                try:
+                    tmp_copy.replace(target_exe)
+                except PermissionError:
+                    if target_exe.is_file():
+                        try:
+                            if old_exe.exists():
+                                old_exe.unlink()
+                        except Exception:
+                            pass
+                        target_exe.replace(old_exe)
+                    tmp_copy.replace(target_exe)
             except Exception:
-                pass
-            raise
+                try:
+                    if tmp_copy.exists():
+                        tmp_copy.unlink()
+                except Exception:
+                    pass
+                raise
 
         appdata = os.environ.get("APPDATA") or str(home / "AppData" / "Roaming")
         start_menu_lnk = Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "XMUM Attendance.lnk"

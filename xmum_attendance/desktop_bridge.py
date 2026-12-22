@@ -367,7 +367,8 @@ class DesktopController:
         self._session: Optional[Dict[str, Any]] = None
         self._semester_id: Optional[str] = None
         self._semester_saved_at: float = 0.0
-        self._last_saved_session_sig: Tuple[str, str, str] = ("", "", "")
+        self._cached_open_class: Optional[Dict[str, Any]] = None
+        self._last_saved_session_sig: Tuple[str, str, str, str] = ("", "", "", "")
         self._creds_cache: Tuple[str, str] = ("", "")
         self._prewarmed_transport: Optional[HttpTransport] = None
         self._schedule_cache: Dict[str, Dict[str, Any]] = {}
@@ -482,8 +483,12 @@ class DesktopController:
         user = str(username or "").strip().upper()
         if not user:
             return False
+        today_iso = get_kl_now()[0]
         try:
-            cached = self._load_session_cache(user)
+            if self._load_session_cache is load_portal_session or _supports_kwarg(self._load_session_cache, "today_iso"):
+                cached = self._load_session_cache(user, today_iso=today_iso)
+            else:
+                cached = self._load_session_cache(user)
         except Exception:
             cached = None
         if not isinstance(cached, dict):
@@ -510,6 +515,9 @@ class DesktopController:
                             old_tr.close()
                         except Exception:
                             pass
+        cached_open = cached.get("open_class")
+        if isinstance(cached_open, dict) and cached_open.get("settingId") and not is_open_for_student(cached_open, today_iso=today_iso):
+            cached_open = None
         with self._cond:
             changed = False
             if not self._semester_id and cached.get("semester_id"):
@@ -518,10 +526,12 @@ class DesktopController:
                 changed = True
             if restored_sess is not None and self._session is None:
                 self._session = restored_sess
+                self._cached_open_class = dict(cached_open) if isinstance(cached_open, dict) else None
                 self._last_saved_session_sig = (
                     user,
                     str(restored_sess.get("auth_token") or ""),
                     str(self._semester_id or ""),
+                    str((cached_open or {}).get("settingId") or ""),
                 )
                 changed = True
             elif restored_sess is not None:
@@ -533,6 +543,9 @@ class DesktopController:
         username: str,
         session: Optional[Dict[str, Any]],
         semester_id: Optional[str],
+        *,
+        classes: Optional[List[Dict[str, Any]]] = None,
+        clear_open: bool = False,
     ) -> None:
         user = str(username or "").strip().upper()
         if not user or not isinstance(session, dict):
@@ -542,7 +555,13 @@ class DesktopController:
         ser = serialize_portal_session(session, semester_id=str(semester_id or ""))
         if not ser:
             return
-        sig = (user, str(ser.get("auth_token") or ""), str(semester_id or ""))
+        open_cls: Optional[Dict[str, Any]] = None
+        if not clear_open and classes:
+            open_list = select_open_classes(classes)
+            if open_list:
+                open_cls = dict(open_list[0])
+        open_tag = "__CLEAR__" if clear_open else str((open_cls or {}).get("settingId") or "")
+        sig = (user, str(ser.get("auth_token") or ""), str(semester_id or ""), open_tag)
         with self._cond:
             if sig == self._last_saved_session_sig:
                 return
@@ -551,7 +570,16 @@ class DesktopController:
 
         def _write() -> None:
             try:
-                self._save_session_cache(user, ser, semester_id=str(semester_id or ""))
+                if self._save_session_cache is save_portal_session or _supports_kwarg(self._save_session_cache, "open_class"):
+                    self._save_session_cache(
+                        user,
+                        ser,
+                        semester_id=str(semester_id or ""),
+                        open_class=open_cls,
+                        clear_open_class=clear_open,
+                    )
+                else:
+                    self._save_session_cache(user, ser, semester_id=str(semester_id or ""))
             except Exception:
                 pass
 
@@ -736,7 +764,20 @@ class DesktopController:
 
         try:
             # Controller handles notifications inside _handle_watcher_open to avoid duplicates on auto check-in.
-            w = self._watcher_cls(u, p, on_open_classes=on_open, notify_fn=lambda _t, _m: True)
+            with self._cond:
+                seed_sess = self._session
+                seed_sem = self._semester_id
+            if self._watcher_cls is AttendanceWatcher:
+                w = self._watcher_cls(
+                    u,
+                    p,
+                    on_open_classes=on_open,
+                    notify_fn=lambda _t, _m: True,
+                    initial_session=seed_sess,
+                    initial_semester_id=seed_sem,
+                )
+            else:
+                w = self._watcher_cls(u, p, on_open_classes=on_open, notify_fn=lambda _t, _m: True)
             if seed_open:
                 today_iso, now_hhmm, _, _ = get_kl_now()
                 with self._cond:
@@ -1743,7 +1784,8 @@ class DesktopController:
         self._session = None
         self._semester_id = None
         self._semester_saved_at = 0.0
-        self._last_saved_session_sig = ("", "", "")
+        self._cached_open_class = None
+        self._last_saved_session_sig = ("", "", "", "")
         self._schedule_cache.clear()
         self._stats_cache = None
         self._calendar_cache = None
@@ -2101,6 +2143,25 @@ class DesktopController:
                     today_iso_now,
                     target_setting_id=target_setting_id,
                 )
+            if (
+                use_prefetched is None
+                and not status_only
+                and not target_setting_id
+                and cur_session is not None
+                and cur_sem
+                and isinstance(self._cached_open_class, dict)
+            ):
+                disk_open = self._cached_open_class
+                self._cached_open_class = None
+                if is_open_for_student(disk_open, today_iso=today_iso_now):
+                    use_prefetched = {
+                        "status": "status_only",
+                        "date_iso": today_iso_now,
+                        "semester_id": cur_sem,
+                        "classes": [dict(disk_open)],
+                        "session": cur_session,
+                        "speculative": True,
+                    }
             self._view = {
                 "screen": "loading",
                 "activeDay": "today",
@@ -2166,7 +2227,13 @@ class DesktopController:
                 st = outcome["status"]
                 date_label = _format_compact_date(date_iso, date_iso)
                 cal_meta = self._date_cal_meta(date_iso, classes)
-                self._persist_portal_session(username, sess_to_save, sem_to_save)
+                self._persist_portal_session(
+                    username,
+                    sess_to_save,
+                    sem_to_save,
+                    classes=classes,
+                    clear_open=(st in ("signed_in", "already_signed_in", "none_open")),
+                )
                 self._persist_offline_cache(username)
                 if st == "signed_in":
                     first = outcome["results"][0]
