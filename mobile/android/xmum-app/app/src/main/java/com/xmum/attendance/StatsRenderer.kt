@@ -21,6 +21,7 @@ internal object StatsRenderer {
         currentWeek: Int?,
         ui: UiFactory,
         onRefresh: () -> Unit,
+        animate: Boolean = true,
     ) {
         val p = ui.palette
         val head = LinearLayout(context).apply {
@@ -60,7 +61,15 @@ internal object StatsRenderer {
                 ).apply { marginEnd = ui.dp(2) }
             })
         }
-        head.addView(ui.makeIconButton(R.drawable.ic_refresh, "Refresh attendance stats", onRefresh))
+        lateinit var refBtn: FrameLayout
+        refBtn = ui.makeIconButton(R.drawable.ic_refresh, "Refresh attendance stats") {
+            if (!ui.isReducedMotion()) {
+                refBtn.rotation = 0f
+                refBtn.animate().rotation(360f).setDuration(460L).setInterpolator(ui.appleExpoOut).start()
+            }
+            onRefresh()
+        }
+        head.addView(refBtn)
         container.addView(head)
 
         if (summary.courses.isEmpty()) {
@@ -156,6 +165,7 @@ internal object StatsRenderer {
             barWrap.addView(track)
             barWrap.addView(fill)
             barWrap.addView(tick)
+            var barAnimated = false
             fun updateBarMetrics(w: Int) {
                 if (w <= 0) return
                 val lp = fill.layoutParams as FrameLayout.LayoutParams
@@ -167,6 +177,10 @@ internal object StatsRenderer {
                 val tickOffset = (w * summary.thresholdPercent / 100f) - ui.dp(1)
                 val isRtl = barWrap.layoutDirection == View.LAYOUT_DIRECTION_RTL
                 tick.translationX = if (isRtl) -tickOffset else tickOffset
+                if (animate && !barAnimated && targetW > 0) {
+                    barAnimated = true
+                    ui.animateBarSweep(fill, targetW, idx.coerceAtMost(5) * 45L, isRtl)
+                }
             }
             barWrap.addOnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
                 val w = right - left
@@ -184,6 +198,7 @@ internal object StatsRenderer {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             })
             container.addView(item)
+            if (animate) ui.animateStaggeredRow(item, idx)
         }
     }
 }

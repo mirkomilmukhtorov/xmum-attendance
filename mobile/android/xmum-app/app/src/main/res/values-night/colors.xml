@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="widget_title_color">#F5F5F7</color>
-    <color name="widget_subtitle_color">#A1A1A6</color>
+    <color name="widget_title_color">#F1F5F9</color>
+    <color name="widget_subtitle_color">#9CA7B8</color>
 </resources>

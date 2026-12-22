@@ -69,6 +69,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var segThumb: View
     private val segTabs = ArrayList<TextView>()
     private var segThumbAnimator: ObjectAnimator? = null
+    private var wifiDotPulseAnimator: ObjectAnimator? = null
+    private var lastNavTabIdx: Int = 1
+    private var lastNavDayOffset: Long = 0L
+    private var pendingNavDir: Int = 0
     private lateinit var mainScroll: ScrollView
     private lateinit var cardShell: LinearLayout
     private lateinit var cardContainer: LinearLayout
@@ -486,6 +490,11 @@ class MainActivity : AppCompatActivity() {
             }
             return
         }
+        val prevIdx = lastNavTabIdx
+        if (targetIdx >= 0) {
+            if (targetIdx != prevIdx) pendingNavDir = if (targetIdx > prevIdx) 1 else -1
+            lastNavTabIdx = targetIdx
+        }
         val isRtl = segContainer.layoutDirection == View.LAYOUT_DIRECTION_RTL
         val targetX = if (isRtl) -(tabW * targetIdx).toFloat() else (tabW * targetIdx).toFloat()
         if (!animate || reducedMotion) {
@@ -495,7 +504,7 @@ class MainActivity : AppCompatActivity() {
             segThumb.animate().alpha(1f).setDuration(160L).setInterpolator(ui.appleEaseOut).start()
             segThumbAnimator = ObjectAnimator.ofFloat(segThumb, View.TRANSLATION_X, segThumb.translationX, targetX).apply {
                 duration = 280L
-                interpolator = ui.appleEaseOut
+                interpolator = ui.appleExpoOut
                 start()
             }
         }
@@ -534,7 +543,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onPause() {
+        super.onPause()
+        wifiDotPulseAnimator?.cancel()
+        wifiDotPulseAnimator = null
+    }
+
     override fun onDestroy() {
+        wifiDotPulseAnimator?.cancel()
+        wifiDotPulseAnimator = null
         dismissActiveDialog()
         if (::updateBannerController.isInitialized) {
             updateBannerController.clearPendingRefs()
@@ -580,20 +597,37 @@ class MainActivity : AppCompatActivity() {
                 wifiChipText.text = ssid
                 wifiChipText.setTextColor(palette.accentText)
                 wifiChipWrap.background = ui.roundedBg(palette.surface, 999, palette.successBorder, 1)
+                if (!reducedMotion && wifiDotPulseAnimator == null) {
+                    wifiDotPulseAnimator = ObjectAnimator.ofFloat(wifiDotView, View.ALPHA, 1f, 0.42f, 1f).apply {
+                        duration = 2400L
+                        repeatCount = ObjectAnimator.INFINITE
+                        interpolator = ui.appleEaseOut
+                        start()
+                    }
+                }
             }
             ssid.isNotEmpty() -> {
+                wifiDotPulseAnimator?.cancel()
+                wifiDotPulseAnimator = null
+                wifiDotView.alpha = 1f
                 wifiDotView.background = ui.roundedBg(palette.warnFg, 999)
                 wifiChipText.text = if (ssid.length > 14) "${ssid.take(13)}…" else ssid
                 wifiChipText.setTextColor(palette.muted)
                 wifiChipWrap.background = ui.roundedBg(palette.surface, 999, palette.border, 1)
             }
             wifi.redacted || wifi.signalPct != null || wifi.band.isNotEmpty() -> {
+                wifiDotPulseAnimator?.cancel()
+                wifiDotPulseAnimator = null
+                wifiDotView.alpha = 1f
                 wifiDotView.background = ui.roundedBg(palette.infoFg, 999)
                 wifiChipText.text = "Wi-Fi"
                 wifiChipText.setTextColor(palette.muted)
                 wifiChipWrap.background = ui.roundedBg(palette.surface, 999, palette.border, 1)
             }
             else -> {
+                wifiDotPulseAnimator?.cancel()
+                wifiDotPulseAnimator = null
+                wifiDotView.alpha = 1f
                 wifiDotView.background = ui.roundedBg(palette.subtle, 999)
                 wifiChipText.text = "No Wi-Fi"
                 wifiChipText.setTextColor(palette.muted)
@@ -1323,6 +1357,10 @@ class MainActivity : AppCompatActivity() {
         checkinInFlight = false
         tabRequestInFlight = false
         showingError = false
+        if (offset != lastNavDayOffset) {
+            pendingNavDir = if (offset > lastNavDayOffset) 1 else -1
+            lastNavDayOffset = offset
+        }
         activeDayOffset = offset
         val dayKey = dayKeyForOffset(offset)
         updateSegmentedSelection(dayKey, animate = true)
@@ -1417,6 +1455,8 @@ class MainActivity : AppCompatActivity() {
     ) {
         showingError = false
         segContainer.visibility = View.VISIBLE
+        val dir = pendingNavDir
+        pendingNavDir = 0
         ScheduleCardRenderer.renderScheduleOnly(
             context = this,
             container = cardContainer,
@@ -1426,9 +1466,10 @@ class MainActivity : AppCompatActivity() {
             classes = classes,
             calendar = calendarCache,
             actions = scheduleActions,
+            animate = animate,
         )
         renderFooter()
-        if (animate) ui.animateContentReveal(cardContainer)
+        if (animate) ui.animateContentReveal(cardContainer, dir)
     }
 
     private fun loadStatsTab(forceRefresh: Boolean) {
@@ -1514,6 +1555,8 @@ class MainActivity : AppCompatActivity() {
     private fun renderStatsScreen(summary: AttendanceSummary, animate: Boolean = true) {
         showingError = false
         segContainer.visibility = View.VISIBLE
+        val dir = pendingNavDir
+        pendingNavDir = 0
         cardContainer.removeAllViews()
         StatsRenderer.render(
             context = this,
@@ -1522,9 +1565,10 @@ class MainActivity : AppCompatActivity() {
             currentWeek = calendarCache?.currentWeek,
             ui = ui,
             onRefresh = { loadStatsTab(forceRefresh = true) },
+            animate = animate,
         )
         renderFooter()
-        if (animate) ui.animateContentReveal(cardContainer)
+        if (animate) ui.animateContentReveal(cardContainer, dir)
     }
 
     private fun renderTodayOutcome(
@@ -1536,6 +1580,9 @@ class MainActivity : AppCompatActivity() {
     ) {
         showingError = false
         activeDayOffset = 0L
+        lastNavDayOffset = 0L
+        val dir = pendingNavDir
+        pendingNavDir = 0
         segContainer.visibility = View.VISIBLE
         headerMeta.text = "v${currentVersionName()} · $user"
         applyWifiChip(wifi)
@@ -1547,9 +1594,10 @@ class MainActivity : AppCompatActivity() {
             apMatch = apMatch,
             calendar = calendarCache,
             actions = scheduleActions,
+            animate = animate,
         )
         renderFooter()
-        if (animate) ui.animateContentReveal(cardContainer)
+        if (animate) ui.animateContentReveal(cardContainer, dir)
     }
 
     private fun renderErrorCard(headline: String, message: String, showWifiButton: Boolean) {

@@ -35,6 +35,7 @@ internal object ScheduleCardRenderer {
         classes: List<ClassSession>,
         calendar: AcademicCalendar?,
         actions: Actions,
+        animate: Boolean = true,
     ) {
         container.removeAllViews()
         val countText = if (classes.isNotEmpty()) "${classes.size} ${if (classes.size == 1) "class" else "classes"}" else ""
@@ -51,7 +52,7 @@ internal object ScheduleCardRenderer {
                 onStepOffset = actions.onStepOffset,
             )
         )
-        renderClassesList(context, container, ui, classes, dayOffset, actions.onCheckinClass)
+        renderClassesList(context, container, ui, classes, dayOffset, actions.onCheckinClass, animate = animate)
     }
 
     fun renderTodayOutcome(
@@ -62,6 +63,7 @@ internal object ScheduleCardRenderer {
         apMatch: ApMatchResult?,
         calendar: AcademicCalendar?,
         actions: Actions,
+        animate: Boolean = true,
     ) {
         val p = ui.palette
         container.removeAllViews()
@@ -99,15 +101,27 @@ internal object ScheduleCardRenderer {
                         ViewGroup.LayoutParams.WRAP_CONTENT
                     ).apply { bottomMargin = ui.dp(10) }
                 }
+                val badgeWrap = FrameLayout(context).apply {
+                    clipChildren = false
+                    clipToPadding = false
+                    layoutParams = LinearLayout.LayoutParams(ui.dp(38), ui.dp(38)).apply { marginEnd = ui.dp(10) }
+                }
+                val rippleRing = View(context).apply {
+                    background = ui.roundedBg(0x00000000, 999, p.accentText, 2)
+                    alpha = 0f
+                    layoutParams = FrameLayout.LayoutParams(ui.dp(34), ui.dp(34), Gravity.CENTER)
+                }
                 val checkDisc = FrameLayout(context).apply {
-                    background = ui.roundedBg(p.surface, 999)
-                    layoutParams = LinearLayout.LayoutParams(ui.dp(34), ui.dp(34)).apply { marginEnd = ui.dp(10) }
+                    background = ui.roundedBg(p.surface, 999, p.successBorder, 1)
+                    layoutParams = FrameLayout.LayoutParams(ui.dp(34), ui.dp(34), Gravity.CENTER)
                     addView(ImageView(context).apply {
                         setImageResource(R.drawable.ic_check)
                         setColorFilter(p.successFg)
                         layoutParams = FrameLayout.LayoutParams(ui.dp(18), ui.dp(18), Gravity.CENTER)
                     })
                 }
+                badgeWrap.addView(rippleRing)
+                badgeWrap.addView(checkDisc)
                 val bText = LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -126,9 +140,14 @@ internal object ScheduleCardRenderer {
                         setPadding(0, ui.dp(2), 0, 0)
                     })
                 }
-                banner.addView(checkDisc)
+                banner.clipChildren = false
+                banner.clipToPadding = false
+                banner.addView(badgeWrap)
                 banner.addView(bText)
                 container.addView(banner)
+                if (animate) {
+                    ui.animateCheckinConfirmation(banner, checkDisc, rippleRing)
+                }
             }
             "failed" -> {
                 val room = outcome.primaryClass?.roomName.orEmpty().ifBlank { "Classroom" }
@@ -175,7 +194,7 @@ internal object ScheduleCardRenderer {
             else -> Unit
         }
 
-        renderClassesList(context, container, ui, outcome.classes, 0L, actions.onCheckinClass)
+        renderClassesList(context, container, ui, outcome.classes, 0L, actions.onCheckinClass, animate = animate)
     }
 
     fun renderErrorCard(
@@ -347,6 +366,7 @@ internal object ScheduleCardRenderer {
         classes: List<ClassSession>,
         dayOffset: Long,
         onCheckinClass: (settingId: String?) -> Unit,
+        animate: Boolean = true,
     ) {
         val p = ui.palette
         if (classes.isEmpty()) {
@@ -439,6 +459,7 @@ internal object ScheduleCardRenderer {
                 row.addView(ui.makePill(badgeTxt, bBg, bFg))
             }
             container.addView(row)
+            if (animate) ui.animateStaggeredRow(row, idx)
         }
     }
 }

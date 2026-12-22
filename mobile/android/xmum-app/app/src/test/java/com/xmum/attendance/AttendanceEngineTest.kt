@@ -495,8 +495,11 @@ class AttendanceEngineTest {
         assertFalse(ThemePalette.LIGHT.isDarkMode)
         assertTrue(ThemePalette.DARK.isDarkMode)
         assertEquals(0xFFF5F5F7.toInt(), ThemePalette.LIGHT.bg)
-        assertEquals(0xFF000000.toInt(), ThemePalette.DARK.bg)
-        assertEquals(0xFF3A3A3C.toInt(), ThemePalette.DARK.thumbBg)
+        assertEquals(0xFF0B0E14.toInt(), ThemePalette.DARK.bg)
+        assertEquals(0xFF141923.toInt(), ThemePalette.DARK.surface)
+        assertEquals(0xFF2A3346.toInt(), ThemePalette.DARK.thumbBg)
+        assertEquals(0xFF108253.toInt(), ThemePalette.DARK.primary)
+        assertEquals(0xFF3EE0A0.toInt(), ThemePalette.DARK.accentText)
         assertEquals(Pair(ThemePalette.DARK.successBg, ThemePalette.DARK.successFg), ThemePalette.DARK.toneColors("success"))
         assertEquals(Pair(ThemePalette.LIGHT.dangerBg, ThemePalette.LIGHT.dangerFg), ThemePalette.LIGHT.toneColors("danger"))
         assertEquals(Pair(ThemePalette.LIGHT.neutralBg, ThemePalette.LIGHT.neutralFg), ThemePalette.LIGHT.toneColors("other"))
@@ -504,8 +507,8 @@ class AttendanceEngineTest {
 
     @Test
     fun wave6BuildConfigVersionAndUnpaddedBssidAndManifestHardening() {
-        assertEquals("1.9.25", BuildConfig.VERSION_NAME)
-        assertEquals(10925, BuildConfig.VERSION_CODE)
+        assertEquals("1.9.26", BuildConfig.VERSION_NAME)
+        assertEquals(10926, BuildConfig.VERSION_CODE)
         assertEquals("bc:62:0e:09:fe:41", RoomApManager.normalizeBssid("bc:62:e:9:fe:41"))
         assertEquals("00:0a:0b:0c:0d:0e", RoomApManager.normalizeBssid("0:a:b:c:d:e"))
         assertEquals("", RoomApManager.normalizeBssid("00:00:00:00:00:00"))

@@ -7282,12 +7282,12 @@ assert.strictEqual(mod.formatCompactDateIos("2026-12-17"), "Thu, 17 Dec");
         site_html = (repo_root / "docs" / "index.html").read_text(encoding="utf-8")
         self.assertNotIn(".plat-ic, .chip-ic {\n        filter: invert(1)", site_html)
         self.assertIn(".plat-ic--apple,\n      .plat-ic--ios,\n      .chip-ic--apple,\n      .chip-ic--ios {", site_html)
-        self.assertIn("--seg-thumb: #3a3a3c;", site_html)
+        self.assertIn("--seg-thumb: #2a3346;", site_html)
         desk_html = (repo_root / "xmum_attendance" / "ui_assets" / "desktop.html").read_text(encoding="utf-8")
-        self.assertIn("--toast-bg: rgba(44, 44, 46, 0.96);", desk_html)
-        self.assertIn("--seg-thumb: #3a3a3c;", desk_html)
+        self.assertIn("--toast-bg: rgba(30, 37, 51, 0.96);", desk_html)
+        self.assertIn("--seg-thumb: #2a3346;", desk_html)
         run_html = (repo_root / "docs" / "run.html").read_text(encoding="utf-8")
-        self.assertGreater(run_html.rindex("background: #14532d;"), run_html.index("background: #d1f0e1;"))
+        self.assertGreater(run_html.rindex("background: #134e37;"), run_html.index("background: #d1f0e1;"))
 
     def test_wave5_bug_hunt_and_architecture_regressions(self):
         """Regression suite for Wave 5 bug fixes, dead-code removals, and shared architecture."""
