@@ -504,8 +504,8 @@ class AttendanceEngineTest {
 
     @Test
     fun wave6BuildConfigVersionAndUnpaddedBssidAndManifestHardening() {
-        assertEquals("1.9.23", BuildConfig.VERSION_NAME)
-        assertEquals(10923, BuildConfig.VERSION_CODE)
+        assertEquals("1.9.24", BuildConfig.VERSION_NAME)
+        assertEquals(10924, BuildConfig.VERSION_CODE)
         assertEquals("bc:62:0e:09:fe:41", RoomApManager.normalizeBssid("bc:62:e:9:fe:41"))
         assertEquals("00:0a:0b:0c:0d:0e", RoomApManager.normalizeBssid("0:a:b:c:d:e"))
         assertEquals("", RoomApManager.normalizeBssid("00:00:00:00:00:00"))

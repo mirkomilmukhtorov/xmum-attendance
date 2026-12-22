@@ -7858,7 +7858,7 @@ assert.strictEqual(mod.classifyClassBadge(locked, 0, {{ dateISO: "2026-12-10", t
 
         with mock.patch.object(app_mod, "ensure_campus_wifi", fake_wifi_defer), \
              mock.patch.object(app_mod, "_REAL_ENSURE_CAMPUS_WIFI", fake_wifi_defer), \
-             mock.patch.object(wifi_mod, "_default_lookup", return_value="10.72.99.5"), \
+             mock.patch("xmum_attendance.wifi.socket.gethostbyname", return_value="10.72.99.5"), \
              mock.patch.object(wifi_mod, "_macos_iface_ip", return_value="10.72.99.5"), \
              mock.patch.object(app_mod, "check_room_ap_match", return_value={"status": "unknown"}), \
              mock.patch.object(app_mod, "run_attendance_checkin", side_effect=fake_checkin_defer), \
