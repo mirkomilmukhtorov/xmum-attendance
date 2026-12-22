@@ -217,6 +217,152 @@ def _keychain_native_save(service: str, account: str, password: str) -> bool:
                 pass
 
 
+# ---- macOS machine-bound file secret store (no Keychain => no password prompts) ----
+_SECRET_STORE_LOCK = threading.RLock()
+_MACHINE_KEY_CACHE: Optional[bytes] = None
+
+
+def _file_secrets_enabled() -> bool:
+    return sys.platform == "darwin" and (bool(getattr(sys, "frozen", False)) or os.environ.get("XMUM_FILE_SECRETS") == "1")
+
+
+def _secret_store_path() -> Path:
+    override = os.environ.get("XMUM_SECRET_STORE_PATH")
+    if override:
+        return Path(override)
+    return Path.home() / ".xmum-attendance-secrets.json"
+
+
+def _machine_key() -> bytes:
+    """32-byte key bound to this Mac (IOPlatformUUID) + user; never leaves the device."""
+    global _MACHINE_KEY_CACHE
+    if _MACHINE_KEY_CACHE is not None:
+        return _MACHINE_KEY_CACHE
+    import hashlib
+
+    hw = ""
+    try:
+        rc, out, _ = run_cmd(["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"], timeout=5)
+        m = re.search(r'"IOPlatformUUID"\s*=\s*"([^"]+)"', out or "")
+        if rc == 0 and m:
+            hw = m.group(1)
+    except Exception:
+        pass
+    seed = f"xmum-attendance|v1|{hw}|{os.getuid() if hasattr(os, 'getuid') else ''}|{Path.home()}"
+    _MACHINE_KEY_CACHE = hashlib.pbkdf2_hmac("sha256", seed.encode("utf-8"), b"xmum-attendance-secret-store", 120_000, 32)
+    return _MACHINE_KEY_CACHE
+
+
+def _stream_xor(key: bytes, nonce: bytes, data: bytes) -> bytes:
+    import hashlib
+    import hmac
+
+    out = bytearray()
+    counter = 0
+    while len(out) < len(data):
+        out += hmac.new(key, nonce + counter.to_bytes(8, "big"), hashlib.sha256).digest()
+        counter += 1
+    return bytes(a ^ b for a, b in zip(data, out))
+
+
+def _seal_secret(plaintext: str) -> str:
+    import hashlib
+    import hmac
+
+    key = _machine_key()
+    nonce = os.urandom(16)
+    ct = _stream_xor(key, nonce, plaintext.encode("utf-8"))
+    tag = hmac.new(key, b"mac" + nonce + ct, hashlib.sha256).digest()
+    return base64.b64encode(nonce + ct + tag).decode("ascii")
+
+
+def _open_secret(token: str) -> Optional[str]:
+    import hashlib
+    import hmac
+
+    try:
+        raw = base64.b64decode(token.encode("ascii"))
+        nonce, ct, tag = raw[:16], raw[16:-32], raw[-32:]
+        key = _machine_key()
+        if not hmac.compare_digest(tag, hmac.new(key, b"mac" + nonce + ct, hashlib.sha256).digest()):
+            return None
+        return _stream_xor(key, nonce, ct).decode("utf-8")
+    except Exception:
+        return None
+
+
+def _read_secret_store() -> Dict[str, Any]:
+    path = _secret_store_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            items = data.get("items")
+            return {"migrated": bool(data.get("migrated")), "items": dict(items) if isinstance(items, dict) else {}}
+    except Exception:
+        pass
+    return {"migrated": False, "items": {}}
+
+
+def _write_secret_store(store: Dict[str, Any]) -> None:
+    atomic_write_json(_secret_store_path(), store, platform="darwin")
+
+
+def _file_secret_get(service: str, account: str) -> Optional[str]:
+    with _SECRET_STORE_LOCK:
+        token = _read_secret_store()["items"].get(f"{service}|{account}")
+    return _open_secret(token) if token else None
+
+
+def _file_secret_any(service: str) -> Tuple[str, str]:
+    with _SECRET_STORE_LOCK:
+        items = _read_secret_store()["items"]
+    for k, token in items.items():
+        svc, _, acct = k.partition("|")
+        if svc == service:
+            pw = _open_secret(token)
+            if pw:
+                return acct, pw
+    return "", ""
+
+
+def _file_secret_set(service: str, account: str, password: str, *, mark_migrated: bool = True) -> bool:
+    try:
+        with _SECRET_STORE_LOCK:
+            store = _read_secret_store()
+            store["items"][f"{service}|{account}"] = _seal_secret(password)
+            if mark_migrated:
+                store["migrated"] = True
+            _write_secret_store(store)
+        return _file_secret_get(service, account) == password
+    except Exception:
+        return False
+
+
+def _file_secret_delete(service: str, account: Optional[str]) -> None:
+    try:
+        with _SECRET_STORE_LOCK:
+            store = _read_secret_store()
+            if account:
+                store["items"].pop(f"{service}|{account}", None)
+            else:
+                store["items"] = {k: v for k, v in store["items"].items() if not k.startswith(f"{service}|")}
+            store["migrated"] = True  # never resurrect deleted secrets from the legacy Keychain
+            _write_secret_store(store)
+    except Exception:
+        pass
+
+
+def _file_secret_mark_migrated() -> None:
+    try:
+        with _SECRET_STORE_LOCK:
+            store = _read_secret_store()
+            if not store["migrated"]:
+                store["migrated"] = True
+                _write_secret_store(store)
+    except Exception:
+        pass
+
+
 def clear_keychain_mem_cache() -> None:
     """Clear the in-process macOS Keychain read cache."""
     with _KEYCHAIN_CACHE_LOCK:
@@ -369,6 +515,19 @@ def _keychain_delete(
     runner = run_fn or _default_security_run
     use_mem = run_fn is None or run_fn is _default_security_run
     clean_acct = str(account or "").strip().upper()
+    if run_fn is None and _file_secrets_enabled():
+        _file_secret_delete(service, clean_acct or None)
+        with _KEYCHAIN_CACHE_LOCK:
+            if clean_acct:
+                _KEYCHAIN_MEM_CACHE.pop((service, clean_acct), None)
+                hit = _KEYCHAIN_ANY_CACHE.get(service)
+                if hit and hit[0] == clean_acct:
+                    _KEYCHAIN_ANY_CACHE.pop(service, None)
+            else:
+                for k in [key for key in _KEYCHAIN_MEM_CACHE if key[0] == service]:
+                    _KEYCHAIN_MEM_CACHE.pop(k, None)
+                _KEYCHAIN_ANY_CACHE.pop(service, None)
+        return
     if use_mem:
         with _KEYCHAIN_CACHE_LOCK:
             if clean_acct:
@@ -398,6 +557,13 @@ def _keychain_save(
     runner = run_fn or _default_security_run
     use_mem = run_fn is None or run_fn is _default_security_run
     clean_u = str(username or "").strip().upper()
+    if run_fn is None and _file_secrets_enabled():
+        if _file_secret_set(service, clean_u, password):
+            with _KEYCHAIN_CACHE_LOCK:
+                _KEYCHAIN_MEM_CACHE[(service, clean_u)] = (clean_u, password)
+                _KEYCHAIN_ANY_CACHE[service] = (clean_u, password)
+            return True
+        return False
     if sys.platform == "darwin" and run_fn is None and getattr(sys, "frozen", False):
         if _keychain_native_save(service, clean_u, password):
             with _KEYCHAIN_CACHE_LOCK:
@@ -421,6 +587,34 @@ def _keychain_save(
     return ok
 
 
+def _legacy_keychain_read(service: str, account: str) -> Tuple[str, str]:
+    """Read a pre-1.9.30 Keychain item once. Marks migration done when the item is simply absent."""
+    acct = account
+    if not acct:
+        rc, out, _ = _default_security_run(["find-generic-password", "-s", service], None)
+        if rc == 44:
+            _file_secret_mark_migrated()
+            return "", ""
+        m = _ACCT_RE.search(out or "") if rc == 0 else None
+        if not m:
+            return "", ""
+        acct = m.group(1).strip()
+    acct = acct.upper()
+    pw = _keychain_native_load(service, acct)
+    if not pw:
+        rc, out, _ = _default_security_run(["find-generic-password", "-s", service, "-a", acct, "-w"], None)
+        if rc == 44:
+            _file_secret_mark_migrated()
+            return "", ""
+        if rc != 0:
+            return "", ""
+        try:
+            pw = _decode_keychain_secret(out)
+        except Exception:
+            return "", ""
+    return (acct, pw) if pw else ("", "")
+
+
 def _keychain_load(
     service: str = KEYCHAIN_SERVICE,
     account: Optional[str] = None,
@@ -442,6 +636,33 @@ def _keychain_load(
                 hit = _KEYCHAIN_ANY_CACHE.get(service)
                 if hit is not None:
                     return hit
+    file_mode = run_fn is None and _file_secrets_enabled()
+    if file_mode:
+        if lookup_acct:
+            pw = _file_secret_get(service, lookup_acct)
+            if pw:
+                with _KEYCHAIN_CACHE_LOCK:
+                    _KEYCHAIN_MEM_CACHE[(service, lookup_acct)] = (lookup_acct, pw)
+                    _KEYCHAIN_ANY_CACHE.setdefault(service, (lookup_acct, pw))
+                return lookup_acct, pw
+        else:
+            fa, fp = _file_secret_any(service)
+            if fa and fp:
+                with _KEYCHAIN_CACHE_LOCK:
+                    _KEYCHAIN_MEM_CACHE[(service, fa)] = (fa, fp)
+                    _KEYCHAIN_ANY_CACHE.setdefault(service, (fa, fp))
+                return fa, fp
+        if _read_secret_store()["migrated"]:
+            return "", ""
+        # One-time migration from the legacy Keychain item (may prompt once), then never touch Keychain again.
+        legacy_u, legacy_p = _legacy_keychain_read(service, lookup_acct)
+        if legacy_u and legacy_p:
+            if _file_secret_set(service, legacy_u, legacy_p, mark_migrated=False):
+                with _KEYCHAIN_CACHE_LOCK:
+                    _KEYCHAIN_MEM_CACHE[(service, legacy_u)] = (legacy_u, legacy_p)
+                    _KEYCHAIN_ANY_CACHE.setdefault(service, (legacy_u, legacy_p))
+            return legacy_u, legacy_p
+        return "", ""
     if not lookup_acct:
         rc_meta, meta_out, _ = runner(["find-generic-password", "-s", service], None)
         if rc_meta != 0:
