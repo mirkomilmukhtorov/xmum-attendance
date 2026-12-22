@@ -81,6 +81,10 @@ def _get_macos_security_ctx() -> Optional[Dict[str, Any]]:
             sec_del.argtypes = [ctypes.c_void_p]
             sec_del.restype = ctypes.c_int32
 
+            sec_access_create = sec.SecAccessCreate
+            sec_access_create.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+            sec_access_create.restype = ctypes.c_int32
+
             def _sym(lib: Any, name: str) -> Any:
                 return ctypes.c_void_p.in_dll(lib, name).value
 
@@ -95,6 +99,8 @@ def _get_macos_security_ctx() -> Optional[Dict[str, Any]]:
                 "sec_copy": sec_copy,
                 "sec_add": sec_add,
                 "sec_del": sec_del,
+                "sec_access_create": sec_access_create,
+                "kSecAttrAccess": _sym(sec, "kSecAttrAccess"),
                 "key_cbs": ctypes.c_void_p.in_dll(cf, "kCFTypeDictionaryKeyCallBacks"),
                 "val_cbs": ctypes.c_void_p.in_dll(cf, "kCFTypeDictionaryValueCallBacks"),
                 "kCFBooleanTrue": _sym(cf, "kCFBooleanTrue"),
@@ -188,6 +194,15 @@ def _keychain_native_save(service: str, account: str, password: str) -> bool:
         ctx["cf_dict_set"](aq, ctx["kSecAttrService"], svc_cf)
         ctx["cf_dict_set"](aq, ctx["kSecAttrAccount"], acct_cf)
         ctx["cf_dict_set"](aq, ctx["kSecValueData"], val_cf)
+        # Open ACL (NULL trusted-app list = any app) so app updates / re-signing never re-trigger the
+        # Keychain password prompt. Item stays encrypted in the user's login keychain.
+        access = ctypes.c_void_p(0)
+        desc_cf = ctx["cf_str"](None, b"XMUM Attendance", 0x08000100)
+        if desc_cf:
+            refs.append(desc_cf)
+            if int(ctx["sec_access_create"](desc_cf, None, ctypes.byref(access))) == _ERR_SEC_SUCCESS and access.value:
+                refs.append(access.value)
+                ctx["cf_dict_set"](aq, ctx["kSecAttrAccess"], access.value)
         st = int(ctx["sec_add"](aq, None))
         if st != _ERR_SEC_SUCCESS:
             return False
@@ -453,6 +468,12 @@ def _keychain_load(
     except Exception:
         return "", ""
     if clean_acct and password:
+        if sys.platform == "darwin" and run_fn is None and getattr(sys, "frozen", False):
+            # One-time migration: re-store with an open ACL so future launches never prompt.
+            try:
+                _keychain_native_save(service, clean_acct, password)
+            except Exception:
+                pass
         if use_mem:
             with _KEYCHAIN_CACHE_LOCK:
                 _KEYCHAIN_MEM_CACHE[(service, clean_acct)] = (clean_acct, password)

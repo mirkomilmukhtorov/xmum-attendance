@@ -193,3 +193,22 @@ installers/
   - Supports both exact BSSID matches and 32-MAC dual-band physical AP hardware-block fallback (plus unpadded macOS/Apple `ether_ntoa` MAC normalization).
   - Once per 24 hours (unless `--no-ap-sync` / `syncAp: false` is set), sends an anonymous active-install heartbeat (`{installId, platform, appVersion}` using a random local UUID) for aggregate stats at `/api/v1/stats`.
 - Core Python engine uses pure stdlib (zero third-party runtime dependencies on macOS/Linux/CLI; `pywebview` is bundled only for the Windows WebView2 executable) — every line is auditable in [`xmum_attendance/`](xmum_attendance/) and [`server/`](server/).
+
+---
+
+## Code Signing Policy
+
+Free code signing for Windows releases is provided by [SignPath.io](https://signpath.io), with the certificate from the [SignPath Foundation](https://signpath.org).
+
+- **Scope:** only `XMUM-Attendance-Windows.exe`, built from this repository's source by the public GitHub Actions workflow [`release.yml`](.github/workflows/release.yml) on `v*` tags. No third-party or closed-source binaries are signed.
+- **Roles:** Author, Reviewer and Approver: [@mirkomilmukhtorov](https://github.com/mirkomilmukhtorov) (project owner). Every signing request is approved manually.
+- **Open source:** licensed under the [MIT License](LICENSE).
+
+### Privacy Policy
+
+This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. Specifically:
+
+- Your XMUM Student ID and password are stored only on your device and sent only to the official XMUM CAS / Academic Portal and Campus Wi-Fi (Srun) servers to sign you in.
+- The optional Room-AP registry shares only anonymous classroom/AP data, and a once-daily anonymous install heartbeat (random local UUID, platform, app version). Both can be disabled (see above). No Student ID, password, or identity is ever sent.
+- The app checks GitHub Releases for updates and downloads them with SHA-256 verification.
+- No advertising, analytics, or tracking of any kind is included.
