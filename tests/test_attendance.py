@@ -7621,6 +7621,619 @@ assert.strictEqual(mod.classifyClassBadge(locked, 0, {{ dateISO: "2026-12-10", t
             proc6 = subprocess.run(["node", "-e", node_w6], capture_output=True, text=True, check=False)
             self.assertEqual(proc6.returncode, 0, f"iOS Wave 6 node test failed:\n{proc6.stderr}\n{proc6.stdout}")
 
+    def test_desktop_fast_signin_optimizations(self):
+        import argparse
+        import http.client
+        import socket
+        import xmum_attendance.app as app_mod
+        import xmum_attendance.client as client_mod
+        import xmum_attendance.credentials as creds_mod
+        import xmum_attendance.desktop_bridge as bridge_mod
+        import xmum_attendance.room_ap as room_ap_mod
+        import xmum_attendance.srun as srun_mod
+        import xmum_attendance.wifi as wifi_mod
+
+        # 1. Persisted portal session cache: save/load/TTL/semester fallback/clear
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "portal_session.json"
+            base_t = 1_770_000_000.0
+            payload = {
+                "auth_token": "tok-abc-123",
+                "cookies": [{"name": "JSESSIONID", "value": "sid-9", "domain": "acad.xmu.edu.my", "path": "/"}],
+                "extra_headers": {"X-Custom": "1"},
+            }
+            creds_mod.save_portal_session("cst2309001", payload, semester_id="2026/09", cache_path=sp, platform="darwin", now_ts=base_t)
+            # Fresh hit (<4h): full session + semester
+            hit = creds_mod.load_portal_session("CST2309001", cache_path=sp, platform="darwin", now_ts=base_t + 600)
+            self.assertIsNotNone(hit)
+            self.assertTrue(hit["session_valid"])
+            self.assertEqual(hit["auth_token"], "tok-abc-123")
+            self.assertEqual(hit["semester_id"], "2026/09")
+            self.assertEqual(hit["cookies"][0]["name"], "JSESSIONID")
+
+            # After 4h session TTL (<14d): semester_id survives, auth_token expired
+            sem_only = creds_mod.load_portal_session("CST2309001", cache_path=sp, platform="darwin", now_ts=base_t + 5 * 3600)
+            self.assertIsNotNone(sem_only)
+            self.assertFalse(sem_only["session_valid"])
+            self.assertEqual(sem_only["semester_id"], "2026/09")
+            self.assertNotIn("auth_token", sem_only)
+
+            # After 14d semester TTL: fully expired
+            expired = creds_mod.load_portal_session("CST2309001", cache_path=sp, platform="darwin", now_ts=base_t + 15 * 86400)
+            self.assertIsNone(expired)
+
+            # Clear specific user only
+            creds_mod.save_portal_session("CST2309002", payload, semester_id="2026/09", cache_path=sp, platform="darwin", now_ts=base_t)
+            creds_mod.clear_portal_session("CST2309001", cache_path=sp, platform="darwin")
+            self.assertIsNone(creds_mod.load_portal_session("CST2309001", cache_path=sp, platform="darwin", now_ts=base_t + 10))
+            self.assertIsNotNone(creds_mod.load_portal_session("CST2309002", cache_path=sp, platform="darwin", now_ts=base_t + 10))
+
+        # 2. serialize_portal_session + restore_portal_session cookie round-trip
+        tr0 = client_mod.HttpTransport(timeout=2.0)
+        tr0.import_cookies([{"name": "SESSION", "value": "s-42", "domain": "acad.xmu.edu.my", "path": "/"}])
+        sess0 = {"auth_token": "bearer-xyz", "transport": tr0, "extra_headers": {"X-Test": "ok"}}
+        ser = client_mod.serialize_portal_session(sess0, semester_id="2026/09")
+        self.assertIsNotNone(ser)
+        restored = client_mod.restore_portal_session(ser, prewarm=False)
+        self.assertIsNotNone(restored)
+        self.assertEqual(restored["auth_token"], "bearer-xyz")
+        self.assertEqual(restored["transport"].get_cookie("SESSION"), "s-42")
+        client_mod.close_session(sess0)
+        client_mod.close_session(restored)
+
+        # 3. HttpTransport.prewarm() opens once, sets TCP_NODELAY, and subsequent request() reuses exact socket
+        created_conns = []
+        nodelay_calls = []
+
+        class _MockSock:
+            def setsockopt(self, level, optname, value):
+                nodelay_calls.append((level, optname, value))
+
+        class _PrewarmResp:
+            status = 200
+            will_close = False
+            msg = http.client.HTTPMessage()
+
+            def read(self):
+                return b'{"fast":true}'
+
+            def getheaders(self):
+                return [("Content-Type", "application/json")]
+
+        class _PrewarmConn:
+            def __init__(self, host, port, **kw):
+                self.host = host
+                self.port = port
+                self.sock = None
+                self.connected = 0
+                self.requests = 0
+                self.closed = False
+                created_conns.append(self)
+
+            def connect(self):
+                self.connected += 1
+                self.sock = _MockSock()
+
+            def request(self, *a, **kw):
+                self.requests += 1
+
+            def getresponse(self):
+                return _PrewarmResp()
+
+            def close(self):
+                self.closed = True
+
+        tr_pre = client_mod.HttpTransport(timeout=2.0)
+        with mock.patch("xmum_attendance.client.http.client.HTTPSConnection", _PrewarmConn):
+            self.assertTrue(tr_pre.prewarm("https://acad.xmu.edu.my"))
+            self.assertEqual(len(created_conns), 1)
+            self.assertEqual(created_conns[0].connected, 1)
+            self.assertTrue(any(opt == socket.TCP_NODELAY and val == 1 for _, opt, val in nodelay_calls))
+            st_p, _, raw_p = tr_pre.request("https://acad.xmu.edu.my/api/ping")
+        self.assertEqual(st_p, 200)
+        self.assertEqual(raw_p, b'{"fast":true}')
+        self.assertEqual(len(created_conns), 1, "request() must reuse the pre-warmed socket without opening a 2nd connection")
+        self.assertEqual(created_conns[0].requests, 1)
+        tr_pre.close()
+        self.assertTrue(created_conns[0].closed)
+        self.assertFalse(tr_pre.prewarm("https://acad.xmu.edu.my"))
+
+        # 4. run_attendance_checkin(verify=False) skips 2nd query/opt on success, verifies on failure, and re-auths on expired session
+        today_iso = client_mod.get_kl_now()[0]
+        open_row = {
+            "settingId": "set-fast-1",
+            "courseCode": "SWE301",
+            "courseName": "Fast Systems",
+            "roomName": "A2-301",
+            "roomNumber": "301",
+            "arrangeDate": today_iso,
+            "startClassTime": "00:00",
+            "endClassTime": "23:59",
+            "attendanceStatus": "0",
+            "studentCourseSign": "1",
+        }
+        warm_sess = {"auth_token": "warm-tok", "transport": object()}
+        prefetched_in = {"status": "status_only", "date_iso": today_iso, "semester_id": "2026/09", "classes": [dict(open_row)], "session": warm_sess}
+
+        fetch_calls = []
+        submit_calls = []
+        with mock.patch.object(client_mod, "fetch_daily_classes", side_effect=lambda *a, **kw: (fetch_calls.append(1) or [dict(open_row)])), \
+             mock.patch.object(client_mod, "submit_attendance", side_effect=lambda *a, **kw: (submit_calls.append(1) or {"meta": {"statusCode": 200}, "data": True})):
+            res_fast = client_mod.run_attendance_checkin(
+                "CST2309001", "pw", session=warm_sess, semester_id="2026/09", prefetched=prefetched_in, verify=False
+            )
+        self.assertEqual(res_fast["status"], "signed_in")
+        self.assertTrue(res_fast.get("needs_verify"))
+        self.assertEqual(len(submit_calls), 1)
+        self.assertEqual(len(fetch_calls), 0, "verify=False with prefetched must do 1 POST and 0 query/opt calls")
+        self.assertEqual(res_fast["classes"][0]["attendanceStatus"], "1")
+
+        # Ambiguous/failed submit with verify=False MUST still verify via fetch_daily_classes
+        fetch_calls.clear()
+        with mock.patch.object(client_mod, "fetch_daily_classes", side_effect=lambda *a, **kw: (fetch_calls.append(1) or [dict(open_row)])), \
+             mock.patch.object(client_mod, "submit_attendance", return_value={"meta": {"statusCode": 500, "message": "Not in class"}, "data": None}):
+            res_ambig = client_mod.run_attendance_checkin(
+                "CST2309001", "pw", session=warm_sess, semester_id="2026/09", prefetched=prefetched_in, verify=False
+            )
+        self.assertEqual(res_ambig["status"], "failed")
+        self.assertEqual(len(fetch_calls), 1)
+
+        # Expired cached session during prefetched submit transparently re-authenticates once and succeeds
+        fresh_sess = {"auth_token": "fresh-tok", "transport": object()}
+        submit_attempts = {"n": 0}
+        reauth_calls = []
+
+        def flaky_submit(sess, *a, **kw):
+            submit_attempts["n"] += 1
+            if submit_attempts["n"] == 1:
+                raise client_mod.PortalError("Session expired (HTTP 401)")
+            self.assertIs(sess, fresh_sess)
+            return {"meta": {"statusCode": 200}, "data": True}
+
+        with mock.patch.object(client_mod, "login_cas_http", side_effect=lambda *a, **kw: (reauth_calls.append(1) or fresh_sess)), \
+             mock.patch.object(client_mod, "submit_attendance", side_effect=flaky_submit), \
+             mock.patch.object(client_mod, "close_session"):
+            res_reauth = client_mod.run_attendance_checkin(
+                "CST2309001", "pw", session=warm_sess, semester_id="2026/09", prefetched=prefetched_in, verify=False
+            )
+        self.assertEqual(res_reauth["status"], "signed_in")
+        self.assertEqual(len(reauth_calls), 1)
+        self.assertEqual(submit_attempts["n"], 2)
+        self.assertIs(res_reauth["session"], fresh_sess)
+
+        # 5. ensure_campus_wifi(defer_srun=True) returns immediately on 10.x IP with 0 subprocesses & 0 Srun calls
+        run_hits = []
+        srun_hits = []
+        w_fast = wifi_mod.ensure_campus_wifi(
+            lookup_fn=lambda _h: "10.72.99.5",
+            run_fn=lambda cmd: (run_hits.append(cmd) or (0, "", "")),
+            platform="darwin",
+            preferred_ssid="Student",
+            wifi_username="CST2309001",
+            wifi_password="pw",
+            srun_login_fn=lambda *a, **kw: (srun_hits.append(1) or {"ok": True}),
+            defer_srun=True,
+        )
+        self.assertTrue(w_fast["already_on_campus"])
+        self.assertTrue(w_fast["on_campus"])
+        self.assertTrue(w_fast.get("srun_deferred"))
+        self.assertEqual(w_fast.get("ssid"), "Student")
+        self.assertEqual(run_hits, [])
+        self.assertEqual(srun_hits, [])
+
+        # 6. should_skip_wifi_refresh(optimistic=True, local_ap_only=True) avoids VPS & tries sign-in on unknown/redacted,
+        #    while still returning False on different_ap
+        ap_sync_args = []
+        for status_val, expect_skip in (("unknown", True), ("redacted", True), ("matched", True), ("different_ap", False)):
+            ap_sync_args.clear()
+            skip_res, _ = wifi_mod.should_skip_wifi_refresh(
+                [dict(open_row)],
+                sync_enabled=True,
+                check_ap_fn=lambda room, sync_enabled=True: (ap_sync_args.append(sync_enabled) or {"status": status_val}),
+                optimistic=True,
+                local_ap_only=True,
+            )
+            self.assertEqual(skip_res, expect_skip, f"status={status_val}")
+            self.assertEqual(ap_sync_args, [False], "local_ap_only=True must force sync_enabled=False")
+
+        # 7. _run_checkin_with_ap_refresh recovers via direct Srun login when srun_deferred hits a captive-portal error
+        wifi_calls = []
+        checkin_calls = []
+        srun_done = {"ok": False}
+
+        def fake_wifi_defer(**kw):
+            wifi_calls.append(dict(kw))
+            if kw.get("defer_srun"):
+                return {"already_on_campus": True, "on_campus": True, "ssid": "Student", "srun_deferred": True}
+            srun_done["ok"] = True
+            return {"already_on_campus": True, "on_campus": True, "ssid": "Student", "provisioned": True, "srun_authenticated": True}
+
+        def fake_checkin_defer(**kw):
+            checkin_calls.append(dict(kw))
+            if not srun_done["ok"]:
+                raise client_mod.PortalError("Network error: captive portal reset")
+            return {"status": "signed_in", "classes": [dict(open_row, attendanceStatus="1")], "results": [open_row], "session": fresh_sess, "semester_id": "2026/09"}
+
+        with mock.patch.object(app_mod, "ensure_campus_wifi", fake_wifi_defer), \
+             mock.patch.object(app_mod, "_REAL_ENSURE_CAMPUS_WIFI", fake_wifi_defer), \
+             mock.patch.object(app_mod, "check_room_ap_match", return_value={"status": "unknown"}), \
+             mock.patch.object(app_mod, "run_attendance_checkin", side_effect=fake_checkin_defer), \
+             mock.patch.object(app_mod, "_read_last_wifi_user", return_value="CST2309001"), \
+             mock.patch.object(app_mod, "_record_last_wifi_user"):
+            out_srun, w_srun = app_mod._run_checkin_with_ap_refresh(
+                "CST2309001", "pw", do_refresh=True, prefetched=prefetched_in
+            )
+        self.assertEqual(out_srun["status"], "signed_in")
+        self.assertTrue(w_srun.get("srun_authenticated"))
+        self.assertEqual(len(wifi_calls), 2)
+        self.assertEqual(len(checkin_calls), 2, "must fail fast on 1st captive-portal attempt without sleeping 4.5s")
+        self.assertTrue(wifi_calls[0].get("defer_srun"))
+        self.assertFalse(wifi_calls[1].get("defer_srun"))
+        self.assertFalse(wifi_calls[1].get("force_refresh"), "must authenticate Srun without toggling Wi-Fi off/on")
+
+        # 8. srun._default_srun_get uses shared keep-alive HttpTransport
+        srun_tr = srun_mod._get_srun_transport(4.0)
+        with mock.patch.object(srun_tr, "request", return_value=(200, {}, b'cb({"error":"ok"})')) as m_srun_req:
+            body1 = srun_mod._default_srun_get("http://172.20.1.1/cgi-bin/rad_user_info", 4.0)
+            body2 = srun_mod._default_srun_get("http://172.20.1.1/cgi-bin/get_challenge", 4.0)
+        self.assertIn("ok", body1)
+        self.assertIn("ok", body2)
+        self.assertIs(srun_mod._get_srun_transport(4.0), srun_tr)
+        self.assertEqual(m_srun_req.call_count, 2)
+
+        # 9. macOS Keychain in-process cache avoids duplicate security subprocesses & invalidates on clear
+        creds_mod.clear_keychain_mem_cache()
+        sec_subproc_calls = []
+
+        def fake_subproc_run(cmd, **kw):
+            sec_subproc_calls.append(list(cmd))
+            if "find-generic-password" in cmd:
+                if "-w" in cmd:
+                    return mock.Mock(returncode=0, stdout="secret-pw\n", stderr="")
+                return mock.Mock(returncode=0, stdout='    "acct"<blob>="CST2309001"\n', stderr="")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch("subprocess.run", side_effect=fake_subproc_run):
+            u1, p1 = creds_mod._keychain_load(account="CST2309001")
+            u2, p2 = creds_mod._keychain_load(account="CST2309001")
+        self.assertEqual((u1, p1), ("CST2309001", "secret-pw"))
+        self.assertEqual((u2, p2), ("CST2309001", "secret-pw"))
+        self.assertEqual(len(sec_subproc_calls), 1, "2nd Keychain read in same process must hit RAM cache (0 subprocesses)")
+        creds_mod.clear_keychain_mem_cache()
+
+        # 10. room_ap get_current_wifi_info short-TTL cache + invalidate_wifi_info_cache()
+        room_ap_mod.invalidate_wifi_info_cache()
+        probe_hits = []
+        with mock.patch("xmum_attendance.room_ap.sys.platform", "darwin"), \
+             mock.patch.object(room_ap_mod, "get_macos_corewlan_info", side_effect=lambda: (probe_hits.append(1) or {"ssid": "Student-5G", "bssid": "aa:bb:cc:dd:ee:01", "platform": "darwin"})):
+            i1 = room_ap_mod.get_current_wifi_info()
+            i2 = room_ap_mod.get_current_wifi_info()
+            room_ap_mod.invalidate_wifi_info_cache()
+            i3 = room_ap_mod.get_current_wifi_info()
+        self.assertEqual(i1["bssid"], "aa:bb:cc:dd:ee:01")
+        self.assertEqual(i2["bssid"], "aa:bb:cc:dd:ee:01")
+        self.assertEqual(i3["bssid"], "aa:bb:cc:dd:ee:01")
+        self.assertEqual(len(probe_hits), 2, "2nd call within TTL must hit cache; invalidate_wifi_info_cache forces fresh read")
+        room_ap_mod.invalidate_wifi_info_cache()
+
+        # 11. DesktopController hydrates persisted session, forwards watcher prefetched, and reconciles optimistic false positive
+        saved_sessions = {}
+        checkin_seen = []
+        verify_called = threading.Event()
+
+        def fake_load_sess(u):
+            return {
+                "session_valid": True,
+                "auth_token": "disk-tok-1",
+                "cookies": [{"name": "JSESSIONID", "value": "disk-sid", "domain": "acad.xmu.edu.my", "path": "/"}],
+                "semester_id": "2026/09",
+                "semester_saved_at": time.time(),
+            }
+
+        def fake_save_sess(u, ser, semester_id=""):
+            saved_sessions[u] = (ser, semester_id)
+
+        def fake_runner_ctrl(u, p, **kw):
+            checkin_seen.append(dict(kw))
+            return (
+                {
+                    "status": "signed_in",
+                    "needs_verify": True,
+                    "date_iso": today_iso,
+                    "semester_id": "2026/09",
+                    "classes": [dict(open_row, attendanceStatus="1")],
+                    "results": [dict(open_row, submitted=True)],
+                    "session": kw.get("session") or warm_sess,
+                },
+                {"on_campus": True, "ssid": "Student-5G"},
+            )
+
+        args = argparse.Namespace(reset=False, status=False, code="", no_wifi_switch=False, no_refresh_wifi=False)
+        ctrl = bridge_mod.DesktopController(
+            args,
+            enable_background_threads=False,
+            load_creds_fn=lambda: ("CST2309001", "pw"),
+            list_accounts_fn=lambda: ["CST2309001"],
+            checkin_runner=fake_runner_ctrl,
+            load_session_cache_fn=fake_load_sess,
+            save_session_cache_fn=fake_save_sess,
+            clear_session_cache_fn=lambda u=None: saved_sessions.clear(),
+            check_ap_fn=lambda room, sync_enabled=True: {"status": "matched"},
+            load_prefs_fn=lambda: {"refresh_wifi": True, "auto_checkin_ap": True},
+            save_prefs_fn=lambda d: None,
+            notify_fn=lambda t, b: True,
+        )
+        ctrl.start()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and ctrl.get_state()["view"].get("screen") != "today":
+            time.sleep(0.02)
+
+        self.assertTrue(checkin_seen)
+        self.assertIsNotNone(checkin_seen[0].get("session"), "start() must hydrate persisted session before checkin")
+        self.assertEqual(checkin_seen[0]["session"].get("auth_token"), "disk-tok-1")
+        self.assertEqual(checkin_seen[0].get("semester_id"), "2026/09")
+        self.assertTrue(checkin_seen[0].get("fast_verify"))
+        self.assertEqual(ctrl.get_state()["view"].get("kind"), "signed_in")
+
+        # Simulate background verification discovering server did NOT record sign-in (reconciliation)
+        ctrl._enable_bg = True
+        with mock.patch.object(bridge_mod, "fetch_daily_classes", side_effect=lambda *a, **kw: (verify_called.set() or [dict(open_row, attendanceStatus="0")])):
+            ctrl._verify_signed_in_bg(
+                "CST2309001",
+                today_iso,
+                ctrl._session,
+                "2026/09",
+                [dict(open_row, submitted=True)],
+                ctrl._active_req_id,
+            )
+            self.assertTrue(verify_called.wait(timeout=2.0), "_verify_signed_in_bg should run when enabled")
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and ctrl.get_state()["view"].get("kind") == "signed_in":
+                time.sleep(0.02)
+        ctrl._enable_bg = False
+
+        reconciled_view = ctrl.get_state()["view"]
+        self.assertEqual(reconciled_view.get("screen"), "today")
+        self.assertEqual(reconciled_view.get("kind"), "none_open", "reconciliation must downgrade unverified optimistic sign-in")
+
+        # Targeted click reuses fresh (<5 min) live _schedule_cache as prefetched
+        checkin_seen.clear()
+        ctrl.start_checkin(target_setting_id="set-fast-1")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not checkin_seen:
+            time.sleep(0.02)
+        self.assertEqual(len(checkin_seen), 1)
+        self.assertIsInstance(checkin_seen[0].get("prefetched"), dict)
+        self.assertEqual(checkin_seen[0]["prefetched"]["classes"][0]["settingId"], "set-fast-1")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and ctrl._checkin_in_flight:
+            time.sleep(0.02)
+
+        # Watcher handoff forwards warm session + all_classes as prefetched on auto check-in
+        checkin_seen.clear()
+        ctrl._watcher = mock.Mock(_session=fresh_sess, _semester_id="2026/09")
+        ctrl._auto_checked_ids.clear()
+        action_res = ctrl._handle_watcher_open([dict(open_row)], [dict(open_row)])
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not checkin_seen:
+            time.sleep(0.02)
+        self.assertEqual(action_res, "auto_checkin")
+        self.assertEqual(len(checkin_seen), 1)
+        self.assertIsInstance(checkin_seen[0].get("prefetched"), dict)
+        self.assertEqual(checkin_seen[0]["prefetched"]["classes"][0]["settingId"], "set-fast-1")
+        ctrl.shutdown()
+
+    def test_mobile_fast_signin_optimizations(self):
+        import http.client
+        import importlib.util
+        import socket
+
+        repo_root = Path(__file__).resolve().parent.parent
+
+        # 1. Android Termux script: session cache TTL, KeepAliveTransport prewarm/cookie reuse, valid self-update payload
+        termux_path = repo_root / "mobile" / "android" / "android_checkin.py"
+        tspec = importlib.util.spec_from_file_location("android_checkin_fast_test", termux_path)
+        tmod = importlib.util.module_from_spec(tspec)
+        tspec.loader.exec_module(tmod)
+
+        self.assertTrue(tmod.is_valid_android_script_payload(termux_path.read_text(encoding="utf-8")))
+
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "termux_session.json"
+            base_t = 1_770_000_000.0
+            tmod.save_session_cache(
+                "cst2309001",
+                auth_token="termux-tok-1",
+                cookies=[{"name": "JSESSIONID", "value": "tsid-1", "domain": "acad.xmu.edu.my", "path": "/"}],
+                extra_headers={"loginuserid": "u99"},
+                semester_id="2026/09",
+                cache_path=sp,
+                now_ts=base_t,
+            )
+            hit = tmod.load_session_cache("CST2309001", cache_path=sp, now_ts=base_t + 300)
+            self.assertIsNotNone(hit)
+            self.assertTrue(hit["session_valid"])
+            self.assertEqual(hit["auth_token"], "termux-tok-1")
+            self.assertEqual(hit["semester_id"], "2026/09")
+
+            sem_only = tmod.load_session_cache("CST2309001", cache_path=sp, now_ts=base_t + 5 * 3600)
+            self.assertIsNotNone(sem_only)
+            self.assertFalse(sem_only["session_valid"])
+            self.assertEqual(sem_only["semester_id"], "2026/09")
+
+            self.assertIsNone(tmod.load_session_cache("CST2309001", cache_path=sp, now_ts=base_t + 15 * 86400))
+            tmod.clear_session_cache("CST2309001", cache_path=sp)
+            self.assertIsNone(tmod.load_session_cache("CST2309001", cache_path=sp, now_ts=base_t + 10))
+
+        t_conns = []
+        t_nodelay = []
+
+        class _TSock:
+            def setsockopt(self, level, opt, val):
+                t_nodelay.append((level, opt, val))
+
+        class _TResp:
+            status = 200
+            will_close = False
+            msg = http.client.HTTPMessage()
+
+            def read(self):
+                return b'{"ok":true}'
+
+            def getheaders(self):
+                return [("Content-Type", "application/json")]
+
+        class _TConn:
+            def __init__(self, host, port, **kw):
+                self.sock = None
+                self.reqs = 0
+                t_conns.append(self)
+
+            def connect(self):
+                self.sock = _TSock()
+
+            def request(self, *a, **kw):
+                self.reqs += 1
+
+            def getresponse(self):
+                return _TResp()
+
+            def close(self):
+                pass
+
+        tr = tmod._KeepAliveTransport(timeout=2.0)
+        tr.import_cookies([{"name": "JSESSIONID", "value": "k-1", "domain": "acad.xmu.edu.my", "path": "/"}])
+        self.assertEqual(tr.export_cookies()[0]["value"], "k-1")
+        with mock.patch.object(tmod.http.client, "HTTPSConnection", _TConn):
+            self.assertTrue(tr.prewarm("https://acad.xmu.edu.my"))
+            st_t, _, body_t = tr.request("https://acad.xmu.edu.my/ping")
+        self.assertEqual(st_t, 200)
+        self.assertEqual(body_t, b'{"ok":true}')
+        self.assertEqual(len(t_conns), 1)
+        self.assertEqual(t_conns[0].reqs, 1)
+        self.assertTrue(any(opt == socket.TCP_NODELAY and val == 1 for _, opt, val in t_nodelay))
+        tr.close()
+
+        # 2. iOS Scriptable: Keychain session cache TTL, fast-verify skips 2nd fetchClasses, expired-session transparent re-auth
+        if shutil.which("node"):
+            ios_script = repo_root / "mobile" / "ios" / "XMUM-Attendance-Scriptable.js"
+            node_fast = f"""
+const assert = require("assert");
+const mod = require({json.dumps(str(ios_script))});
+(async () => {{
+  const kv = new Map();
+  const fakeKc = {{
+    contains: (k) => kv.has(k),
+    get: (k) => kv.get(k),
+    set: (k, v) => kv.set(k, String(v)),
+    remove: (k) => kv.delete(k),
+  }};
+  const acctStore = mod.createKeychainAccountStore(fakeKc);
+  const sessStore = mod.createSessionCacheStore(fakeKc);
+  acctStore.saveAccount("CST2309001", "pw1");
+
+  const baseMs = 1770000000000;
+  const ck = new Map([["JSESSIONID", "ios-sid-1"]]);
+  sessStore.save("CST2309001", {{ authToken: "ios-tok-1", cookieMap: ck, extraHeaders: {{ loginuserid: "u7" }} }}, "2026/09", baseMs);
+
+  const hit = sessStore.load("CST2309001", baseMs + 600000);
+  assert.ok(hit && hit.session && hit.session.authToken === "ios-tok-1");
+  assert.strictEqual(hit.session.cookieMap.get("JSESSIONID"), "ios-sid-1");
+  assert.strictEqual(hit.semesterId, "2026/09");
+
+  const semOnly = sessStore.load("CST2309001", baseMs + 5 * 3600000);
+  assert.ok(semOnly && semOnly.session === null && semOnly.semesterId === "2026/09");
+
+  const expired = sessStore.load("CST2309001", baseMs + 15 * 86400000);
+  assert.strictEqual(expired, null);
+
+  // Saving updated password invalidates cached session
+  acctStore.saveAccount("CST2309001", "pw2");
+  assert.strictEqual(sessStore.load("CST2309001", baseMs + 1000), null);
+
+  // executeAttendanceFlow with warm session: 0 loginCas, 0 fetchSemester, 1 fetchClasses (fast-verify skips 2nd!)
+  const openCls = {{
+    courseCode: "SWE301",
+    courseName: "Fast Systems",
+    roomName: "A2#G11",
+    roomNumber: "211",
+    startClassTime: "10:00",
+    endClassTime: "12:00",
+    settingId: "s_fast_1",
+    attendanceStatus: "0",
+  }};
+  let logins = 0, sems = 0, fetches = 0, submits = 0, posts = 0;
+  const cachedSess = {{ authToken: "warm-tok", cookieMap: new Map(), extraHeaders: {{}} }};
+  const rFast = await mod.executeAttendanceFlow(
+    mod.parseShortcutParam({{ mode: "checkin", ssid: "Student-5G", bssid: "aa:bb:cc:dd:ee:11", rssi: -55 }}),
+    {{
+      creds: {{ username: "CST2309001", password: "pw2" }},
+      interactive: false,
+      loadSession: () => ({{ session: cachedSess, semesterId: "2026/09" }}),
+      saveSession: () => {{}},
+      loginCas: async () => {{ logins++; return {{ authToken: "new-tok", cookieMap: new Map(), extraHeaders: {{}} }}; }},
+      fetchSemester: async () => {{ sems++; return "2026/09"; }},
+      fetchClasses: async () => {{ fetches++; return [openCls]; }},
+      submitAttendance: async () => {{ submits++; return {{ meta: {{ success: true, statusCode: 200 }}, data: true }}; }},
+      notify: async () => {{}},
+      setShortcutOutput: () => {{}},
+      loadCache: () => ({{}}),
+      saveCache: () => {{}},
+      fetchRoomAps: async () => [],
+      postRoomAp: async () => {{ posts++; return {{ ok: true }}; }},
+      nowDate: () => new Date("2026-12-03T02:15:00Z"),
+      sleepFn: async () => {{}},
+    }}
+  );
+  assert.strictEqual(rFast.outcome, "signed_in");
+  assert.strictEqual(logins, 0);
+  assert.strictEqual(sems, 0);
+  assert.strictEqual(fetches, 1, "fastVerify must skip 2nd fetchClasses on clean submit success");
+  assert.strictEqual(submits, 1);
+  assert.strictEqual(posts, 1);
+  assert.strictEqual(rFast.classes[0].attendanceStatus, "1");
+
+  // Expired cached session during submit transparently re-auths once and succeeds
+  logins = 0; submits = 0;
+  let savedNew = null;
+  const rReauth = await mod.executeAttendanceFlow(
+    mod.parseShortcutParam({{ mode: "checkin", ssid: "Student-5G", bssid: "aa:bb:cc:dd:ee:11", rssi: -55 }}),
+    {{
+      creds: {{ username: "CST2309001", password: "pw2" }},
+      interactive: false,
+      loadSession: () => ({{ session: cachedSess, semesterId: "2026/09" }}),
+      saveSession: (_u, s, sem) => {{ savedNew = {{ s, sem }}; }},
+      loginCas: async () => {{ logins++; return {{ authToken: "reauth-tok", cookieMap: new Map(), extraHeaders: {{}} }}; }},
+      fetchSemester: async () => "2026/09",
+      fetchClasses: async () => [openCls],
+      submitAttendance: async (s) => {{
+        submits++;
+        if (s.authToken === "warm-tok") {{
+          const e = new Error("Academic session expired (HTTP 401)");
+          e.code = "ACAD_SESSION_EXPIRED";
+          throw e;
+        }}
+        return {{ meta: {{ success: true }}, data: true }};
+      }},
+      notify: async () => {{}},
+      setShortcutOutput: () => {{}},
+      loadCache: () => ({{}}),
+      saveCache: () => {{}},
+      fetchRoomAps: async () => [],
+      postRoomAp: async () => ({{ ok: true }}),
+      nowDate: () => new Date("2026-12-03T02:15:00Z"),
+      sleepFn: async () => {{}},
+    }}
+  );
+  assert.strictEqual(rReauth.outcome, "signed_in");
+  assert.strictEqual(logins, 1);
+  assert.strictEqual(submits, 2);
+  assert.ok(savedNew && savedNew.s.authToken === "reauth-tok");
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+            proc_m = subprocess.run(["node", "-e", node_fast], capture_output=True, text=True, check=False)
+            self.assertEqual(proc_m.returncode, 0, f"iOS fast-signin node test failed:\n{proc_m.stderr}\n{proc_m.stdout}")
+
 
 if __name__ == "__main__":
     unittest.main()

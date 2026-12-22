@@ -4,6 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -503,10 +504,49 @@ class AttendanceEngineTest {
 
     @Test
     fun wave6BuildConfigVersionAndUnpaddedBssidAndManifestHardening() {
-        assertEquals("1.9.21", BuildConfig.VERSION_NAME)
-        assertEquals(10921, BuildConfig.VERSION_CODE)
+        assertEquals("1.9.22", BuildConfig.VERSION_NAME)
+        assertEquals(10922, BuildConfig.VERSION_CODE)
         assertEquals("bc:62:0e:09:fe:41", RoomApManager.normalizeBssid("bc:62:e:9:fe:41"))
         assertEquals("00:0a:0b:0c:0d:0e", RoomApManager.normalizeBssid("0:a:b:c:d:e"))
         assertEquals("", RoomApManager.normalizeBssid("00:00:00:00:00:00"))
+    }
+
+    @Test
+    fun fastSigninSessionCacheTtlAndExpiredDetection() {
+        val baseMs = 1_770_000_000_000L
+        val cookies = java.util.concurrent.ConcurrentHashMap<String, String>()
+        cookies["JSESSIONID"] = "sid-fast-1"
+        val sess = PortalSession(
+            authToken = "bearer-fast-1",
+            cookies = cookies,
+            extraHeaders = mapOf("loginuserid" to "u123")
+        )
+        val raw = AttendanceClient.serializeSessionCache(sess, "2026/09", nowMs = baseMs)
+        assertNotNull(raw)
+
+        // Fresh hit (<4h): restores both session and semesterId
+        val fresh = AttendanceClient.deserializeSessionCache(raw, nowMs = baseMs + 600_000L)
+        assertNotNull(fresh)
+        assertNotNull(fresh!!.session)
+        assertEquals("bearer-fast-1", fresh.session!!.authToken)
+        assertEquals("sid-fast-1", fresh.session!!.cookies["JSESSIONID"])
+        assertEquals("u123", fresh.session!!.extraHeaders["loginuserid"])
+        assertEquals("2026/09", fresh.semesterId)
+
+        // After 4h session TTL (<14d): session expires, semesterId survives
+        val semOnly = AttendanceClient.deserializeSessionCache(raw, nowMs = baseMs + 5L * 3600_000L)
+        assertNotNull(semOnly)
+        assertNull(semOnly!!.session)
+        assertEquals("2026/09", semOnly.semesterId)
+
+        // After 14d semester TTL: fully expired
+        val expired = AttendanceClient.deserializeSessionCache(raw, nowMs = baseMs + 15L * 86_400_000L)
+        assertNull(expired)
+        assertNull(AttendanceClient.deserializeSessionCache("{broken-json", nowMs = baseMs))
+
+        // Session expiration error classifier
+        assertTrue(AttendanceClient.isSessionExpiredError(PortalError("Academic session expired (HTTP 401)")))
+        assertTrue(AttendanceClient.isSessionExpiredError(PortalError("Academic API HTTP 302 on /query")))
+        assertFalse(AttendanceClient.isSessionExpiredError(PortalError("Network error: connect timed out")))
     }
 }

@@ -17,6 +17,8 @@ import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Android's platform org.json.JSONObject.optString() returns literal "null" for JSONObject.NULL.
@@ -98,6 +100,13 @@ data class PortalSession(
     val extraHeaders: Map<String, String>
 )
 
+data class CachedPortalSession(
+    val session: PortalSession?,
+    val semesterId: String,
+    val savedAtMs: Long,
+    val semesterSavedAtMs: Long
+)
+
 data class CheckinOutcome(
     val status: String, // signed_in, already_signed_in, none_open, status_only, failed
     val dateIso: String,
@@ -106,7 +115,8 @@ data class CheckinOutcome(
     val primaryClass: ClassSession? = null,
     val message: String = "",
     val needsPin: Boolean = false,
-    val session: PortalSession? = null
+    val session: PortalSession? = null,
+    val needsVerify: Boolean = false
 )
 
 data class CourseAttendanceStat(
@@ -163,6 +173,11 @@ object AttendanceClient {
     private const val SHIRO_CAS_URL = "$ACAD_BASE/pc/shiro-cas"
     private const val TRY_LOGIN_URL = "$ACAD_BASE/pc/tryLoginUserInfo"
     const val PORTAL_ATTENDANCE_URL = "$ACAD_BASE/pc/#/ly-cea-mlxyjw-jxgc-ktkq/student/myAttendance?index=grd"
+    const val SESSION_CACHE_TTL_MS = 4L * 60L * 60L * 1000L
+    const val SEMESTER_CACHE_TTL_MS = 14L * 24L * 60L * 60L * 1000L
+    private const val PREWARM_MIN_INTERVAL_MS = 10_000L
+    private val prewarmInFlight = AtomicBoolean(false)
+    private val lastPrewarmMs = AtomicLong(0L)
     private const val DESKTOP_UA =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) " +
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -348,8 +363,13 @@ object AttendanceClient {
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
                 doInput = true
+                var hasConnectionHdr = false
                 for ((k, v) in headers) {
+                    if (k.equals("Connection", ignoreCase = true)) hasConnectionHdr = true
                     setRequestProperty(k, v)
+                }
+                if (!hasConnectionHdr) {
+                    setRequestProperty("Connection", "keep-alive")
                 }
                 val ck = buildCookieHeader(cookies)
                 if (ck.isNotEmpty()) {
@@ -381,12 +401,138 @@ object AttendanceClient {
                 ByteArray(0)
             }
             val loc = c.getHeaderField("Location").orEmpty()
+            // Keep underlying TCP/TLS socket in Android HttpURLConnection's keep-alive pool
+            // instead of calling c.disconnect() on normal completion.
             return HttpResp(status, loc, bytes.toString(Charsets.UTF_8))
         } catch (exc: IOException) {
+            try { conn?.disconnect() } catch (_: Exception) {}
             throw PortalError("Network error: ${exc.message ?: exc.javaClass.simpleName}")
-        } finally {
-            conn?.disconnect()
         }
+    }
+
+    /** Eagerly establish a pooled keep-alive TLS socket to acad.xmu.edu.my in the background. */
+    fun prewarmAcadAsync() {
+        val now = System.currentTimeMillis()
+        if (now - lastPrewarmMs.get() < PREWARM_MIN_INTERVAL_MS) return
+        if (!prewarmInFlight.compareAndSet(false, true)) return
+        val t = Thread({
+            try {
+                val c = (URL("$ACAD_BASE/").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "HEAD"
+                    instanceFollowRedirects = false
+                    connectTimeout = 3000
+                    readTimeout = 3000
+                    setRequestProperty("Connection", "keep-alive")
+                    setRequestProperty("User-Agent", DESKTOP_UA)
+                }
+                val status = c.responseCode
+                val s = if (status in 200..399) c.inputStream else c.errorStream
+                s?.use { input ->
+                    val buf = ByteArray(1024)
+                    while (input.read(buf) >= 0) {
+                        // drain cleanly so socket returns to keep-alive pool
+                    }
+                }
+                lastPrewarmMs.set(System.currentTimeMillis())
+            } catch (_: Exception) {
+            } finally {
+                prewarmInFlight.set(false)
+            }
+        }, "xmum-tls-prewarm")
+        t.isDaemon = true
+        t.start()
+    }
+
+    fun serializeSessionCache(
+        session: PortalSession?,
+        semesterId: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): String? {
+        val cleanToken = session?.authToken?.trim().orEmpty()
+        val cleanSem = semesterId.trim()
+        if (cleanToken.isEmpty() && cleanSem.isEmpty()) return null
+        val obj = JSONObject()
+        obj.put("version", 1)
+        if (cleanToken.isNotEmpty() && session != null) {
+            obj.put("authToken", cleanToken)
+            val ckObj = JSONObject()
+            for ((k, v) in session.cookies) {
+                if (k.isNotBlank() && v.isNotBlank() && v != "deleteMe") ckObj.put(k, v)
+            }
+            obj.put("cookies", ckObj)
+            val hdrObj = JSONObject()
+            for ((k, v) in session.extraHeaders) {
+                if (k.isNotBlank() && isLatin1Clean(v)) hdrObj.put(k, v)
+            }
+            obj.put("extraHeaders", hdrObj)
+            obj.put("savedAtMs", nowMs)
+        }
+        if (cleanSem.isNotEmpty()) {
+            obj.put("semesterId", cleanSem)
+            obj.put("semesterSavedAtMs", nowMs)
+        }
+        return obj.toString()
+    }
+
+    fun deserializeSessionCache(
+        raw: String?,
+        nowMs: Long = System.currentTimeMillis()
+    ): CachedPortalSession? {
+        if (raw.isNullOrBlank()) return null
+        return try {
+            val obj = JSONObject(raw)
+            val token = obj.optStr("authToken")
+            val savedAt = obj.optLong("savedAtMs", 0L)
+            val sem = obj.optStr("semesterId")
+            val semSavedAt = obj.optLong("semesterSavedAtMs", savedAt)
+
+            val sessValid = token.isNotEmpty() && savedAt > 0L && (nowMs - savedAt) in 0L..SESSION_CACHE_TTL_MS
+            val semValid = sem.isNotEmpty() && semSavedAt > 0L && (nowMs - semSavedAt) in 0L..SEMESTER_CACHE_TTL_MS
+            if (!sessValid && !semValid) return null
+
+            val restoredSession = if (sessValid) {
+                val cookies = ConcurrentHashMap<String, String>()
+                val ckObj = obj.optJSONObject("cookies")
+                if (ckObj != null) {
+                    val ks = ckObj.keys()
+                    while (ks.hasNext()) {
+                        val k = ks.next()
+                        val v = ckObj.optStr(k)
+                        if (k.isNotBlank() && v.isNotEmpty() && v != "deleteMe") cookies[k] = v
+                    }
+                }
+                val hdrs = LinkedHashMap<String, String>()
+                val hdrObj = obj.optJSONObject("extraHeaders")
+                if (hdrObj != null) {
+                    val ks = hdrObj.keys()
+                    while (ks.hasNext()) {
+                        val k = ks.next()
+                        val v = hdrObj.optStr(k)
+                        if (k.isNotBlank() && isLatin1Clean(v)) hdrs[k] = v
+                    }
+                }
+                PortalSession(authToken = token, cookies = cookies, extraHeaders = hdrs)
+            } else {
+                null
+            }
+            CachedPortalSession(
+                session = restoredSession,
+                semesterId = if (semValid) sem else "",
+                savedAtMs = if (sessValid) savedAt else 0L,
+                semesterSavedAtMs = if (semValid) semSavedAt else 0L
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    internal fun isSessionExpiredError(exc: Throwable): Boolean {
+        val msg = exc.message.orEmpty().lowercase()
+        return msg.contains("session expired") ||
+            msg.contains("http 401") ||
+            msg.contains("http 403") ||
+            msg.contains("http 301") ||
+            msg.contains("http 302")
     }
 
     private fun formEncode(pairs: List<Pair<String, String>>): ByteArray {
@@ -405,6 +551,9 @@ object AttendanceClient {
         if (cleanUser.isEmpty() || password.isEmpty()) {
             throw AuthError("Missing Student ID or CAS password.", "MISSING")
         }
+
+        // Overlap acad.xmu.edu.my TCP/TLS handshake with CAS TGT authentication
+        prewarmAcadAsync()
 
         val casCookies = ConcurrentHashMap<String, String>()
         val acadCookies = ConcurrentHashMap<String, String>()
@@ -654,17 +803,25 @@ object AttendanceClient {
         existingSemester: String? = null,
         targetSettingId: String? = null,
         nowDateIso: String = getMytDateIso(),
-        nowHHmm: String = getMytHHmm()
+        nowHHmm: String = getMytHHmm(),
+        prefetchedClasses: List<ClassSession>? = null,
+        verify: Boolean = true
     ): CheckinOutcome {
         var sess = existingSession ?: loginCas(username, password)
         var sem = existingSemester?.takeIf { it.isNotBlank() } ?: fetchCurrentSemester(sess)
-        val classes = try {
-            fetchDailyClasses(sess, dateIso, sem)
-        } catch (exc: PortalError) {
-            if (existingSession == null) throw exc
-            sess = loginCas(username, password)
-            sem = fetchCurrentSemester(sess)
-            fetchDailyClasses(sess, dateIso, sem)
+        var reauthed = existingSession == null
+        val classes = if (!statusOnly && existingSession != null && !prefetchedClasses.isNullOrEmpty()) {
+            prefetchedClasses
+        } else {
+            try {
+                fetchDailyClasses(sess, dateIso, sem)
+            } catch (exc: PortalError) {
+                if (reauthed) throw exc
+                sess = loginCas(username, password)
+                reauthed = true
+                if (sem.isBlank()) sem = fetchCurrentSemester(sess)
+                fetchDailyClasses(sess, dateIso, sem)
+            }
         }
 
         if (statusOnly) {
@@ -711,6 +868,24 @@ object AttendanceClient {
                     method = "POST",
                     body = submitBody
                 )
+            } catch (exc: PortalError) {
+                if (!reauthed && isSessionExpiredError(exc)) {
+                    sess = loginCas(username, password)
+                    reauthed = true
+                    if (sem.isBlank()) sem = fetchCurrentSemester(sess)
+                    try {
+                        submitRes = acadRequest(
+                            sess,
+                            "/mobile/api/jwxt-ktkq/mobile/attendanceStudent/updateStuAttendance",
+                            method = "POST",
+                            body = submitBody
+                        )
+                    } catch (exc2: Exception) {
+                        submitErr = exc2.message.orEmpty()
+                    }
+                } else {
+                    submitErr = exc.message.orEmpty()
+                }
             } catch (exc: Exception) {
                 submitErr = exc.message.orEmpty()
             }
@@ -723,6 +898,27 @@ object AttendanceClient {
                 (meta?.optBoolean("success", false) == true ||
                     submitRes.opt("data") == true ||
                     meta?.optInt("statusCode", 0) == 200)
+
+            if (!verify && submittedOk) {
+                val optimisticClasses = classes.map { item ->
+                    if ((cls.settingId != null && item.settingId == cls.settingId) ||
+                        (item.courseCode == cls.courseCode && item.startClassTime == cls.startClassTime)
+                    ) {
+                        item.copy(attendanceStatus = "1", signInStatus = "1")
+                    } else {
+                        item
+                    }
+                }
+                return CheckinOutcome(
+                    status = "signed_in",
+                    dateIso = dateIso,
+                    semesterId = sem,
+                    classes = optimisticClasses,
+                    primaryClass = cls.copy(attendanceStatus = "1", signInStatus = "1"),
+                    session = sess,
+                    needsVerify = true
+                )
+            }
 
             val refreshed = try {
                 fetchDailyClasses(sess, dateIso, sem)

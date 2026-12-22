@@ -8,6 +8,7 @@ import gzip
 import http.client
 import http.cookiejar
 import json
+import socket
 import ssl
 import threading
 import time
@@ -303,8 +304,18 @@ class _CookieResponseAdapter:
         return self._msg
 
 
+def _enable_tcp_nodelay(conn: Any) -> None:
+    """Disable Nagle's algorithm so small HTTP headers + JSON bodies don't hit 40-200ms delayed-ACK stalls."""
+    sock = getattr(conn, "sock", None)
+    if sock is not None and hasattr(sock, "setsockopt"):
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+
+
 class HttpTransport:
-    """Thread-safe HTTP/1.1 keep-alive transport with persistent CookieJar, gzip, and no auto-redirect."""
+    """Thread-safe HTTP/1.1 keep-alive transport with persistent CookieJar, gzip, TCP_NODELAY, and TLS pre-warming."""
 
     def __init__(self, timeout: float = 15.0):
         self.timeout = timeout
@@ -313,6 +324,67 @@ class HttpTransport:
         self._pool_lock = threading.Lock()
         self._cookie_lock = threading.Lock()
         self._pool: Dict[Tuple[str, str, int], List[http.client.HTTPConnection]] = {}
+        self._prewarm_events: Dict[Tuple[str, str, int], threading.Event] = {}
+        self._closed = False
+
+    def _new_connection(self, scheme: str, host: str, port: int) -> http.client.HTTPConnection:
+        if scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=self.timeout, context=self.ctx)
+        return http.client.HTTPConnection(host, port, timeout=self.timeout)
+
+    def prewarm(self, url: str) -> bool:
+        """Eagerly open and TLS-handshake a pooled keep-alive connection to ``url``'s origin."""
+        parsed = urllib.parse.urlsplit(url)
+        scheme = (parsed.scheme or "https").lower()
+        host = parsed.hostname or ""
+        if not host:
+            return False
+        port = parsed.port or (443 if scheme == "https" else 80)
+        key = (scheme, host, port)
+
+        with self._pool_lock:
+            if self._closed or self._pool.get(key) or key in self._prewarm_events:
+                return False
+            evt = threading.Event()
+            self._prewarm_events[key] = evt
+
+        conn = self._new_connection(scheme, host, port)
+        try:
+            conn.connect()
+            _enable_tcp_nodelay(conn)
+            with self._pool_lock:
+                if self._closed:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    return False
+                bucket = self._pool.setdefault(key, [])
+                if len(bucket) < 4:
+                    bucket.append(conn)
+                    return True
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return False
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return False
+        finally:
+            with self._pool_lock:
+                if self._prewarm_events.get(key) is evt:
+                    self._prewarm_events.pop(key, None)
+            evt.set()
+
+    def prewarm_async(self, url: str) -> threading.Thread:
+        """Start ``prewarm(url)`` in a background daemon thread."""
+        t = threading.Thread(target=self.prewarm, args=(url,), daemon=True)
+        t.start()
+        return t
 
     def _checkout(
         self,
@@ -324,13 +396,20 @@ class HttpTransport:
     ) -> Tuple[http.client.HTTPConnection, bool]:
         if not force_new:
             key = (scheme, host, port)
+            prewarm_evt: Optional[threading.Event] = None
             with self._pool_lock:
                 bucket = self._pool.get(key)
                 if bucket:
                     return bucket.pop(), True
-        if scheme == "https":
-            return http.client.HTTPSConnection(host, port, timeout=self.timeout, context=self.ctx), False
-        return http.client.HTTPConnection(host, port, timeout=self.timeout), False
+                prewarm_evt = self._prewarm_events.get(key)
+            if prewarm_evt is not None:
+                # Wait briefly if a parallel TLS pre-warm to this exact host is finishing now
+                prewarm_evt.wait(timeout=0.18)
+                with self._pool_lock:
+                    bucket = self._pool.get(key)
+                    if bucket:
+                        return bucket.pop(), True
+        return self._new_connection(scheme, host, port), False
 
     def _drain_bucket(self, scheme: str, host: str, port: int) -> None:
         key = (scheme, host, port)
@@ -345,10 +424,11 @@ class HttpTransport:
     def _checkin(self, scheme: str, host: str, port: int, conn: http.client.HTTPConnection) -> None:
         key = (scheme, host, port)
         with self._pool_lock:
-            bucket = self._pool.setdefault(key, [])
-            if len(bucket) < 4:
-                bucket.append(conn)
-                return
+            if not self._closed:
+                bucket = self._pool.setdefault(key, [])
+                if len(bucket) < 4:
+                    bucket.append(conn)
+                    return
         try:
             conn.close()
         except Exception:
@@ -356,6 +436,7 @@ class HttpTransport:
 
     def close(self) -> None:
         with self._pool_lock:
+            self._closed = True
             buckets = list(self._pool.values())
             self._pool.clear()
         for bucket in buckets:
@@ -399,6 +480,9 @@ class HttpTransport:
         for attempt in range(2):
             conn, reused = self._checkout(scheme, host, port, force_new=(attempt > 0))
             try:
+                if isinstance(conn, http.client.HTTPConnection) and conn.sock is None:
+                    conn.connect()
+                _enable_tcp_nodelay(conn)
                 conn.request(method, target, body=data, headers=send_headers)
                 resp = conn.getresponse()
                 raw_body = resp.read()
@@ -433,6 +517,114 @@ class HttpTransport:
                 if cookie.name == name and cookie.value and cookie.value != "deleteMe":
                     return cookie.value
         return ""
+
+    def export_cookies(self) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        with self._cookie_lock:
+            for cookie in self.cookie_jar:
+                if not cookie.name or not cookie.value or cookie.value == "deleteMe":
+                    continue
+                out.append(
+                    {
+                        "name": str(cookie.name),
+                        "value": str(cookie.value),
+                        "domain": str(cookie.domain or ""),
+                        "domain_initial_dot": bool(cookie.domain_initial_dot),
+                        "path": str(cookie.path or "/"),
+                        "secure": bool(cookie.secure),
+                        "expires": cookie.expires,
+                    }
+                )
+        return out
+
+    def import_cookies(self, items: List[Dict[str, Any]]) -> None:
+        if not items:
+            return
+        with self._cookie_lock:
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or "").strip()
+                val = str(item.get("value") or "")
+                domain = str(item.get("domain") or "acad.xmu.edu.my").strip()
+                if not name or not val or val == "deleteMe" or not domain:
+                    continue
+                path = str(item.get("path") or "/")
+                exp = item.get("expires")
+                try:
+                    exp_int = int(exp) if exp is not None else None
+                except (TypeError, ValueError):
+                    exp_int = None
+                cookie = http.cookiejar.Cookie(
+                    version=0,
+                    name=name,
+                    value=val,
+                    port=None,
+                    port_specified=False,
+                    domain=domain,
+                    domain_specified=True,
+                    domain_initial_dot=bool(item.get("domain_initial_dot", domain.startswith("."))),
+                    path=path,
+                    path_specified=True,
+                    secure=bool(item.get("secure", True)),
+                    expires=exp_int,
+                    discard=exp_int is None,
+                    comment=None,
+                    comment_url=None,
+                    rest={},
+                    rfc2109=False,
+                )
+                self.cookie_jar.set_cookie(cookie)
+
+
+def serialize_portal_session(
+    session: Optional[Dict[str, Any]],
+    *,
+    semester_id: str = "",
+) -> Optional[Dict[str, Any]]:
+    """Extract serializable token/cookies/headers from a live session dict for encrypted local persistence."""
+    if not isinstance(session, dict):
+        return None
+    auth_token = str(session.get("auth_token") or "").strip()
+    if not auth_token:
+        return None
+    tr = session.get("transport")
+    cookies = tr.export_cookies() if (tr is not None and hasattr(tr, "export_cookies")) else []
+    extra = session.get("extra_headers") if isinstance(session.get("extra_headers"), dict) else {}
+    return {
+        "auth_token": auth_token,
+        "cookies": cookies,
+        "extra_headers": {str(k): str(v) for k, v in extra.items() if k and v},
+        "semester_id": str(semester_id or "").strip(),
+    }
+
+
+def restore_portal_session(
+    cached: Optional[Dict[str, Any]],
+    *,
+    timeout: float = 15.0,
+    prewarm: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Rebuild a live session dict (with fresh HttpTransport + restored cookies) from persisted cache."""
+    if not isinstance(cached, dict) or not cached.get("session_valid", True):
+        return None
+    auth_token = str(cached.get("auth_token") or "").strip()
+    if not auth_token:
+        return None
+    tr = HttpTransport(timeout=timeout)
+    raw_cookies = cached.get("cookies")
+    if isinstance(raw_cookies, list):
+        tr.import_cookies(raw_cookies)
+    if prewarm:
+        tr.prewarm_async(ACAD_BASE_URL)
+    raw_extra = cached.get("extra_headers")
+    extra_headers = {str(k): str(v) for k, v in (raw_extra or {}).items() if k and v} if isinstance(raw_extra, dict) else {}
+    return {
+        "transport": tr,
+        "auth_token": auth_token,
+        "extra_headers": extra_headers,
+        "restored": True,
+    }
 
 
 def close_session(session: Optional[Dict[str, Any]]) -> None:
@@ -469,9 +661,14 @@ def login_cas_http(
     if not username or not password:
         raise AuthError("Missing Student ID or CAS password", cas_code="MISSING")
 
+    created_transport = transport is None
     tr = transport or HttpTransport()
     u = str(username).strip().upper()
     enc_pass = encrypt_cas_password(password)
+
+    # Pre-warm acad.xmu.edu.my DNS+TCP+TLS in parallel while CAS validates credentials (~80-200ms saved)
+    if isinstance(tr, HttpTransport):
+        tr.prewarm_async(ACAD_BASE_URL)
 
     form = urllib.parse.urlencode(
         {
@@ -485,92 +682,100 @@ def login_cas_http(
         }
     ).encode("utf-8")
 
-    status, _, raw_body = tr.request(
-        f"{CAS_BASE_URL}/v1/tickets",
-        method="POST",
-        headers={
-            "Content-Type": "application/x-www-form-urlencoded",
-            "X-Requested-With": "XMLHttpRequest",
-            "loginToken": "loginToken",
-            "User-Agent": DESKTOP_USER_AGENT,
-        },
-        data=form,
-    )
-
     try:
-        ticket_json = json.loads(raw_body.decode("utf-8"))
-    except Exception as exc:
-        raise PortalError(f"Invalid CAS response (HTTP {status})") from exc
-    if not isinstance(ticket_json, dict):
-        raise PortalError(f"Invalid CAS response payload (HTTP {status})")
+        status, _, raw_body = tr.request(
+            f"{CAS_BASE_URL}/v1/tickets",
+            method="POST",
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "X-Requested-With": "XMLHttpRequest",
+                "loginToken": "loginToken",
+                "User-Agent": DESKTOP_USER_AGENT,
+            },
+            data=form,
+        )
 
-    data_obj = ticket_json.get("data") if isinstance(ticket_json.get("data"), dict) else {}
-    meta_obj = ticket_json.get("meta") if isinstance(ticket_json.get("meta"), dict) else {}
-    raw_err_code = data_obj.get("code") or ticket_json.get("code") or meta_obj.get("code") or ""
-    err_code = str(raw_err_code).strip().upper()
-    if err_code in _CAS_AUTH_MESSAGES:
-        raise AuthError(_CAS_AUTH_MESSAGES[err_code], cas_code=err_code)
+        try:
+            ticket_json = json.loads(raw_body.decode("utf-8"))
+        except Exception as exc:
+            raise PortalError(f"Invalid CAS response (HTTP {status})") from exc
+        if not isinstance(ticket_json, dict):
+            raise PortalError(f"Invalid CAS response payload (HTTP {status})")
 
-    if status >= 400:
-        raise PortalError(f"CAS login failed (HTTP {status})")
+        data_obj = ticket_json.get("data") if isinstance(ticket_json.get("data"), dict) else {}
+        meta_obj = ticket_json.get("meta") if isinstance(ticket_json.get("meta"), dict) else {}
+        raw_err_code = data_obj.get("code") or ticket_json.get("code") or meta_obj.get("code") or ""
+        err_code = str(raw_err_code).strip().upper()
+        if err_code in _CAS_AUTH_MESSAGES:
+            raise AuthError(_CAS_AUTH_MESSAGES[err_code], cas_code=err_code)
 
-    ticket = ticket_json.get("ticket") or data_obj.get("ticket")
-    if not ticket:
-        msg = meta_obj.get("message") or err_code or "CAS did not return a service ticket"
-        raise PortalError(str(msg))
+        if status >= 400:
+            raise PortalError(f"CAS login failed (HTTP {status})")
 
-    # Step 2: Validate service ticket at shiro-cas (captures customsid cookie)
-    shiro_status, shiro_headers, _ = tr.request(
-        f"{ACAD_SHIRO_CAS_URL}?ticket={urllib.parse.quote(str(ticket))}",
-        method="GET",
-        headers={"User-Agent": DESKTOP_USER_AGENT},
-    )
-    loc = shiro_headers.get("location", "")
-    if "cas.xmu.edu.my" in loc.lower():
-        raise PortalError("CAS ticket validation redirected back to login")
-    if shiro_status >= 400:
-        raise PortalError(f"Academic Portal CAS validation failed (HTTP {shiro_status})")
+        ticket = ticket_json.get("ticket") or data_obj.get("ticket")
+        if not ticket:
+            msg = meta_obj.get("message") or err_code or "CAS did not return a service ticket"
+            raise PortalError(str(msg))
 
-    # Step 3: Call tryLoginUserInfo to mint Authorization JWT & user identity headers
-    info_status, _, info_raw = tr.request(
-        f"{ACAD_TRY_LOGIN_URL}?_t={int(time.time())}",
-        method="POST",
-        headers={
-            "User-Agent": DESKTOP_USER_AGENT,
-            "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
-            "X-Requested-With": "XMLHttpRequest",
-            "gatewayappid": "ly-cea-mlxyjwxt",
-            "gatewayserviceid": "ly-cea-mlxyjwxt",
-        },
-        data=b"",
-    )
-    if info_status >= 400:
-        raise PortalError(f"Academic Portal user info failed (HTTP {info_status})")
+        # Step 2: Validate service ticket at shiro-cas (captures customsid cookie)
+        shiro_status, shiro_headers, _ = tr.request(
+            f"{ACAD_SHIRO_CAS_URL}?ticket={urllib.parse.quote(str(ticket))}",
+            method="GET",
+            headers={"User-Agent": DESKTOP_USER_AGENT},
+        )
+        loc = shiro_headers.get("location", "")
+        if "cas.xmu.edu.my" in loc.lower():
+            raise PortalError("CAS ticket validation redirected back to login")
+        if shiro_status >= 400:
+            raise PortalError(f"Academic Portal CAS validation failed (HTTP {shiro_status})")
 
-    try:
-        info_json = json.loads(info_raw.decode("utf-8"))
+        # Step 3: Call tryLoginUserInfo to mint Authorization JWT & user identity headers
+        info_status, _, info_raw = tr.request(
+            f"{ACAD_TRY_LOGIN_URL}?_t={int(time.time())}",
+            method="POST",
+            headers={
+                "User-Agent": DESKTOP_USER_AGENT,
+                "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+                "X-Requested-With": "XMLHttpRequest",
+                "gatewayappid": "ly-cea-mlxyjwxt",
+                "gatewayserviceid": "ly-cea-mlxyjwxt",
+            },
+            data=b"",
+        )
+        if info_status >= 400:
+            raise PortalError(f"Academic Portal user info failed (HTTP {info_status})")
+
+        try:
+            info_json = json.loads(info_raw.decode("utf-8"))
+        except Exception:
+            info_json = {}
+        if not isinstance(info_json, dict):
+            info_json = {}
+
+        d = info_json.get("data") if isinstance(info_json.get("data"), dict) else {}
+        auth_token = tr.get_cookie("Authorization") or d.get("authorization") or d.get("tokenId") or d.get("accessToken") or ""
+        if not auth_token:
+            raise PortalError("Academic Portal session initialization failed (no Authorization token)")
+
+        extra_headers: Dict[str, str] = {}
+        _set_latin1_header(extra_headers, "loginuserid", d.get("userId"))
+        _set_latin1_header(extra_headers, "loginusername", d.get("userName"))
+        _set_latin1_header(extra_headers, "loginuserdepid", d.get("departmentId"))
+        _set_latin1_header(extra_headers, "loginuserdepname", d.get("departmentName"))
+        _set_latin1_header(extra_headers, "loginuserorgid", d.get("orgId"))
+
+        return {
+            "transport": tr,
+            "auth_token": str(auth_token),
+            "extra_headers": extra_headers,
+        }
     except Exception:
-        info_json = {}
-    if not isinstance(info_json, dict):
-        info_json = {}
-
-    d = info_json.get("data") if isinstance(info_json.get("data"), dict) else {}
-    auth_token = tr.get_cookie("Authorization") or d.get("authorization") or d.get("tokenId") or d.get("accessToken") or ""
-    if not auth_token:
-        raise PortalError("Academic Portal session initialization failed (no Authorization token)")
-
-    extra_headers: Dict[str, str] = {}
-    _set_latin1_header(extra_headers, "loginuserid", d.get("userId"))
-    _set_latin1_header(extra_headers, "loginusername", d.get("userName"))
-    _set_latin1_header(extra_headers, "loginuserdepid", d.get("departmentId"))
-    _set_latin1_header(extra_headers, "loginuserdepname", d.get("departmentName"))
-    _set_latin1_header(extra_headers, "loginuserorgid", d.get("orgId"))
-
-    return {
-        "transport": tr,
-        "auth_token": str(auth_token),
-        "extra_headers": extra_headers,
-    }
+        if created_transport and hasattr(tr, "close"):
+            try:
+                tr.close()
+            except Exception:
+                pass
+        raise
 
 
 def acad_request(
@@ -1371,6 +1576,13 @@ def fetch_classes_for_date(
     }
 
 
+def _is_session_expired_error(exc: Exception) -> bool:
+    if not isinstance(exc, PortalError):
+        return False
+    low = str(exc).lower()
+    return any(tok in low for tok in ("session expired", "http 301", "http 302", "http 401", "http 403", "unauth", "未登录"))
+
+
 def run_attendance_checkin(
     username: str,
     password: str,
@@ -1383,10 +1595,12 @@ def run_attendance_checkin(
     date_iso: Optional[str] = None,
     prefetched: Optional[Dict[str, Any]] = None,
     target_setting_id: Optional[str] = None,
+    verify: bool = True,
 ) -> Dict[str, Any]:
     """Authenticate, check attendance for date_iso (default today), sign in if open, and verify confirmation."""
     today_iso, time_hhmm, _, _ = get_kl_now(now)
     target_date = date_iso or today_iso
+    auth_fn = login_fn or login_cas_http
     fetched = prefetched or fetch_classes_for_date(
         username,
         password,
@@ -1453,6 +1667,7 @@ def run_attendance_checkin(
         }
 
     results = []
+    reauthed_on_submit = False
     for cls in open_classes:
         submit_res = None
         err_msg = ""
@@ -1465,7 +1680,22 @@ def run_attendance_checkin(
                 code=code,
             )
         except Exception as exc:
-            err_msg = str(exc)
+            if (prefetched is not None or session is not None) and not reauthed_on_submit and _is_session_expired_error(exc):
+                reauthed_on_submit = True
+                try:
+                    close_session(sess)
+                    sess = auth_fn(username, password)
+                    submit_res = submit_attendance(
+                        sess,
+                        setting_id=cls["settingId"],
+                        room_number=cls.get("roomNumber") or "",
+                        student_id=username,
+                        code=code,
+                    )
+                except Exception as exc2:
+                    err_msg = str(exc2)
+            else:
+                err_msg = str(exc)
 
         meta = (submit_res or {}).get("meta") if isinstance((submit_res or {}).get("meta"), dict) else {}
         results.append(
@@ -1482,6 +1712,28 @@ def run_attendance_checkin(
                 "message": str(meta.get("message") or err_msg or ""),
             }
         )
+
+    any_submitted = any(r["submitted"] for r in results)
+    if not verify and any_submitted:
+        # Fast path: updateStuAttendance already confirmed success; avoid blocking on a 2nd query/opt RTT.
+        # Callers can run fetch_daily_classes asynchronously to reconcile UI state.
+        submitted_sids = {str(r["settingId"]) for r in results if r["submitted"] and r.get("settingId")}
+        optimistic_classes = [
+            (dict(c, attendanceStatus="1", signInStatus="1") if str(c.get("settingId") or "") in submitted_sids else dict(c))
+            for c in classes
+        ]
+        succeeded = [r for r in results if r["submitted"]]
+        failed = [r for r in results if not r["submitted"]]
+        return {
+            "status": "signed_in",
+            "date_iso": target_date,
+            "semester_id": sem,
+            "results": succeeded + failed,
+            "classes": optimistic_classes,
+            "session": sess,
+            "message": "",
+            "needs_verify": True,
+        }
 
     try:
         refreshed = fetch_daily_classes(sess, date_iso=target_date, semester_id=sem, now=now)

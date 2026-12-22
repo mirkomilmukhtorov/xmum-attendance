@@ -6,7 +6,7 @@
 // Runs directly on your iPhone over Campus Wi-Fi (Student / Student-5G) with iOS Keychain credentials.
 // Supports Smart Wi-Fi AP Refresh + post-refresh Room-AP Recheck via Apple Shortcuts.
 
-const SCRIPT_VERSION = "1.9.21";
+const SCRIPT_VERSION = "1.9.22";
 const REPO_SLUG = "mirkomilmukhtorov/xmum-attendance";
 const RELEASES_API_URL = `https://api.github.com/repos/${REPO_SLUG}/releases/latest`;
 const CAS_BASE = "https://cas.xmu.edu.my/lyuapServer";
@@ -34,7 +34,10 @@ const KEY_USER = "xmum_att_user";
 const KEY_PASS = "xmum_att_pass";
 const KEY_ACCOUNTS = "xmum_att_accounts_v1";
 const KEY_PASS_PREFIX = "xmum_att_pass_";
+const KEY_SESSION_PREFIX = "xmum_att_sess_v1_";
 const KEY_AP_HUD = "xmum_att_ap_hud";
+const SESSION_CACHE_TTL_MS = 4 * 60 * 60 * 1000;
+const SEMESTER_CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
@@ -1466,6 +1469,7 @@ function createKeychainAccountStore(kc = typeof Keychain !== "undefined" ? Keych
     const p = String(password || "");
     if (!u || !p) return null;
     safeSet(passKeyFor(u), p);
+    safeRemove(`${KEY_SESSION_PREFIX}${u}`);
     const existing = readAccounts().filter((x) => x !== u);
     writeOrder([u, ...existing]);
     return { username: u, password: p };
@@ -1483,6 +1487,7 @@ function createKeychainAccountStore(kc = typeof Keychain !== "undefined" ? Keych
     if (!u) return listAccounts();
     const prev = readAccounts();
     safeRemove(passKeyFor(u));
+    safeRemove(`${KEY_SESSION_PREFIX}${u}`);
     const remaining = prev.filter((x) => x !== u);
     return writeOrder(remaining);
   };
@@ -1496,6 +1501,93 @@ function createKeychainAccountStore(kc = typeof Keychain !== "undefined" ? Keych
     switchAccount,
     removeAccount,
   };
+}
+
+function createSessionCacheStore(kc = typeof Keychain !== "undefined" ? Keychain : null) {
+  const keyFor = (u) => `${KEY_SESSION_PREFIX}${String(u || "").trim().toUpperCase()}`;
+  const load = (username, nowMs = Date.now()) => {
+    const u = String(username || "").trim().toUpperCase();
+    if (!u || !kc) return null;
+    try {
+      const k = keyFor(u);
+      if (!kc.contains(k)) return null;
+      const raw = kc.get(k);
+      if (!raw) return null;
+      const obj = JSON.parse(raw);
+      if (!obj || typeof obj !== "object") return null;
+      const savedAt = Number(obj.savedAtMs) || 0;
+      const semSavedAt = Number(obj.semesterSavedAtMs) || savedAt;
+      const authToken = String(obj.authToken || "").trim();
+      const semId = String(obj.semesterId || "").trim();
+      const sessValid = Boolean(authToken) && savedAt > 0 && nowMs >= savedAt && nowMs - savedAt <= SESSION_CACHE_TTL_MS;
+      const semValid = Boolean(semId) && semSavedAt > 0 && nowMs >= semSavedAt && nowMs - semSavedAt <= SEMESTER_CACHE_TTL_MS;
+      if (!sessValid && !semValid) return null;
+      let session = null;
+      if (sessValid) {
+        const cookieMap = new Map();
+        const ckObj = obj.cookies && typeof obj.cookies === "object" ? obj.cookies : {};
+        for (const [ck, cv] of Object.entries(ckObj)) {
+          if (ck && cv && cv !== "deleteMe") cookieMap.set(String(ck), String(cv));
+        }
+        const extraHeaders = obj.extraHeaders && typeof obj.extraHeaders === "object" ? { ...obj.extraHeaders } : {};
+        session = { authToken, cookieMap, extraHeaders };
+      }
+      return {
+        session,
+        semesterId: semValid ? semId : "",
+        savedAtMs: sessValid ? savedAt : 0,
+        semesterSavedAtMs: semValid ? semSavedAt : 0,
+      };
+    } catch {
+      return null;
+    }
+  };
+  const save = (username, session, semesterId = "", nowMs = Date.now()) => {
+    const u = String(username || "").trim().toUpperCase();
+    if (!u || !kc) return false;
+    const token = String((session && session.authToken) || "").trim();
+    const semClean = String(semesterId || "").trim();
+    if (!token && !semClean) return false;
+    try {
+      const cookies = {};
+      if (session && session.cookieMap instanceof Map) {
+        for (const [ck, cv] of session.cookieMap.entries()) {
+          if (ck && cv && cv !== "deleteMe") cookies[String(ck)] = String(cv);
+        }
+      }
+      const payload = { version: 1 };
+      if (token) {
+        payload.authToken = token;
+        payload.cookies = cookies;
+        payload.extraHeaders = session && session.extraHeaders && typeof session.extraHeaders === "object" ? { ...session.extraHeaders } : {};
+        payload.savedAtMs = nowMs;
+      }
+      if (semClean) {
+        payload.semesterId = semClean;
+        payload.semesterSavedAtMs = nowMs;
+      }
+      kc.set(keyFor(u), JSON.stringify(payload));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const clear = (username) => {
+    const u = String(username || "").trim().toUpperCase();
+    if (!u || !kc) return;
+    try {
+      const k = keyFor(u);
+      if (kc.contains(k)) kc.remove(k);
+    } catch {}
+  };
+  return { load, save, clear };
+}
+
+function isSessionExpiredError(err) {
+  if (!err) return false;
+  if (err.code === "ACAD_SESSION_EXPIRED") return true;
+  const msg = String(err.message || err || "").toLowerCase();
+  return /session expired|http\s*(301|302|401|403)|invalid data payload|unexpected token </.test(msg);
 }
 
 async function promptCredentials(existingUser = "", store = createKeychainAccountStore()) {
@@ -1720,6 +1812,7 @@ async function acadApi(session, apiPath, method = "POST", body = undefined) {
   const req = new Request(`${ACAD_BASE}${apiPath}${sep}_t=${Date.now()}`);
   req.method = method;
   req.timeoutInterval = 15;
+  req.onRedirect = () => null;
   const headers = {
     "User-Agent": UA,
     Accept: "application/json, text/plain, */*",
@@ -1738,9 +1831,38 @@ async function acadApi(session, apiPath, method = "POST", body = undefined) {
     req.body = JSON.stringify(body);
   }
   req.headers = headers;
-  const json = await req.loadJSON();
+  const text = await req.loadString();
   absorbResponseCookies(session.cookieMap, req);
-  return json;
+  const resp = req.response || {};
+  const status = Number(resp.statusCode) || 0;
+  const respHeaders = resp.headers || {};
+  const locKey = Object.keys(respHeaders).find((k) => k.toLowerCase() === "location");
+  const loc = locKey ? String(respHeaders[locKey] || "") : "";
+  if (
+    status === 301 ||
+    status === 302 ||
+    status === 401 ||
+    status === 403 ||
+    loc.toLowerCase().includes("cas.xmu.edu.my") ||
+    String(resp.url || "").toLowerCase().includes("cas.xmu.edu.my")
+  ) {
+    const err = new Error(`Academic session expired (HTTP ${status || 401})`);
+    err.code = "ACAD_SESSION_EXPIRED";
+    throw err;
+  }
+  if (status >= 400) {
+    throw new Error(`Academic API HTTP ${status} on ${apiPath}`);
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    if (/cas\.xmu\.edu\.my|<html/i.test(String(text || "").slice(0, 300))) {
+      const err = new Error(`Academic session expired (non-JSON HTTP ${status || 200})`);
+      err.code = "ACAD_SESSION_EXPIRED";
+      throw err;
+    }
+    throw new Error(`Invalid JSON from ${apiPath}`);
+  }
 }
 
 async function fetchSemesterId(session) {
@@ -2030,11 +2152,11 @@ function formatSkipBreakdown(remDurs, safeSkipH, safeMin, safeMax) {
 function computeAttendanceSummary(
   courseRecords,
   semesterClasses,
-  { semesterId = "", todayISO = "", nowHHMM = "", threshold = 0.8 } = {}
+  { semesterId = "", todayISO = "", nowHHMM = "", nowDateISO = "", nowHHmm = "", threshold = 0.8 } = {}
 ) {
   const nowParts = getMytParts();
-  const refDate = String(todayISO || nowParts.dateISO).slice(0, 10);
-  const refHHMM = String(nowHHMM || nowParts.timeHHMM);
+  const refDate = String(todayISO || nowDateISO || nowParts.dateISO).slice(0, 10);
+  const refHHMM = String(nowHHMM || nowHHmm || nowParts.timeHHMM);
   const remById = {};
   const remByCode = {};
   const fallback = {};
@@ -2872,24 +2994,87 @@ async function executeAttendanceFlow(opts, deps) {
   };
 
   let pinCode = opts.pin || "";
+  const fastVerify = deps.fastVerify !== false;
+  const loadSession = typeof deps.loadSession === "function" ? deps.loadSession : null;
+  const saveSession = typeof deps.saveSession === "function" ? deps.saveSession : null;
+  const clearSession = typeof deps.clearSession === "function" ? deps.clearSession : null;
 
   try {
     const netAttempts = isSmart && attempt === 1 ? 1 : isHudOnly ? 1 : 3;
-    const session = await withNetworkRetry(() => loginCas(creds.username, creds.password), {
-      attempts: netAttempts,
-      baseDelayMs: 1500,
-      sleepFn,
-    });
-    const semesterId = await fetchSemester(session);
-    const calPromise =
+    const cached = loadSession ? loadSession(creds.username) : null;
+    let session = cached && cached.session ? cached.session : null;
+    let semesterId = cached && cached.semesterId ? String(cached.semesterId) : "";
+    let usedCachedSession = Boolean(session);
+
+    if (!session) {
+      session = await withNetworkRetry(() => loginCas(creds.username, creds.password), {
+        attempts: netAttempts,
+        baseDelayMs: 1500,
+        sleepFn,
+      });
+    }
+    if (!semesterId) {
+      try {
+        semesterId = await fetchSemester(session);
+      } catch (semErr) {
+        if (usedCachedSession && isSessionExpiredError(semErr)) {
+          session = await withNetworkRetry(() => loginCas(creds.username, creds.password), {
+            attempts: netAttempts,
+            baseDelayMs: 1500,
+            sleepFn,
+          });
+          usedCachedSession = false;
+          semesterId = await fetchSemester(session);
+        } else {
+          throw semErr;
+        }
+      }
+    }
+    if (saveSession && (!cached || !cached.session || !cached.semesterId)) {
+      try {
+        saveSession(creds.username, session, semesterId);
+      } catch {}
+    }
+
+    let calPromise =
       interactive && typeof deps.fetchAcademicCalendar === "function"
         ? Promise.resolve(deps.fetchAcademicCalendar(session, semesterId)).catch(() => null)
         : Promise.resolve(null);
-    const classes = await withNetworkRetry(() => fetchClasses(session, semesterId), {
-      attempts: netAttempts,
-      baseDelayMs: 1200,
-      sleepFn,
-    });
+
+    let classes;
+    try {
+      classes = await withNetworkRetry(() => fetchClasses(session, semesterId), {
+        attempts: usedCachedSession ? 1 : netAttempts,
+        baseDelayMs: 1200,
+        sleepFn,
+      });
+    } catch (clsErr) {
+      if (usedCachedSession && !isRetryableNetworkError(clsErr)) {
+        session = await withNetworkRetry(() => loginCas(creds.username, creds.password), {
+          attempts: netAttempts,
+          baseDelayMs: 1500,
+          sleepFn,
+        });
+        usedCachedSession = false;
+        if (!semesterId) semesterId = await fetchSemester(session);
+        if (saveSession) {
+          try {
+            saveSession(creds.username, session, semesterId);
+          } catch {}
+        }
+        calPromise =
+          interactive && typeof deps.fetchAcademicCalendar === "function"
+            ? Promise.resolve(deps.fetchAcademicCalendar(session, semesterId)).catch(() => null)
+            : Promise.resolve(null);
+        classes = await withNetworkRetry(() => fetchClasses(session, semesterId), {
+          attempts: netAttempts,
+          baseDelayMs: 1200,
+          sleepFn,
+        });
+      } else {
+        throw clsErr;
+      }
+    }
     const nowParts = getMytParts(nowDate());
     const open = prioritizeOpenClasses(
       classes.filter((c) => isOpenForStudent(c, nowParts)),
@@ -2935,15 +3120,14 @@ async function executeAttendanceFlow(opts, deps) {
       typeof deps.fetchAttendanceSummary === "function"
         ? () => deps.fetchAttendanceSummary(session, semesterId)
         : null;
-    const calendar = await calPromise;
-    const sheetMeta = {
+    const getSheetMeta = async () => ({
       onSwitchAccount: deps.onSwitchAccount,
       wifiSsid: wifi.ssid || "",
       username: creds.username || "",
       loadDay,
       loadStats,
-      calendar,
-    };
+      calendar: await calPromise,
+    });
 
     if (open.length === 0) {
       const { dateISO: todayISO, timeHHMM } = nowParts;
@@ -2964,17 +3148,21 @@ async function executeAttendanceFlow(opts, deps) {
         ? null
         : classes.find((c) => isSameDay(c) && isClassActiveNow(c, timeHHMM) && isSignedIn(c));
       if (activeSigned) {
-        await reportVerifiedRoomAp(activeSigned.roomName || "", wifi, apDeps).catch(() => {});
         const hudMatch = hudEnabled && hasWifiInfo ? await checkRoomApMatch(activeSigned.roomName || "", wifi, apDeps).catch(() => null) : null;
         const label = `${activeSigned.courseCode || ""} ${activeSigned.courseName || ""}`.trim();
         const body = withHudLine(`Already signed in: ${label}`, hudMatch, activeSigned.roomName || "");
-        await notify("XMUM Attendance ✅", body, interactive, { classes, ...sheetMeta });
+        const sheetMeta = await getSheetMeta();
+        await Promise.all([
+          notify("XMUM Attendance ✅", body, interactive, { classes, ...sheetMeta }),
+          reportVerifiedRoomAp(activeSigned.roomName || "", wifi, apDeps).catch(() => {}),
+        ]);
         return { outcome: "already_signed_in", classes, output: `XMUM Attendance ✅: ${body}` };
       }
       const nextCls = classes.find((c) => String(c.endClassTime || "") >= timeHHMM) || classes[0] || null;
       const nextRoom = (nextCls && nextCls.roomName) || "";
       const hudMatch = hudEnabled && hasWifiInfo ? await checkRoomApMatch(nextRoom, wifi, apDeps).catch(() => null) : null;
       const body = withHudLine("No open attendance slot right now.", hudMatch, nextRoom);
+      const sheetMeta = await getSheetMeta();
       await notify("XMUM Attendance", body, interactive, { classes, ...sheetMeta });
       return { outcome: "no_open_class", classes, output: `XMUM Attendance: ${body}` };
     }
@@ -3017,6 +3205,7 @@ async function executeAttendanceFlow(opts, deps) {
           apMatch,
           roomLabel
         );
+        const sheetMeta = await getSheetMeta();
         await notify("XMUM Attendance ❌", detail, interactive, {
           offerWifiSettings: true,
           classes,
@@ -3027,6 +3216,11 @@ async function executeAttendanceFlow(opts, deps) {
     }
 
     const isRejected = (r) => !r || (r.meta && r.meta.success === false) || r.data === false;
+    const isCleanSubmitOk = (r) =>
+      !isRejected(r) &&
+      ((r && r.meta && r.meta.success === true) ||
+        (r && r.data === true) ||
+        String((r && r.meta && r.meta.statusCode) || "").trim() === "200");
     let primaryMsg = "";
     let primaryRefreshed = null;
     let primaryRefreshedList = [];
@@ -3045,7 +3239,27 @@ async function executeAttendanceFlow(opts, deps) {
       };
       if (pinCode) submitPayload.quickResponse = pinCode;
 
-      let res = await submitAttendance(session, submitPayload);
+      let res;
+      try {
+        res = await submitAttendance(session, submitPayload);
+      } catch (subErr) {
+        if (usedCachedSession && isSessionExpiredError(subErr)) {
+          session = await withNetworkRetry(() => loginCas(creds.username, creds.password), {
+            attempts: netAttempts,
+            baseDelayMs: 1500,
+            sleepFn,
+          });
+          usedCachedSession = false;
+          if (saveSession) {
+            try {
+              saveSession(creds.username, session, semesterId);
+            } catch {}
+          }
+          res = await submitAttendance(session, submitPayload);
+        } else {
+          throw subErr;
+        }
+      }
       let msg = (res && res.meta && res.meta.message) || "";
 
       if (isRejected(res) && !pinCode && interactive && PIN_ERROR_RE.test(msg) && promptPin) {
@@ -3058,22 +3272,35 @@ async function executeAttendanceFlow(opts, deps) {
         }
       }
 
-      const refreshed = await fetchClasses(session, semesterId).catch(() => null);
-      const refreshedList = Array.isArray(refreshed) ? refreshed : [];
-      const verified = refreshedList.some((r) => String(r.settingId || "") === String(candidate.settingId) && isSignedIn(r));
-      const ok =
-        verified ||
-        (!isRejected(res) && ((res && res.meta && res.meta.success === true) || (res && res.data === true)));
+      const submittedOk = isCleanSubmitOk(res);
+      let refreshed = null;
+      let refreshedList = [];
+      let verified = false;
+      if (fastVerify && submittedOk) {
+        refreshedList = classes.map((item) =>
+          String(item && item.settingId || "") === String(candidate.settingId)
+            ? { ...item, attendanceStatus: "1", signInStatus: "1" }
+            : item
+        );
+      } else {
+        refreshed = await fetchClasses(session, semesterId).catch(() => null);
+        refreshedList = Array.isArray(refreshed) ? refreshed : [];
+        verified = refreshedList.some((r) => String(r.settingId || "") === String(candidate.settingId) && isSignedIn(r));
+      }
+      const ok = verified || submittedOk;
 
       if (ok) {
-        await reportVerifiedRoomAp(candidate.roomName || "", wifi, apDeps).catch(() => {});
         const okMatch =
           idx === 0 && apMatch && apMatch.matched
             ? apMatch
             : { status: "matched", matched: true, roomName: candidate.roomName || "" };
         const body = withHudLine(`Signed in: ${candCourseLabel} (${candRoomLabel})`, okMatch, candRoomLabel);
         const finalList = refreshedList.length > 0 ? refreshedList : classes;
-        await notify("XMUM Attendance ✅", body, interactive, { classes: finalList, ...sheetMeta });
+        const sheetMeta = await getSheetMeta();
+        await Promise.all([
+          notify("XMUM Attendance ✅", body, interactive, { classes: finalList, ...sheetMeta }),
+          reportVerifiedRoomAp(candidate.roomName || "", wifi, apDeps).catch(() => {}),
+        ]);
         return { outcome: "signed_in", apMatch: okMatch, classes: finalList, output: `XMUM Attendance ✅: ${body}` };
       }
 
@@ -3114,6 +3341,7 @@ async function executeAttendanceFlow(opts, deps) {
         : `Still on different Wi-Fi AP (${apMatch.bssid}) instead of ${roomLabel} — move closer or retry.`;
     }
     errDetail = withHudLine(errDetail, apMatch, roomLabel);
+    const sheetMeta = await getSheetMeta();
     await notify("XMUM Attendance ❌", errDetail, interactive, {
       offerWifiSettings: !PIN_ERROR_RE.test(msg),
       classes: refreshedList.length > 0 ? refreshedList : classes,
@@ -3122,6 +3350,11 @@ async function executeAttendanceFlow(opts, deps) {
     return { outcome: "failed", apMatch, output: `XMUM Attendance ❌: ${errDetail}` };
   } catch (err) {
     if (err && err.code === "ACAD_INVALID_LOGIN") {
+      if (clearSession) {
+        try {
+          clearSession(creds.username);
+        } catch {}
+      }
       if (interactive && promptUpdateCreds) {
         await promptUpdateCreds(creds.username);
         if (setShortcutOutput) setShortcutOutput("XMUM Attendance ❌: CAS login failed");
@@ -3208,6 +3441,7 @@ async function runScriptable() {
   }
 
   const apCache = createScriptableApCache();
+  const sessionStore = createSessionCacheStore();
   let flowResult = null;
   while (creds) {
     let nextCreds = null;
@@ -3221,6 +3455,9 @@ async function runScriptable() {
       fetchClassesForDate,
       fetchAttendanceSummary: fetchAttendanceSummaryScriptable,
       fetchAcademicCalendar,
+      loadSession: (u) => sessionStore.load(u),
+      saveSession: (u, s, sem) => sessionStore.save(u, s, sem),
+      clearSession: (u) => sessionStore.clear(u),
       submitAttendance: (session, payload) =>
         acadApi(session, "/mobile/api/jwxt-ktkq/mobile/attendanceStudent/updateStuAttendance", "POST", payload),
       promptPin: async (courseLabel) => {
@@ -3274,17 +3511,19 @@ async function runScriptable() {
   // Never slow down or interfere with intermediate REFRESH_WIFI passes
   if (!flowResult || flowResult.outcome !== "refresh_wifi") {
     const mergeSaveMeta = (d) => metaStore.save({ ...metaStore.load(), ...d });
-    await sendActiveHeartbeat({
-      syncAp: opts.syncAp,
-      registryUrl: opts.registryUrl,
-      loadMeta: () => metaStore.load(),
-      saveMeta: mergeSaveMeta,
-    }).catch(() => {});
-    const upd = await checkAndApplySelfUpdate({
-      force: false,
-      loadMeta: () => metaStore.load(),
-      saveMeta: mergeSaveMeta,
-    }).catch(() => null);
+    const [, upd] = await Promise.all([
+      sendActiveHeartbeat({
+        syncAp: opts.syncAp,
+        registryUrl: opts.registryUrl,
+        loadMeta: () => metaStore.load(),
+        saveMeta: mergeSaveMeta,
+      }).catch(() => {}),
+      checkAndApplySelfUpdate({
+        force: false,
+        loadMeta: () => metaStore.load(),
+        saveMeta: mergeSaveMeta,
+      }).catch(() => null),
+    ]);
     if (upd && upd.updated) {
       const n = new Notification();
       n.title = "XMUM Attendance Updated";
@@ -3338,6 +3577,8 @@ if (typeof module !== "undefined" && module.exports) {
     formatCompactDateIos,
     computeAttendanceSummary,
     createKeychainAccountStore,
+    createSessionCacheStore,
+    isSessionExpiredError,
     ensureCredentials,
     executeAttendanceFlow,
   };

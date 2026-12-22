@@ -465,6 +465,8 @@ def run_macos_webview(args: Any) -> int:
         bridge = DesktopBridgeServer(controller)
         bridge_ref[0] = bridge
         url_str = bridge.start()
+        # Start check-in immediately in parallel with NSWindow + WKWebView creation & HTML load
+        controller.start()
 
         # Window geometry (compact native utility sheet)
         win_w = 500.0
@@ -514,7 +516,6 @@ def run_macos_webview(args: Any) -> int:
         msg_obj(webview, sel(b"loadRequest:"), ns_req)
         msg_obj(win, sel(b"setContentView:"), webview)
 
-        controller.start()
         restore_window_main()
         msg_none(nsapp, sel(b"run"))
     finally:

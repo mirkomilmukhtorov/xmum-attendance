@@ -88,6 +88,7 @@ class MainActivity : AppCompatActivity() {
     private var prewarmRunning = false
     private var lastTodayOutcome: CheckinOutcome? = null
     private var lastTodayApMatch: ApMatchResult? = null
+    @Volatile private var lastTodayFetchedMs: Long = 0L
     private var lastWifiSnapshot: WifiSnapshot = WifiSnapshot()
     private var activeDialog: AlertDialog? = null
     private var reducedMotion = false
@@ -651,6 +652,7 @@ class MainActivity : AppCompatActivity() {
             if (lastTodayOutcome?.dateIso != todayIso) {
                 lastTodayOutcome = null
                 lastTodayApMatch = null
+                lastTodayFetchedMs = 0L
             }
         }
         lastKnownTodayIso = todayIso
@@ -666,6 +668,7 @@ class MainActivity : AppCompatActivity() {
         prewarmRunning = false
         lastTodayOutcome = null
         lastTodayApMatch = null
+        lastTodayFetchedMs = 0L
     }
 
     private fun startInitialFlow(autoFromWidget: Boolean) {
@@ -896,6 +899,10 @@ class MainActivity : AppCompatActivity() {
         refreshWidgetPrompt()
 
         val useChooser = chooserMode && accounts.isNotEmpty() && cleanPrefill.isEmpty() && errorMessage.isEmpty()
+        if (useChooser) {
+            // Overlap acad.xmu.edu.my TLS handshake while user selects an account
+            AttendanceClient.prewarmAcadAsync()
+        }
         val loginReqId = activeReqId
 
         LoginAccountView.render(
@@ -1028,6 +1035,21 @@ class MainActivity : AppCompatActivity() {
 
         val sessSnapshot = currentSession
         val semSnapshot = currentSemester
+        val todayIsoNow = AttendanceClient.getMytDateIso(0L)
+        val freshPrefetched = if (
+            (targetSettingId != null || pinCode.isNotEmpty()) &&
+            sessSnapshot != null &&
+            !semSnapshot.isNullOrBlank() &&
+            lastTodayOutcome?.dateIso == todayIsoNow &&
+            lastTodayFetchedMs > 0L &&
+            (System.currentTimeMillis() - lastTodayFetchedMs) <= 5L * 60L * 1000L
+        ) {
+            lastTodayOutcome?.classes?.takeIf { list ->
+                list.any { it.isOpenForStudent && (targetSettingId == null || it.settingId == targetSettingId) }
+            }
+        } else {
+            null
+        }
         runBg {
             val creds = preloadedCreds ?: credStore.load()
             if (creds == null) {
@@ -1040,6 +1062,15 @@ class MainActivity : AppCompatActivity() {
                 return@runBg
             }
             val (user, pass) = creds
+            var useSess = sessSnapshot
+            var useSem = semSnapshot
+            if (useSess == null || useSem.isNullOrBlank()) {
+                val cached = credStore.loadSessionCache(user)
+                if (cached != null) {
+                    if (useSess == null && cached.session != null) useSess = cached.session
+                    if (useSem.isNullOrBlank() && cached.semesterId.isNotBlank()) useSem = cached.semesterId
+                }
+            }
             val wifi = RoomApManager.readCurrentWifiInfo(this)
             try {
                 val outcome = AttendanceClient.runAttendanceCheckin(
@@ -1047,22 +1078,28 @@ class MainActivity : AppCompatActivity() {
                     password = pass,
                     code = pinCode,
                     statusOnly = false,
-                    existingSession = sessSnapshot,
-                    existingSemester = semSnapshot,
-                    targetSettingId = targetSettingId
+                    existingSession = useSess,
+                    existingSemester = useSem,
+                    targetSettingId = targetSettingId,
+                    prefetchedClasses = freshPrefetched,
+                    verify = false
                 )
                 if (reqId != activeReqId || epoch != sessionEpoch) return@runBg
 
                 var apMatch: ApMatchResult? = null
                 val roomName = outcome.primaryClass?.roomName.orEmpty()
-                if (outcome.status == "signed_in" || outcome.status == "already_signed_in") {
-                    if (roomName.isNotEmpty()) {
-                        RoomApManager.reportVerifiedRoomAp(roomName, wifi, apCacheFile)
-                    }
-                } else if (outcome.status == "failed" && !outcome.needsPin && roomName.isNotEmpty()) {
+                if (outcome.status == "failed" && !outcome.needsPin && roomName.isNotEmpty()) {
                     apMatch = RoomApManager.checkRoomApMatch(roomName, wifi, apCacheFile)
                 }
                 if (reqId != activeReqId || epoch != sessionEpoch) return@runBg
+
+                // Persist encrypted session + report verified AP off the critical UI path
+                runBg {
+                    credStore.saveSessionCache(user, outcome.session, outcome.semesterId)
+                    if ((outcome.status == "signed_in" || outcome.status == "already_signed_in") && roomName.isNotEmpty()) {
+                        RoomApManager.reportVerifiedRoomAp(roomName, wifi, apCacheFile)
+                    }
+                }
 
                 safeUi {
                     if (reqId == activeReqId && epoch == sessionEpoch) {
@@ -1073,6 +1110,7 @@ class MainActivity : AppCompatActivity() {
                         statsCache = null
                         lastTodayOutcome = outcome
                         lastTodayApMatch = apMatch
+                        lastTodayFetchedMs = System.currentTimeMillis()
                         checkinInFlight = false
                         if (outcome.status == "signed_in" || outcome.status == "already_signed_in") {
                             performOutcomeHaptic(true)
@@ -1080,11 +1118,15 @@ class MainActivity : AppCompatActivity() {
                             performOutcomeHaptic(false)
                         }
                         renderTodayOutcome(outcome, user, wifi, apMatch)
+                        if (outcome.needsVerify) {
+                            verifySignedInAsync(user, outcome, wifi, reqId, epoch)
+                        }
                         ensureCalendarLoadedAsync(outcome.session, outcome.semesterId, epoch)
                         maybePromptStagedApk()
                     }
                 }
             } catch (auth: AuthError) {
+                runBg { credStore.clearSessionCache(user) }
                 safeUi {
                     if (reqId == activeReqId && epoch == sessionEpoch) {
                         currentSession = null
@@ -1100,6 +1142,41 @@ class MainActivity : AppCompatActivity() {
                         renderErrorCard("Connection Error", exc.message ?: "Could not reach XMUM portal.", showWifiButton = true)
                         maybePromptStagedApk()
                     }
+                }
+            }
+        }
+    }
+
+    private fun verifySignedInAsync(
+        user: String,
+        outcome: CheckinOutcome,
+        wifi: WifiSnapshot,
+        reqId: Int,
+        epoch: Int
+    ) {
+        val sess = outcome.session ?: return
+        val sem = outcome.semesterId
+        val targetSid = outcome.primaryClass?.settingId
+        if (sem.isBlank()) return
+        runBg {
+            val refreshed = try {
+                AttendanceClient.fetchDailyClasses(sess, outcome.dateIso, sem)
+            } catch (_: Exception) {
+                return@runBg
+            }
+            if (refreshed.isEmpty() || reqId != activeReqId || epoch != sessionEpoch) return@runBg
+            val stillUnsigned = targetSid != null && refreshed.any { it.settingId == targetSid && !it.isSignedIn }
+            safeUi {
+                if (reqId != activeReqId || epoch != sessionEpoch) return@safeUi
+                lastTodayFetchedMs = System.currentTimeMillis()
+                val reconciled = if (stillUnsigned) {
+                    outcome.copy(status = "none_open", classes = refreshed, primaryClass = null, needsVerify = false)
+                } else {
+                    outcome.copy(classes = refreshed, needsVerify = false)
+                }
+                lastTodayOutcome = reconciled
+                if (!isLoginScreen && !checkinInFlight && !tabRequestInFlight && !showingError && activeDayOffset == 0L) {
+                    renderTodayOutcome(reconciled, user, wifi, lastTodayApMatch, animate = false)
                 }
             }
         }
@@ -1254,15 +1331,25 @@ class MainActivity : AppCompatActivity() {
                 }
                 return@runBg
             }
+            var useSess = sessSnapshot
+            var useSem = semSnapshot
+            if (useSess == null || useSem.isNullOrBlank()) {
+                val cached = credStore.loadSessionCache(creds.first)
+                if (cached != null) {
+                    if (useSess == null && cached.session != null) useSess = cached.session
+                    if (useSem.isNullOrBlank() && cached.semesterId.isNotBlank()) useSem = cached.semesterId
+                }
+            }
             try {
                 val res = AttendanceClient.runAttendanceCheckin(
                     username = creds.first,
                     password = creds.second,
                     statusOnly = true,
                     dateIso = dateIso,
-                    existingSession = sessSnapshot,
-                    existingSemester = semSnapshot
+                    existingSession = useSess,
+                    existingSemester = useSem
                 )
+                runBg { credStore.saveSessionCache(creds.first, res.session, res.semesterId) }
                 safeUi {
                     if (reqId == activeReqId && epoch == sessionEpoch) {
                         tabRequestInFlight = false
@@ -1278,6 +1365,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             } catch (auth: AuthError) {
+                runBg { credStore.clearSessionCache(creds.first) }
                 safeUi {
                     if (reqId == activeReqId && epoch == sessionEpoch) {
                         tabRequestInFlight = false
@@ -1348,13 +1436,23 @@ class MainActivity : AppCompatActivity() {
                 }
                 return@runBg
             }
+            var useSess = sessSnapshot
+            var useSem = semSnapshot
+            if (useSess == null || useSem.isNullOrBlank()) {
+                val cached = credStore.loadSessionCache(creds.first)
+                if (cached != null) {
+                    if (useSess == null && cached.session != null) useSess = cached.session
+                    if (useSem.isNullOrBlank() && cached.semesterId.isNotBlank()) useSem = cached.semesterId
+                }
+            }
             try {
                 val res = AttendanceClient.fetchAttendanceSummary(
                     username = creds.first,
                     password = creds.second,
-                    existingSession = sessSnapshot,
-                    existingSemester = semSnapshot
+                    existingSession = useSess,
+                    existingSemester = useSem
                 )
+                runBg { credStore.saveSessionCache(creds.first, res.session, res.semesterId) }
                 safeUi {
                     if (reqId == activeReqId && epoch == sessionEpoch) {
                         tabRequestInFlight = false
@@ -1369,6 +1467,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             } catch (auth: AuthError) {
+                runBg { credStore.clearSessionCache(creds.first) }
                 safeUi {
                     if (reqId == activeReqId && epoch == sessionEpoch) {
                         tabRequestInFlight = false

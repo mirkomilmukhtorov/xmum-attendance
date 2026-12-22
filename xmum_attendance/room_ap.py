@@ -189,6 +189,16 @@ def is_ap_hud_enabled(
 
 _COREWLAN_CTX: Optional[Dict[str, Any]] = None
 _MACOS_WIFI_DEV_CACHE: str = ""
+_WIFI_INFO_CACHE_LOCK = threading.Lock()
+_WIFI_INFO_CACHE: tuple[float, Optional[Dict[str, Any]]] = (0.0, None)
+_WIFI_INFO_CACHE_TTL_SEC = 3.0
+
+
+def invalidate_wifi_info_cache() -> None:
+    """Clear the short-TTL Wi-Fi snapshot cache (call after Wi-Fi switch/refresh or OS roam events)."""
+    global _WIFI_INFO_CACHE
+    with _WIFI_INFO_CACHE_LOCK:
+        _WIFI_INFO_CACHE = (0.0, None)
 
 
 def _get_corewlan_ctx() -> Optional[Dict[str, Any]]:
@@ -452,6 +462,7 @@ class MacOSWifiObserver:
             def _on_store_event(_store: Any, _keys: Any, _info: Any) -> None:
                 if self._stop_evt.is_set():
                     return
+                invalidate_wifi_info_cache()
                 try:
                     self._on_change()
                 except Exception:
@@ -527,41 +538,57 @@ def get_current_wifi_info(
     *,
     platform: Optional[str] = None,
     run_fn: Callable[[List[str]], tuple[int, str, str]] = _default_run,
+    use_cache: bool = True,
 ) -> Dict[str, Any]:
     """Read current Wi-Fi SSID/BSSID/signal from the OS without blocking or prompting."""
+    global _WIFI_INFO_CACHE
+    can_cache = use_cache and platform is None and run_fn is _default_run
+    if can_cache:
+        with _WIFI_INFO_CACHE_LOCK:
+            ts, cached = _WIFI_INFO_CACHE
+            if cached is not None and (time.monotonic() - ts) < _WIFI_INFO_CACHE_TTL_SEC:
+                return dict(cached)
+
     plat = platform or sys.platform
+    result: Optional[Dict[str, Any]] = None
     try:
         if plat == "win32":
             rc, out, _ = run_fn(["netsh", "wlan", "show", "interfaces"])
             if rc == 0:
-                return parse_windows_wifi_interface(out)
+                result = parse_windows_wifi_interface(out)
         elif plat == "darwin":
             global _MACOS_WIFI_DEV_CACHE
             cw: Dict[str, Any] = get_macos_corewlan_info() if (run_fn is _default_run and sys.platform == "darwin") else {}
             if cw.get("bssid"):
-                return cw
-            if run_fn is _default_run and _MACOS_WIFI_DEV_CACHE:
-                dev = _MACOS_WIFI_DEV_CACHE
+                result = cw
             else:
-                _, ports_out, _ = run_fn(["networksetup", "-listallhardwareports"])
-                dev = parse_macos_wifi_device(ports_out)
-                if run_fn is _default_run and dev:
-                    _MACOS_WIFI_DEV_CACHE = dev
-            rc, sum_out, _ = run_fn(["ipconfig", "getsummary", dev])
-            parsed = parse_macos_wifi_summary(sum_out) if rc == 0 else {}
-            if cw:
-                merged = dict(cw)
-                if parsed.get("ssid") and not merged.get("ssid"):
-                    merged["ssid"] = parsed["ssid"]
-                if parsed.get("bssid") and not merged.get("bssid"):
-                    merged["bssid"] = parsed["bssid"]
-                    merged["redacted"] = False
-                return merged
-            if parsed:
-                return parsed
+                if run_fn is _default_run and _MACOS_WIFI_DEV_CACHE:
+                    dev = _MACOS_WIFI_DEV_CACHE
+                else:
+                    _, ports_out, _ = run_fn(["networksetup", "-listallhardwareports"])
+                    dev = parse_macos_wifi_device(ports_out)
+                    if run_fn is _default_run and dev:
+                        _MACOS_WIFI_DEV_CACHE = dev
+                rc, sum_out, _ = run_fn(["ipconfig", "getsummary", dev])
+                parsed = parse_macos_wifi_summary(sum_out) if rc == 0 else {}
+                if cw:
+                    merged = dict(cw)
+                    if parsed.get("ssid") and not merged.get("ssid"):
+                        merged["ssid"] = parsed["ssid"]
+                    if parsed.get("bssid") and not merged.get("bssid"):
+                        merged["bssid"] = parsed["bssid"]
+                        merged["redacted"] = False
+                    result = merged
+                elif parsed:
+                    result = parsed
     except Exception:
         pass
-    return {"ssid": "", "bssid": "", "band": "", "signal_pct": None, "redacted": plat == "darwin"}
+    if result is None:
+        result = {"ssid": "", "bssid": "", "band": "", "signal_pct": None, "redacted": plat == "darwin"}
+    if platform is None and run_fn is _default_run:
+        with _WIFI_INFO_CACHE_LOCK:
+            _WIFI_INFO_CACHE = (time.monotonic(), dict(result))
+    return result
 
 
 def default_ap_cache_path(platform: Optional[str] = None) -> Path:

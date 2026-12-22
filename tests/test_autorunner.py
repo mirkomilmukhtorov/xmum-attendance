@@ -75,6 +75,41 @@ class AutoRunnerTest(unittest.TestCase):
         self.assertEqual(len(notes), 1)
         self.assertEqual(r.step()[0], "idle")
 
+    def test_step_forwards_warm_session_and_prefetched_for_one_post_checkin(self):
+        c_open = dict(cls("10:00", "12:00", status="0", setting="s9"), arrangeDate="2026-12-10", studentCourseSign="1")
+        warm_sess = {"auth_token": "tok-warm", "transport": object()}
+        seen_kw = []
+        session_updates = []
+
+        def fetch(u, p, **kw):
+            return {"classes": [dict(c_open)], "session": warm_sess, "semester_id": "2026/09", "date_iso": "2026-12-10"}
+
+        def checkin(u, p, *, session=None, semester_id=None, prefetched=None, **kw):
+            seen_kw.append({"session": session, "semester_id": semester_id, "prefetched": prefetched})
+            signed = dict(c_open, attendanceStatus="1")
+            return {"status": "signed_in", "classes": [signed], "session": warm_sess, "semester_id": "2026/09"}, {}
+
+        runner = AutoCheckinRunner(
+            "CST2309001",
+            "pw",
+            checkin_fn=checkin,
+            fetch_fn=fetch,
+            now_fn=Clock("10:05"),
+            notify_fn=lambda t, m: True,
+            initial_session=warm_sess,
+            initial_semester_id="2026/09",
+            on_session_update=lambda s, sem: session_updates.append((s, sem)),
+        )
+        state, _ = runner.step()
+        self.assertEqual(state, "active")
+        self.assertEqual(len(seen_kw), 1)
+        self.assertIs(seen_kw[0]["session"], warm_sess)
+        self.assertEqual(seen_kw[0]["semester_id"], "2026/09")
+        self.assertIsInstance(seen_kw[0]["prefetched"], dict)
+        self.assertIs(seen_kw[0]["prefetched"]["session"], warm_sess)
+        self.assertEqual(seen_kw[0]["prefetched"]["classes"][0]["settingId"], "s9")
+        self.assertTrue(session_updates)
+
 
 if __name__ == "__main__":
     unittest.main()

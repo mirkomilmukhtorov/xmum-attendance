@@ -19,29 +19,39 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from . import __version__
 from .background import disable_background_watch, is_background_watch_installed
 from .client import (
+    ACAD_BASE_URL,
     PORTAL_ATTENDANCE_URL,
     AuthError,
+    HttpTransport,
     classify_class_badge,
+    close_session,
     fetch_academic_calendar,
     fetch_attendance_summary,
     fetch_classes_for_date,
+    fetch_current_semester,
+    fetch_daily_classes,
     get_date_calendar_info,
     get_kl_now,
     get_status_code,
     is_signed_in,
     offset_date_iso,
+    restore_portal_session,
     select_hud_target_room,
     select_open_classes,
+    serialize_portal_session,
 )
 from .credentials import (
     clear_credentials,
+    clear_portal_session,
     clear_schedule_cache,
     list_saved_accounts,
     load_credentials,
+    load_portal_session,
     load_prefs,
     load_schedule_cache,
     remove_saved_account,
     save_credentials,
+    save_portal_session,
     save_prefs,
     save_schedule_cache,
     switch_saved_account,
@@ -225,6 +235,9 @@ class DesktopController:
         load_schedule_cache_fn: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
         save_schedule_cache_fn: Optional[Callable[[str, Dict[str, Any]], Any]] = None,
         clear_schedule_cache_fn: Optional[Callable[[Optional[str]], Any]] = None,
+        load_session_cache_fn: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
+        save_session_cache_fn: Optional[Callable[..., Any]] = None,
+        clear_session_cache_fn: Optional[Callable[[Optional[str]], Any]] = None,
         wifi_info_fn: Callable[[], Dict[str, Any]] = get_current_wifi_info,
         wifi_observer_cls: Optional[Any] = None,
         hud_telemetry_fn: Callable[..., Dict[str, Any]] = get_live_wifi_telemetry,
@@ -284,6 +297,26 @@ class DesktopController:
             if clear_schedule_cache_fn is not None
             else (clear_schedule_cache if enable_background_threads else (lambda _u=None: None))
         )
+        self._load_session_cache = (
+            load_session_cache_fn
+            if load_session_cache_fn is not None
+            else (load_portal_session if enable_background_threads else (lambda _u: None))
+        )
+        self._save_session_cache = (
+            save_session_cache_fn
+            if save_session_cache_fn is not None
+            else (save_portal_session if enable_background_threads else (lambda _u, _p, **_kw: None))
+        )
+        self._clear_session_cache = (
+            clear_session_cache_fn
+            if clear_session_cache_fn is not None
+            else (clear_portal_session if enable_background_threads else (lambda _u=None: None))
+        )
+        self._custom_session_cache = (
+            load_session_cache_fn is not None
+            or save_session_cache_fn is not None
+            or clear_session_cache_fn is not None
+        )
         self._wifi_info_fn = wifi_info_fn
         self._wifi_observer_cls = (
             wifi_observer_cls
@@ -333,6 +366,10 @@ class DesktopController:
 
         self._session: Optional[Dict[str, Any]] = None
         self._semester_id: Optional[str] = None
+        self._semester_saved_at: float = 0.0
+        self._last_saved_session_sig: Tuple[str, str, str] = ("", "", "")
+        self._creds_cache: Tuple[str, str] = ("", "")
+        self._prewarmed_transport: Optional[HttpTransport] = None
         self._schedule_cache: Dict[str, Dict[str, Any]] = {}
         self._stats_cache: Optional[Dict[str, Any]] = None
         self._calendar_cache: Optional[Dict[str, Any]] = None
@@ -414,10 +451,150 @@ class DesktopController:
             saved = list(self._list_accounts())
         except Exception:
             saved = []
+        clean_u = str(u or "")
+        clean_p = str(p or "")
         with self._cond:
-            self._active_user_cache = str(u or "")
+            self._active_user_cache = clean_u
+            self._creds_cache = (clean_u, clean_p) if (clean_u and clean_p) else ("", "")
             self._saved_accounts_cache = saved
-        return str(u or ""), str(p or "")
+        return clean_u, clean_p
+
+    def _get_active_creds(self) -> Tuple[str, str]:
+        """Return active (username, password), reusing in-memory cache on macOS Keychain to skip subprocesses."""
+        if self._load_creds is load_credentials:
+            with self._cond:
+                cu, cp = self._creds_cache
+            if cu and cp:
+                return cu, cp
+        try:
+            u, p = self._load_creds()
+        except Exception:
+            return "", ""
+        clean_u, clean_p = str(u or ""), str(p or "")
+        if self._load_creds is load_credentials and clean_u and clean_p:
+            with self._cond:
+                self._creds_cache = (clean_u, clean_p)
+                self._active_user_cache = clean_u
+        return clean_u, clean_p
+
+    def _hydrate_portal_session(self, username: str) -> bool:
+        """Restore persisted encrypted portal session + semester_id and pre-warm TLS to acad.xmu.edu.my."""
+        user = str(username or "").strip().upper()
+        if not user:
+            return False
+        try:
+            cached = self._load_session_cache(user)
+        except Exception:
+            cached = None
+        if not isinstance(cached, dict):
+            return False
+        restored_sess: Optional[Dict[str, Any]] = None
+        if cached.get("session_valid"):
+            with self._cond:
+                need_sess = self._session is None
+                prewarmed = self._prewarmed_transport
+                if need_sess and prewarmed is not None:
+                    self._prewarmed_transport = None
+                else:
+                    prewarmed = None
+            if need_sess:
+                restored_sess = restore_portal_session(cached, prewarm=(self._enable_bg and prewarmed is None))
+                if restored_sess is not None and prewarmed is not None:
+                    old_tr = restored_sess.get("transport")
+                    raw_cookies = cached.get("cookies")
+                    if isinstance(raw_cookies, list):
+                        prewarmed.import_cookies(raw_cookies)
+                    restored_sess["transport"] = prewarmed
+                    if old_tr is not None and hasattr(old_tr, "close"):
+                        try:
+                            old_tr.close()
+                        except Exception:
+                            pass
+        with self._cond:
+            changed = False
+            if not self._semester_id and cached.get("semester_id"):
+                self._semester_id = str(cached["semester_id"])
+                self._semester_saved_at = float(cached.get("semester_saved_at") or 0.0)
+                changed = True
+            if restored_sess is not None and self._session is None:
+                self._session = restored_sess
+                self._last_saved_session_sig = (
+                    user,
+                    str(restored_sess.get("auth_token") or ""),
+                    str(self._semester_id or ""),
+                )
+                changed = True
+            elif restored_sess is not None:
+                close_session(restored_sess)
+            return changed
+
+    def _persist_portal_session(
+        self,
+        username: str,
+        session: Optional[Dict[str, Any]],
+        semester_id: Optional[str],
+    ) -> None:
+        user = str(username or "").strip().upper()
+        if not user or not isinstance(session, dict):
+            return
+        if not self._custom_session_cache and not isinstance(session.get("transport"), HttpTransport):
+            return
+        ser = serialize_portal_session(session, semester_id=str(semester_id or ""))
+        if not ser:
+            return
+        sig = (user, str(ser.get("auth_token") or ""), str(semester_id or ""))
+        with self._cond:
+            if sig == self._last_saved_session_sig:
+                return
+            self._last_saved_session_sig = sig
+            self._semester_saved_at = time.time()
+
+        def _write() -> None:
+            try:
+                self._save_session_cache(user, ser, semester_id=str(semester_id or ""))
+            except Exception:
+                pass
+
+        if self._enable_bg:
+            threading.Thread(target=_write, daemon=True).start()
+        else:
+            _write()
+
+    def _campus_ssid_hint(self) -> str:
+        with self._cond:
+            chip = dict(self._wifi_chip)
+        if chip.get("state") != "campus":
+            return ""
+        raw_lbl = str(chip.get("label") or "").split("·", 1)[0].strip()
+        return raw_lbl if is_campus_ssid(raw_lbl) else ""
+
+    def _build_prefetched_from_cache_locked(
+        self,
+        today_iso: str,
+        *,
+        target_setting_id: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """Reuse a fresh (<5 min) live schedule + warm session for direct 1-POST check-in."""
+        if self._session is None or not self._semester_id:
+            return None
+        cached = self._schedule_cache.get(today_iso)
+        if not isinstance(cached, dict) or cached.get("offline") or cached.get("prewarmed"):
+            return None
+        fetched_at = float(cached.get("fetched_at") or 0.0)
+        if fetched_at <= 0.0 or (time.monotonic() - fetched_at) > 300.0:
+            return None
+        rows = list(cached.get("classes") or [])
+        if not rows:
+            return None
+        if not select_open_classes(rows, today_iso=today_iso, target_setting_id=target_setting_id or None):
+            return None
+        return {
+            "status": "status_only",
+            "date_iso": today_iso,
+            "semester_id": self._semester_id,
+            "classes": rows,
+            "session": self._session,
+        }
 
     def get_state(self) -> Dict[str, Any]:
         with self._cond:
@@ -485,6 +662,8 @@ class DesktopController:
             except Exception:
                 ap_res = {}
             if isinstance(ap_res, dict) and ap_res.get("status") == "matched":
+                today_iso = get_kl_now()[0]
+                prefetched_auto: Optional[Dict[str, Any]] = None
                 with self._cond:
                     scr = self._view.get("screen")
                     if (
@@ -496,7 +675,31 @@ class DesktopController:
                     ):
                         return "noop"
                     self._auto_checked_ids.add(sid)
-                self.start_checkin(target_setting_id=sid, auto_triggered=True)
+                    w = self._watcher
+                    w_sess = getattr(w, "_session", None) if w is not None else None
+                    w_sem = getattr(w, "_semester_id", None) if w is not None else None
+                    if self._session is None and w_sess is not None:
+                        self._session = w_sess
+                    if not self._semester_id and w_sem:
+                        self._semester_id = str(w_sem)
+                    use_sess = self._session or w_sess
+                    use_sem = self._semester_id or (str(w_sem) if w_sem else "")
+                    self._schedule_cache[today_iso] = {
+                        "date_iso": today_iso,
+                        "classes": list(all_classes),
+                        "semester_id": use_sem,
+                        "session": use_sess,
+                        "fetched_at": time.monotonic(),
+                    }
+                    if use_sess is not None and use_sem:
+                        prefetched_auto = {
+                            "status": "status_only",
+                            "date_iso": today_iso,
+                            "semester_id": use_sem,
+                            "classes": list(all_classes),
+                            "session": use_sess,
+                        }
+                self.start_checkin(target_setting_id=sid, auto_triggered=True, prefetched=prefetched_auto)
                 return "auto_checkin"
 
         with self._cond:
@@ -524,7 +727,7 @@ class DesktopController:
         self._stop_watcher()
         if not self._enable_bg or self._stop_event.is_set():
             return
-        u, p = self._load_creds()
+        u, p = self._get_active_creds()
         if not u or not p:
             return
 
@@ -644,16 +847,28 @@ class DesktopController:
         def bg() -> None:
             cal: Optional[Dict[str, Any]] = None
             stats_res: Optional[Dict[str, Any]] = None
+            refreshed_sem: Optional[str] = None
             try:
-                u, p = self._load_creds()
+                u, p = self._get_active_creds()
                 if owner_user and str(u or "").strip().upper() != owner_user:
                     return
+
+                # Periodically revalidate cached semester_id (>24h old) off the critical path
+                sem_age = time.time() - float(self._semester_saved_at or 0.0)
+                if session is not None and (not semester_id or sem_age > 86400.0):
+                    try:
+                        live_sem = fetch_current_semester(session)
+                        if live_sem and live_sem != semester_id:
+                            refreshed_sem = live_sem
+                    except Exception:
+                        pass
+                eff_sem = refreshed_sem or semester_id
 
                 def _do_cal() -> Optional[Dict[str, Any]]:
                     if not need_cal:
                         return None
                     try:
-                        return self._fetch_calendar_fn(session, semester_id=semester_id)
+                        return self._fetch_calendar_fn(session, semester_id=eff_sem)
                     except Exception:
                         return None
 
@@ -661,7 +876,7 @@ class DesktopController:
                     if not need_stats or not u or not p:
                         return None
                     try:
-                        return self._fetch_stats_fn(u, p, session=session, semester_id=semester_id)
+                        return self._fetch_stats_fn(u, p, session=session, semester_id=eff_sem)
                     except Exception:
                         return None
 
@@ -679,6 +894,9 @@ class DesktopController:
                         self._prewarm_running = False
                     if self._stop_event.is_set() or my_seq != self._prewarm_seq or (owner_user and self._active_user_cache != owner_user):
                         return
+                    if refreshed_sem:
+                        self._semester_id = refreshed_sem
+                        self._semester_saved_at = time.time()
                     changed = False
                     valid_cal = isinstance(cal, dict) and bool(cal.get("weeksByDate"))
                     if valid_cal:
@@ -822,6 +1040,18 @@ class DesktopController:
                 self._clear_schedule_cache(None)
             except Exception:
                 pass
+            try:
+                self._clear_session_cache(None)
+            except Exception:
+                pass
+            u, p = self._refresh_account_cache()
+        elif self._load_creds is load_credentials:
+            with self._cond:
+                u, p = self._creds_cache
+            if not u or not p:
+                u, p = self._refresh_account_cache()
+        else:
+            u, p = self._refresh_account_cache()
 
         if self._enable_bg:
             threading.Thread(target=self._update_poll_loop, daemon=True).start()
@@ -835,11 +1065,17 @@ class DesktopController:
                 req_loc = self._on_request_location or request_macos_location_access
                 threading.Timer(0.6, req_loc).start()
 
-        u, p = self._refresh_account_cache()
         if len(self._saved_accounts_cache) > 1 and not getattr(self.args, "status", False):
+            if self._enable_bg:
+                # Pre-warm acad.xmu.edu.my TLS while user picks an account (~1-2s free headroom)
+                tr_pre = HttpTransport()
+                with self._cond:
+                    self._prewarmed_transport = tr_pre
+                tr_pre.prewarm_async(ACAD_BASE_URL)
             self.show_login(previous_user=u, allow_back=False, chooser_mode=True)
         elif u and p:
             self._hydrate_offline_cache(u)
+            self._hydrate_portal_session(u)
             self.start_checkin()
         else:
             self.show_login()
@@ -861,6 +1097,17 @@ class DesktopController:
                 obs.stop()
             except Exception:
                 pass
+        with self._cond:
+            pre_tr = self._prewarmed_transport
+            self._prewarmed_transport = None
+            sess_to_close = self._session
+            self._session = None
+        if pre_tr is not None:
+            try:
+                pre_tr.close()
+            except Exception:
+                pass
+        close_session(sess_to_close)
         with self._wifi_cond:
             self._wifi_cond.notify_all()
         with self._cond:
@@ -1492,8 +1739,11 @@ class DesktopController:
         self._previous_offset = 0
         self._previous_user = ""
         self._auto_checked_ids.clear()
+        close_session(self._session)
         self._session = None
         self._semester_id = None
+        self._semester_saved_at = 0.0
+        self._last_saved_session_sig = ("", "", "")
         self._schedule_cache.clear()
         self._stats_cache = None
         self._calendar_cache = None
@@ -1640,11 +1890,19 @@ class DesktopController:
         with self._cond:
             if all_classes is not None:
                 today_iso = get_kl_now()[0]
+                w = self._watcher
+                w_sess = getattr(w, "_session", None) if w is not None else None
+                w_sem = getattr(w, "_semester_id", None) if w is not None else None
+                if self._session is None and w_sess is not None:
+                    self._session = w_sess
+                if not self._semester_id and w_sem:
+                    self._semester_id = str(w_sem)
                 self._schedule_cache[today_iso] = {
                     "date_iso": today_iso,
                     "classes": list(all_classes),
                     "semester_id": self._semester_id,
                     "session": self._session,
+                    "fetched_at": time.monotonic(),
                 }
             self._active_offset = 0
             self._pause_auto_restart_countdown_locked()
@@ -1720,20 +1978,94 @@ class DesktopController:
         else:
             self._start_watcher(seed_open=True)
 
+    def _verify_signed_in_bg(
+        self,
+        username: str,
+        date_iso: str,
+        session: Optional[Dict[str, Any]],
+        semester_id: Optional[str],
+        submitted_results: List[Dict[str, Any]],
+        req_id: int,
+    ) -> None:
+        """Silently reconcile optimistic fast-verify sign-in against the Academic Portal."""
+        if not self._enable_bg or session is None or not semester_id or self._stop_event.is_set():
+            return
+        if not isinstance(session.get("transport"), HttpTransport):
+            return
+
+        def bg() -> None:
+            try:
+                refreshed = fetch_daily_classes(session, date_iso=date_iso, semester_id=semester_id)
+            except Exception:
+                return
+            if not refreshed or self._stop_event.is_set():
+                return
+            submitted_sids = {
+                str(r.get("settingId") or "").strip()
+                for r in submitted_results
+                if r.get("submitted") and r.get("settingId")
+            }
+            still_unsigned = any(
+                str(c.get("settingId") or "").strip() in submitted_sids and not is_signed_in(c)
+                for c in refreshed
+            )
+            date_label = _format_compact_date(date_iso, date_iso)
+            cal_meta = self._date_cal_meta(date_iso, refreshed)
+            with self._cond:
+                if req_id != self._active_req_id or self._stop_event.is_set():
+                    return
+                self._schedule_cache[date_iso] = {
+                    "date_iso": date_iso,
+                    "classes": refreshed,
+                    "semester_id": self._semester_id,
+                    "session": self._session,
+                    "fetched_at": time.monotonic(),
+                }
+                if still_unsigned:
+                    # Server unexpectedly still shows unsigned: reconcile honestly so user can retry.
+                    reconciled = self._build_today_view(
+                        refreshed,
+                        date_iso=date_iso,
+                        date_label=date_label,
+                        username=username,
+                        cal_meta=cal_meta,
+                        kind="none_open",
+                        headline=_today_idle_status(refreshed),
+                        course=None,
+                    )
+                    self._last_today = {"raw_classes": refreshed, "view": reconciled}
+                    if self._view.get("screen") == "today" and self._view.get("dateIso") == date_iso:
+                        self._view = dict(reconciled)
+                        self._emit_locked()
+                else:
+                    if isinstance(self._last_today, dict):
+                        self._last_today["raw_classes"] = refreshed
+                        lv = self._last_today.get("view")
+                        if isinstance(lv, dict) and lv.get("dateIso") == date_iso:
+                            lv["classes"] = [_serialize_class(c, "today", day_offset=0) for c in refreshed]
+                    if self._view.get("screen") == "today" and self._view.get("dateIso") == date_iso:
+                        self._view["classes"] = [_serialize_class(c, "today", day_offset=0) for c in refreshed]
+                        self._emit_locked()
+            self._persist_offline_cache(username)
+
+        threading.Thread(target=bg, daemon=True).start()
+
     def start_checkin(
         self,
         *,
         pin_code: str = "",
         target_setting_id: str = "",
         auto_triggered: bool = False,
+        prefetched: Optional[Dict[str, Any]] = None,
     ) -> None:
         from .app import _auth_error_headline, _is_pin_error
 
-        username, password = self._load_creds()
+        username, password = self._get_active_creds()
         if not username or not password:
             self.show_login()
             return
         self._hydrate_offline_cache(username)
+        self._hydrate_portal_session(username)
 
         do_refresh = (
             (not bool(getattr(self.args, "no_wifi_refresh", False)))
@@ -1753,6 +2085,8 @@ class DesktopController:
             )
         )
 
+        today_iso_now = get_kl_now()[0]
+        ssid_hint = self._campus_ssid_hint()
         with self._cond:
             self._active_req_id += 1
             self._active_offset = 0
@@ -1761,6 +2095,12 @@ class DesktopController:
             req_id = self._active_req_id
             cur_session = self._session
             cur_sem = self._semester_id
+            use_prefetched = prefetched
+            if use_prefetched is None and not status_only and (target_setting_id or pin_code):
+                use_prefetched = self._build_prefetched_from_cache_locked(
+                    today_iso_now,
+                    target_setting_id=target_setting_id,
+                )
             self._view = {
                 "screen": "loading",
                 "activeDay": "today",
@@ -1783,6 +2123,13 @@ class DesktopController:
         def worker() -> None:
             wifi: Dict[str, Any] = {}
             try:
+                runner_extra: Dict[str, Any] = {}
+                if use_prefetched is not None and _supports_kwarg(self._checkin_runner, "prefetched"):
+                    runner_extra["prefetched"] = use_prefetched
+                if _supports_kwarg(self._checkin_runner, "fast_verify"):
+                    runner_extra["fast_verify"] = True
+                if ssid_hint and _supports_kwarg(self._checkin_runner, "preferred_ssid"):
+                    runner_extra["preferred_ssid"] = ssid_hint
                 outcome, wifi = self._checkin_runner(
                     username,
                     password,
@@ -1798,6 +2145,7 @@ class DesktopController:
                     on_status=lambda m: set_progress(headline=m),
                     on_detail=lambda m: set_progress(detail=m),
                     on_retry=lambda n: set_progress(headline=f"Waiting for network (retry {n})…"),
+                    **runner_extra,
                 )
                 with self._cond:
                     if outcome is None or req_id != self._active_req_id or self._stop_event.is_set():
@@ -1811,11 +2159,14 @@ class DesktopController:
                         "classes": classes,
                         "semester_id": self._semester_id,
                         "session": self._session,
+                        "fetched_at": time.monotonic(),
                     }
+                    sess_to_save, sem_to_save = self._session, self._semester_id
 
                 st = outcome["status"]
                 date_label = _format_compact_date(date_iso, date_iso)
                 cal_meta = self._date_cal_meta(date_iso, classes)
+                self._persist_portal_session(username, sess_to_save, sem_to_save)
                 self._persist_offline_cache(username)
                 if st == "signed_in":
                     first = outcome["results"][0]
@@ -1836,6 +2187,15 @@ class DesktopController:
                         self._view = dict(today_view)
                         self._emit_locked()
                         sess_snap, sem_snap = self._session, self._semester_id
+                    if outcome.get("needs_verify"):
+                        self._verify_signed_in_bg(
+                            username,
+                            date_iso,
+                            sess_snap,
+                            sem_snap,
+                            list(outcome.get("results") or []),
+                            req_id,
+                        )
                     self._ensure_calendar_bg(sess_snap, sem_snap, force_stats=True)
                     code_lbl = first.get("courseCode") or first.get("courseName") or "Class"
                     room_lbl = first.get("roomName") or "Campus"
@@ -1936,7 +2296,13 @@ class DesktopController:
                 with self._cond:
                     if req_id != self._active_req_id or self._stop_event.is_set():
                         return
+                    close_session(self._session)
                     self._session = None
+                    self._creds_cache = ("", "")
+                try:
+                    self._clear_session_cache(username)
+                except Exception:
+                    pass
                 self._show_error(
                     _auth_error_headline(exc),
                     str(exc),
@@ -2031,11 +2397,12 @@ class DesktopController:
                     self._emit_locked()
                     return
 
-        username, password = self._load_creds()
+        username, password = self._get_active_creds()
         if not username or not password:
             self.show_login()
             return
         self._hydrate_offline_cache(username)
+        self._hydrate_portal_session(username)
 
         target_iso = offset_date_iso(today_iso, delta)
         date_label = _format_compact_date(target_iso, today_iso)
@@ -2116,6 +2483,7 @@ class DesktopController:
                         "classes": classes,
                         "semester_id": self._semester_id,
                         "session": self._session,
+                        "fetched_at": time.monotonic(),
                     }
                     cmeta = self._date_cal_meta(target_iso, classes)
                     if delta == 0:
@@ -2150,13 +2518,20 @@ class DesktopController:
                             "classes": [_serialize_class(c, key, day_offset=delta) for c in classes],
                         }
                     self._emit_locked()
+                self._persist_portal_session(username, self._session, self._semester_id)
                 self._persist_offline_cache(username)
                 self._ensure_calendar_bg(self._session, self._semester_id)
             except AuthError as exc:
                 with self._cond:
                     if req_id != self._active_req_id:
                         return
+                    close_session(self._session)
                     self._session = None
+                    self._creds_cache = ("", "")
+                try:
+                    self._clear_session_cache(username)
+                except Exception:
+                    pass
                 self._show_error(
                     _auth_error_headline(exc),
                     str(exc),
@@ -2207,11 +2582,12 @@ class DesktopController:
     def load_attendance_stats(self, *, force_refresh: bool = False) -> None:
         from .app import _auth_error_headline
 
-        username, password = self._load_creds()
+        username, password = self._get_active_creds()
         if not username or not password:
             self.show_login()
             return
         self._hydrate_offline_cache(username)
+        self._hydrate_portal_session(username)
 
         with self._cond:
             if not force_refresh and self._stats_cache is not None and not self._stats_cache.get("_offline"):
@@ -2282,13 +2658,20 @@ class DesktopController:
                         **payload,
                     }
                     self._emit_locked()
+                self._persist_portal_session(username, self._session, self._semester_id)
                 self._persist_offline_cache(username)
                 self._ensure_calendar_bg(self._session, self._semester_id)
             except AuthError as exc:
                 with self._cond:
                     if req_id != self._active_req_id:
                         return
+                    close_session(self._session)
                     self._session = None
+                    self._creds_cache = ("", "")
+                try:
+                    self._clear_session_cache(username)
+                except Exception:
+                    pass
                 self._show_error(
                     _auth_error_headline(exc),
                     str(exc),
@@ -2381,6 +2764,10 @@ class DesktopController:
             self._refresh_account_cache()
             with self._cond:
                 self._reset_account_session_locked()
+            try:
+                self._clear_session_cache(u)
+            except Exception:
+                pass
             self._hydrate_offline_cache(u)
             self.start_checkin()
             return {"ok": True}
@@ -2453,6 +2840,7 @@ class DesktopController:
                 with self._cond:
                     self._reset_account_session_locked()
                 self._hydrate_offline_cache(acct)
+                self._hydrate_portal_session(acct)
                 self.start_checkin()
                 return {"ok": True}
             return {"ok": False, "error": "Missing account"}
@@ -2466,6 +2854,10 @@ class DesktopController:
                 self._remove_account(acct)
                 try:
                     self._clear_schedule_cache(acct)
+                except Exception:
+                    pass
+                try:
+                    self._clear_session_cache(acct)
                 except Exception:
                     pass
                 saved_u, _ = self._refresh_account_cache()

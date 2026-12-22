@@ -7,6 +7,7 @@ exits (``exit_when_idle=True``) or sleeps until tomorrow (``False``).
 """
 from __future__ import annotations
 
+import inspect
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -98,6 +99,9 @@ class AutoCheckinRunner:
         notify_fn: Callable[[str, str], bool] = send_notification,
         now_fn: Callable[[], Tuple[str, str, int, int]] = get_kl_now,
         log_fn: Callable[[str], None] = lambda _m: None,
+        initial_session: Optional[Dict[str, Any]] = None,
+        initial_semester_id: Optional[str] = None,
+        on_session_update: Optional[Callable[[Dict[str, Any], str], None]] = None,
     ) -> None:
         self.username = username
         self.password = password
@@ -110,9 +114,10 @@ class AutoCheckinRunner:
         self.notify_fn = notify_fn
         self.now_fn = now_fn
         self.log = log_fn
+        self._on_session_update = on_session_update
         self._stop = threading.Event()
-        self._session: Optional[Dict[str, Any]] = None
-        self._semester_id: Optional[str] = None
+        self._session: Optional[Dict[str, Any]] = initial_session
+        self._semester_id: Optional[str] = initial_semester_id
         self._done_keys: set = set()
         self._last_date: str = ""
         self._had_classes_today: bool = False
@@ -149,6 +154,11 @@ class AutoCheckinRunner:
             close_session(self._session)
         self._session = new_sess
         self._semester_id = outcome.get("semester_id")
+        if self._on_session_update is not None and self._session is not None:
+            try:
+                self._on_session_update(self._session, str(self._semester_id or ""))
+            except Exception:
+                pass
         classes = list(outcome.get("classes") or [])
         if not classes and self._had_classes_today:
             close_session(self._session)
@@ -173,7 +183,37 @@ class AutoCheckinRunner:
         open_active = select_open_classes(active, today_iso=date_now, now_hhmm=now_hhmm)
         if open_active:
             self.log("Class open — signing in")
-            result, _wifi = self.checkin_fn(self.username, self.password, date_iso=date_now)
+            checkin_kw: Dict[str, Any] = {"date_iso": date_now}
+            try:
+                params = inspect.signature(self.checkin_fn).parameters
+                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                if has_var_kw or "session" in params:
+                    checkin_kw["session"] = self._session
+                if has_var_kw or "semester_id" in params:
+                    checkin_kw["semester_id"] = self._semester_id
+                if (has_var_kw or "prefetched" in params) and self._session is not None:
+                    checkin_kw["prefetched"] = {
+                        "status": "status_only",
+                        "date_iso": date_now,
+                        "semester_id": self._semester_id,
+                        "classes": classes,
+                        "session": self._session,
+                    }
+            except (TypeError, ValueError):
+                pass
+            result, _wifi = self.checkin_fn(self.username, self.password, **checkin_kw)
+            res_sess = (result or {}).get("session")
+            if res_sess is not None:
+                if res_sess is not self._session:
+                    close_session(self._session)
+                self._session = res_sess
+                if (result or {}).get("semester_id"):
+                    self._semester_id = (result or {}).get("semester_id")
+                if self._on_session_update is not None:
+                    try:
+                        self._on_session_update(self._session, str(self._semester_id or ""))
+                    except Exception:
+                        pass
             status = (result or {}).get("status")
             if status in SUCCESS_STATUSES:
                 open_keys = {self._key(date_now, c) for c in open_active}

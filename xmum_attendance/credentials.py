@@ -20,6 +20,17 @@ KEYCHAIN_SERVICE = "xmum-attendance"
 _KEYCHAIN_B64_PREFIX = "xmum-b64:"
 _ACCT_RE = re.compile(r'"acct"<blob>="([^"]+)"')
 _SCHEDULE_CACHE_LOCK = threading.Lock()
+_SESSION_CACHE_LOCK = threading.Lock()
+_KEYCHAIN_CACHE_LOCK = threading.RLock()
+_KEYCHAIN_MEM_CACHE: Dict[Tuple[str, str], Tuple[str, str]] = {}
+_KEYCHAIN_ANY_CACHE: Dict[str, Tuple[str, str]] = {}
+
+
+def clear_keychain_mem_cache() -> None:
+    """Clear the in-process macOS Keychain read cache."""
+    with _KEYCHAIN_CACHE_LOCK:
+        _KEYCHAIN_MEM_CACHE.clear()
+        _KEYCHAIN_ANY_CACHE.clear()
 
 
 class _DataBlob(ctypes.Structure):
@@ -165,9 +176,22 @@ def _keychain_delete(
     run_fn: Optional[Callable[..., tuple[int, str, str]]] = None,
 ) -> None:
     runner = run_fn or _default_security_run
+    use_mem = run_fn is None or run_fn is _default_security_run
+    clean_acct = str(account or "").strip().upper()
+    if use_mem:
+        with _KEYCHAIN_CACHE_LOCK:
+            if clean_acct:
+                _KEYCHAIN_MEM_CACHE.pop((service, clean_acct), None)
+                any_hit = _KEYCHAIN_ANY_CACHE.get(service)
+                if any_hit and any_hit[0] == clean_acct:
+                    _KEYCHAIN_ANY_CACHE.pop(service, None)
+            else:
+                for k in [key for key in _KEYCHAIN_MEM_CACHE if key[0] == service]:
+                    _KEYCHAIN_MEM_CACHE.pop(k, None)
+                _KEYCHAIN_ANY_CACHE.pop(service, None)
     base_cmd = ["delete-generic-password", "-s", service]
-    if account:
-        base_cmd.extend(["-a", str(account).strip().upper()])
+    if clean_acct:
+        base_cmd.extend(["-a", clean_acct])
     for _ in range(5):
         rc, _, _ = runner(base_cmd, None)
         if rc != 0:
@@ -181,6 +205,7 @@ def _keychain_save(
     run_fn: Optional[Callable[..., tuple[int, str, str]]] = None,
 ) -> bool:
     runner = run_fn or _default_security_run
+    use_mem = run_fn is None or run_fn is _default_security_run
     clean_u = str(username or "").strip().upper()
     _keychain_delete(service=service, account=clean_u, run_fn=runner)
     encoded = _encode_keychain_secret(password)
@@ -190,18 +215,36 @@ def _keychain_save(
     if rc != 0:
         return False
     # `security -i` returns 0 even if an inner command fails; verify round-trip before returning True.
-    ku, kp = _keychain_load(service=service, account=clean_u, run_fn=runner)
-    return ku == clean_u and kp == password
+    ku, kp = _keychain_load(service=service, account=clean_u, run_fn=runner, bypass_cache=True)
+    ok = ku == clean_u and kp == password
+    if ok and use_mem:
+        with _KEYCHAIN_CACHE_LOCK:
+            _KEYCHAIN_MEM_CACHE[(service, clean_u)] = (clean_u, password)
+            _KEYCHAIN_ANY_CACHE[service] = (clean_u, password)
+    return ok
 
 
 def _keychain_load(
     service: str = KEYCHAIN_SERVICE,
     account: Optional[str] = None,
     run_fn: Optional[Callable[..., tuple[int, str, str]]] = None,
+    *,
+    bypass_cache: bool = False,
 ) -> Tuple[str, str]:
     runner = run_fn or _default_security_run
+    use_mem = (not bypass_cache) and (run_fn is None or run_fn is _default_security_run)
     raw_acct = str(account or "").strip()
     lookup_acct = raw_acct.upper() if raw_acct else ""
+    if use_mem:
+        with _KEYCHAIN_CACHE_LOCK:
+            if lookup_acct:
+                hit = _KEYCHAIN_MEM_CACHE.get((service, lookup_acct))
+                if hit is not None:
+                    return hit
+            else:
+                hit = _KEYCHAIN_ANY_CACHE.get(service)
+                if hit is not None:
+                    return hit
     if not lookup_acct:
         rc_meta, meta_out, _ = runner(["find-generic-password", "-s", service], None)
         if rc_meta != 0:
@@ -219,7 +262,13 @@ def _keychain_load(
         password = _decode_keychain_secret(pw_out)
     except Exception:
         return "", ""
-    return (clean_acct, password) if (clean_acct and password) else ("", "")
+    if clean_acct and password:
+        if use_mem:
+            with _KEYCHAIN_CACHE_LOCK:
+                _KEYCHAIN_MEM_CACHE[(service, clean_acct)] = (clean_acct, password)
+                _KEYCHAIN_ANY_CACHE.setdefault(service, (clean_acct, password))
+        return clean_acct, password
+    return "", ""
 
 
 def _read_windows_store(w_target: Path) -> tuple[str, Dict[str, str]]:
@@ -363,7 +412,12 @@ def save_credentials(
         target = win_path or default_windows_cred_path()
         _, accounts = _read_windows_store(target)
         accounts[clean_u] = clean_p
+        if win_path is None and posix_path is None:
+            clear_portal_session(clean_u, platform=plat)
         return _write_windows_store(target, clean_u, accounts)
+
+    if win_path is None and posix_path is None:
+        clear_portal_session(clean_u, platform=plat)
 
     should_use_kc = (posix_path is None) if use_keychain is None else bool(use_keychain)
     if plat == "darwin" and should_use_kc:
@@ -681,7 +735,12 @@ def remove_saved_account(
             del accounts[clean_u]
             next_active = active_u if active_u != clean_u else next(iter(accounts), "")
             _write_windows_store(w_target, next_active, accounts)
+        if win_path is None and posix_path is None:
+            clear_portal_session(clean_u, platform=plat)
         return
+
+    if win_path is None and posix_path is None:
+        clear_portal_session(clean_u, platform=plat)
 
     should_use_kc = (posix_path is None) if use_keychain is None else bool(use_keychain)
     if plat == "darwin" and should_use_kc:
@@ -730,6 +789,8 @@ def clear_credentials(
                 t.unlink()
         except Exception:
             pass
+    if win_path is None and posix_path is None:
+        clear_portal_session(None, platform=plat)
 
 
 _DEFAULT_PREFS: Dict[str, Any] = {
@@ -915,5 +976,174 @@ def clear_schedule_cache(
                     target.unlink(missing_ok=True)
                 else:
                     atomic_write_json(target, raw, platform=platform, indent=None, ensure_ascii=False)
+        except Exception:
+            pass
+
+
+_PORTAL_SESSION_TTL_SEC = 4 * 3600
+_SEMESTER_CACHE_TTL_SEC = 14 * 24 * 3600
+
+
+def default_session_cache_path(platform: Optional[str] = None) -> Path:
+    return app_data_path("session.json", ".xmum-attendance-session.json", platform=platform)
+
+
+def _read_session_store(target: Path, plat: str) -> Dict[str, Any]:
+    if not target.is_file():
+        return {}
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    if plat == "win32" and raw.get("dpapi"):
+        try:
+            unwrapped = json.loads(_dpapi_unprotect(str(raw["dpapi"])))
+            if isinstance(unwrapped, dict) and isinstance(unwrapped.get("accounts"), dict):
+                return dict(unwrapped["accounts"])
+        except Exception:
+            return {}
+        return {}
+    accts = raw.get("accounts")
+    return dict(accts) if isinstance(accts, dict) else {}
+
+
+def _write_session_store(target: Path, accounts: Dict[str, Any], plat: str) -> Optional[Path]:
+    if not accounts:
+        try:
+            if target.exists():
+                target.unlink()
+        except Exception:
+            pass
+        return None
+    if len(accounts) > 4:
+        ordered = sorted(
+            accounts.items(),
+            key=lambda kv: float((kv[1] or {}).get("savedAt") or (kv[1] or {}).get("semesterSavedAt") or 0),
+            reverse=True,
+        )[:4]
+        accounts = dict(ordered)
+    inner = {"version": 1, "accounts": accounts}
+    if plat == "win32":
+        try:
+            cipher = _dpapi_protect(json.dumps(inner, separators=(",", ":"), ensure_ascii=False))
+            return atomic_write_json(target, {"version": 1, "dpapi": cipher}, platform=plat, indent=None)
+        except Exception:
+            return None
+    return atomic_write_json(target, inner, platform=plat, indent=None, ensure_ascii=False, mode=0o600)
+
+
+def load_portal_session(
+    username: str,
+    *,
+    cache_path: Optional[Path] = None,
+    platform: Optional[str] = None,
+    now_ts: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """Load persisted Academic Portal session token/cookies and cached semester ID for fast cold launches."""
+    user = str(username or "").strip().upper()
+    if not user:
+        return None
+    plat = platform or sys.platform
+    target = cache_path or default_session_cache_path(platform=plat)
+    with _SESSION_CACHE_LOCK:
+        accounts = _read_session_store(target, plat)
+    entry = accounts.get(user)
+    if not isinstance(entry, dict):
+        return None
+
+    ref_now = float(now_ts) if now_ts is not None else time.time()
+    saved_at = float(entry.get("savedAt") or 0.0)
+    sem_saved_at = float(entry.get("semesterSavedAt") or saved_at or 0.0)
+    sem_id = str(entry.get("semesterId") or "").strip()
+    sem_valid = bool(sem_id) and sem_saved_at > 0 and (ref_now - sem_saved_at) <= _SEMESTER_CACHE_TTL_SEC
+
+    auth_token = str(entry.get("authToken") or "").strip()
+    sess_valid = bool(auth_token) and saved_at > 0 and (ref_now - saved_at) <= _PORTAL_SESSION_TTL_SEC
+
+    if not sess_valid and not sem_valid:
+        return None
+
+    out: Dict[str, Any] = {
+        "session_valid": sess_valid,
+        "semester_id": sem_id if sem_valid else "",
+        "semester_saved_at": sem_saved_at if sem_valid else 0.0,
+    }
+    if sess_valid:
+        out["auth_token"] = auth_token
+        out["cookies"] = list(entry.get("cookies") or []) if isinstance(entry.get("cookies"), list) else []
+        out["extra_headers"] = dict(entry.get("extraHeaders") or {}) if isinstance(entry.get("extraHeaders"), dict) else {}
+        out["saved_at"] = saved_at
+    return out
+
+
+def save_portal_session(
+    username: str,
+    payload: Dict[str, Any],
+    *,
+    semester_id: str = "",
+    cache_path: Optional[Path] = None,
+    platform: Optional[str] = None,
+    now_ts: Optional[float] = None,
+) -> Optional[Path]:
+    """Persist encrypted/0600 Academic Portal session token, cookies, and semester ID locally."""
+    user = str(username or "").strip().upper()
+    if not user or not isinstance(payload, dict):
+        return None
+    auth_token = str(payload.get("auth_token") or payload.get("authToken") or "").strip()
+    sem_clean = str(semester_id or payload.get("semester_id") or payload.get("semesterId") or "").strip()
+    if not auth_token and not sem_clean:
+        return None
+
+    plat = platform or sys.platform
+    target = cache_path or default_session_cache_path(platform=plat)
+    ref_now = int(now_ts if now_ts is not None else time.time())
+
+    with _SESSION_CACHE_LOCK:
+        accounts = _read_session_store(target, plat)
+        prev = accounts.get(user) if isinstance(accounts.get(user), dict) else {}
+        entry: Dict[str, Any] = dict(prev)
+        if auth_token:
+            entry["authToken"] = auth_token
+            raw_cookies = payload.get("cookies")
+            entry["cookies"] = list(raw_cookies) if isinstance(raw_cookies, list) else []
+            raw_hdrs = payload.get("extra_headers") if isinstance(payload.get("extra_headers"), dict) else payload.get("extraHeaders")
+            entry["extraHeaders"] = {str(k): str(v) for k, v in (raw_hdrs or {}).items() if k and v}
+            entry["savedAt"] = ref_now
+        if sem_clean:
+            entry["semesterId"] = sem_clean
+            entry["semesterSavedAt"] = ref_now
+        accounts[user] = entry
+        try:
+            return _write_session_store(target, accounts, plat)
+        except Exception:
+            return None
+
+
+def clear_portal_session(
+    username: Optional[str] = None,
+    *,
+    cache_path: Optional[Path] = None,
+    platform: Optional[str] = None,
+) -> None:
+    """Clear persisted portal session(s) from disk."""
+    plat = platform or sys.platform
+    target = cache_path or default_session_cache_path(platform=plat)
+    with _SESSION_CACHE_LOCK:
+        if not target.is_file():
+            return
+        if not username:
+            try:
+                target.unlink()
+            except Exception:
+                pass
+            return
+        user = str(username).strip().upper()
+        try:
+            accounts = _read_session_store(target, plat)
+            if user in accounts:
+                accounts.pop(user, None)
+                _write_session_store(target, accounts, plat)
         except Exception:
             pass

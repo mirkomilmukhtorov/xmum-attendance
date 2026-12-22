@@ -5,12 +5,12 @@ import hashlib
 import hmac
 import json
 import sys
+import threading
 import time
 import urllib.parse
-import urllib.request
 from typing import Any, Callable, Dict, Optional
 
-from .client import build_ssl_context
+from .client import HttpTransport
 
 SRUN_BASE_URL = "https://srun.xmu.edu.my"
 SRUN_AC_ID = "2"
@@ -172,9 +172,25 @@ def _parse_jsonp(raw: str) -> Dict[str, Any]:
     return {}
 
 
+_SRUN_TRANSPORT_LOCK = threading.Lock()
+_SRUN_TRANSPORT: Optional[HttpTransport] = None
+
+
+def _get_srun_transport(timeout: float) -> HttpTransport:
+    global _SRUN_TRANSPORT
+    with _SRUN_TRANSPORT_LOCK:
+        if _SRUN_TRANSPORT is None:
+            _SRUN_TRANSPORT = HttpTransport(timeout=timeout)
+        else:
+            _SRUN_TRANSPORT.timeout = timeout
+        return _SRUN_TRANSPORT
+
+
 def _default_srun_get(url: str, timeout: float = 6.0) -> str:
-    req = urllib.request.Request(
+    tr = _get_srun_transport(timeout)
+    _, _, raw = tr.request(
         url,
+        method="GET",
         headers={
             "User-Agent": (
                 "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -182,11 +198,8 @@ def _default_srun_get(url: str, timeout: float = 6.0) -> str:
             ),
             "Referer": f"{SRUN_BASE_URL}/srun_portal_pc?ac_id={SRUN_AC_ID}&theme=pro",
         },
-        method="GET",
     )
-    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=build_ssl_context()))
-    with opener.open(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", errors="replace")
+    return raw.decode("utf-8", errors="replace")
 
 
 def _jsonp_call(

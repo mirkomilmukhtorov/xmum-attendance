@@ -806,11 +806,97 @@ def _default_run(cmd: List[str]) -> tuple[int, str, str]:
     return run_cmd(cmd, timeout=15)
 
 
+_MACOS_WIFI_DEV_CACHE: str = ""
+_DARWIN_LIBC: Any = None
+
+
+class _DarwinSockaddr(ctypes.Structure):
+    _fields_ = [("sa_len", ctypes.c_uint8), ("sa_family", ctypes.c_uint8), ("sa_data", ctypes.c_char * 14)]
+
+
+class _DarwinSockaddrIn(ctypes.Structure):
+    _fields_ = [
+        ("sin_len", ctypes.c_uint8),
+        ("sin_family", ctypes.c_uint8),
+        ("sin_port", ctypes.c_uint16),
+        ("sin_addr", ctypes.c_ubyte * 4),
+    ]
+
+
+class _DarwinIfaddrs(ctypes.Structure):
+    pass
+
+
+_DarwinIfaddrs._fields_ = [
+    ("ifa_next", ctypes.POINTER(_DarwinIfaddrs)),
+    ("ifa_name", ctypes.c_char_p),
+    ("ifa_flags", ctypes.c_uint),
+    ("ifa_addr", ctypes.POINTER(_DarwinSockaddr)),
+]
+
+
+def _get_macos_wifi_dev(run_fn: Callable[[List[str]], tuple[int, str, str]]) -> str:
+    global _MACOS_WIFI_DEV_CACHE
+    if run_fn is _default_run and _MACOS_WIFI_DEV_CACHE:
+        return _MACOS_WIFI_DEV_CACHE
+    _, ports_out, _ = run_fn(["networksetup", "-listallhardwareports"])
+    dev = parse_macos_wifi_device(ports_out)
+    if run_fn is _default_run and dev:
+        _MACOS_WIFI_DEV_CACHE = dev
+    return dev
+
+
+def _macos_iface_ip_fast(dev: str) -> Optional[str]:
+    """Read IPv4 address of ``dev`` via macOS libc ``getifaddrs`` (~0.05 ms, zero subprocess)."""
+    global _DARWIN_LIBC
+    if sys.platform != "darwin" or not dev:
+        return None
+    try:
+        libc = _DARWIN_LIBC
+        if libc is None:
+            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            libc.getifaddrs.argtypes = [ctypes.POINTER(ctypes.POINTER(_DarwinIfaddrs))]
+            libc.getifaddrs.restype = ctypes.c_int
+            libc.freeifaddrs.argtypes = [ctypes.POINTER(_DarwinIfaddrs)]
+            libc.freeifaddrs.restype = None
+            _DARWIN_LIBC = libc
+        ptr = ctypes.POINTER(_DarwinIfaddrs)()
+        if int(libc.getifaddrs(ctypes.byref(ptr))) != 0:
+            return None
+        try:
+            cur = ptr
+            while cur:
+                ifa = cur.contents
+                if ifa.ifa_name and ifa.ifa_name.decode("utf-8", "ignore") == dev and ifa.ifa_addr:
+                    if int(ifa.ifa_addr.contents.sa_family) == int(socket.AF_INET):
+                        sa_in = ctypes.cast(ifa.ifa_addr, ctypes.POINTER(_DarwinSockaddrIn)).contents
+                        return socket.inet_ntoa(bytes(sa_in.sin_addr))
+                cur = ifa.ifa_next
+            return ""
+        finally:
+            libc.freeifaddrs(ptr)
+    except Exception:
+        return None
+
+
+def _invalidate_room_ap_wifi_cache() -> None:
+    try:
+        from .room_ap import invalidate_wifi_info_cache
+
+        invalidate_wifi_info_cache()
+    except Exception:
+        pass
+
+
 def _macos_iface_ip(
     dev: str,
     run_fn: Callable[[List[str]], tuple[int, str, str]],
 ) -> Optional[str]:
     """Return IPv4 on macOS Wi-Fi interface, '' if unassigned, or None if mocked/unavailable."""
+    if run_fn is _default_run and sys.platform == "darwin":
+        fast_ip = _macos_iface_ip_fast(dev)
+        if fast_ip is not None:
+            return fast_ip
     rc, out, _ = run_fn(["ipconfig", "getifaddr", dev])
     ip = str(out or "").strip()
     if ip:
@@ -1495,6 +1581,7 @@ def ensure_campus_wifi(
     wlan_scan_fn: Optional[Callable[..., bool]] = None,
     preferred_ssid: str = "",
     srun_login_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    defer_srun: bool = False,
 ) -> Dict[str, Any]:
     """Ensure Windows 10/11 or macOS is connected to XMUM Student Wi-Fi when in campus range.
 
@@ -1515,10 +1602,24 @@ def ensure_campus_wifi(
     all_cand_lower = {c.lower() for c in all_candidates}
 
     pref_clean = str(preferred_ssid or "").strip()
-    pinned_ssid = ""
-    if pref_clean and pref_clean.lower() in all_cand_lower:
-        pinned_ssid = pref_clean
-    elif run_fn is _default_run:
+    pinned_ssid = pref_clean if (pref_clean and pref_clean.lower() in all_cand_lower) else ""
+
+    # Fast path (~1 ms, zero OS subprocesses, zero Srun HTTP): when already holding a 10.x.x.x
+    # campus IP and caller defers Srun verification until an actual portal/network error.
+    if not force_refresh and not forget_and_reauth and defer_srun:
+        initial_ip = lookup_fn(CAMPUS_HOST)
+        if is_campus_ip(initial_ip):
+            out_fast: Dict[str, Any] = {
+                "already_on_campus": True,
+                "on_campus": True,
+                "address": initial_ip,
+                "srun_deferred": (not pinned_ssid) or is_open_campus_ssid(pinned_ssid),
+            }
+            if pinned_ssid:
+                out_fast["ssid"] = pinned_ssid
+            return out_fast
+
+    if not pinned_ssid and run_fn is _default_run:
         pinned_ssid = detect_current_campus_ssid(all_candidates, platform=plat, run_fn=run_fn)
 
     candidates = [pinned_ssid] if pinned_ssid else list(all_candidates)
@@ -1575,6 +1676,7 @@ def ensure_campus_wifi(
                             out_already["reauthenticated"] = True
             return out_already
 
+    _invalidate_room_ap_wifi_cache()
     effective_timeout = timeout_sec if timeout_sec is not None else (18.0 if (force_refresh or forget_and_reauth) else 12.0)
 
     target_ssid = pinned_ssid or select_student_ssid([], candidates)
@@ -1583,8 +1685,7 @@ def ensure_campus_wifi(
     provisioned = False
     try:
         if plat == "darwin":
-            _, ports_out, _ = run_fn(["networksetup", "-listallhardwareports"])
-            dev = parse_macos_wifi_device(ports_out)
+            dev = _get_macos_wifi_dev(run_fn)
             _, pref_out, _ = run_fn(["networksetup", "-listpreferredwirelessnetworks", dev])
             preferred_nets = parse_macos_preferred(pref_out)
             has_saved_campus = any(p.lower() in cand_lower for p in preferred_nets)
@@ -2262,8 +2363,14 @@ def should_skip_wifi_refresh(
     lookup_fn: Callable[[str], str] = _default_lookup,
     run_fn: Callable[[List[str]], tuple[int, str, str]] = _default_run,
     platform: Optional[str] = None,
+    optimistic: bool = False,
+    local_ap_only: bool = False,
 ) -> tuple[bool, str]:
-    """Return ``(skip, reason)`` when already on campus Wi-Fi & classroom AP (or nothing open)."""
+    """Return ``(skip, reason)`` when already on campus Wi-Fi & classroom AP (or nothing open).
+
+    When ``optimistic=True`` and ``local_ap_only=True``, only consults the local AP cache (0 ms)
+    and tries signing in first unless the local cache explicitly reports ``different_ap``.
+    """
     host_ip = lookup_fn(CAMPUS_HOST)
     if not is_campus_ip(host_ip):
         return False, ""
@@ -2271,8 +2378,7 @@ def should_skip_wifi_refresh(
     plat = platform or sys.platform
     if plat == "darwin":
         try:
-            _, ports_out, _ = run_fn(["networksetup", "-listallhardwareports"])
-            dev = parse_macos_wifi_device(ports_out)
+            dev = _get_macos_wifi_dev(run_fn)
             iface_ip = _macos_iface_ip(dev, run_fn)
             if iface_ip is not None and not is_campus_ip(iface_ip):
                 return False, ""
@@ -2286,16 +2392,23 @@ def should_skip_wifi_refresh(
         return True, "No open class needing Wi-Fi refresh"
 
     if check_ap_fn is not None:
+        effective_sync = False if local_ap_only else sync_enabled
         for cls in open_classes:
             room = str(cls.get("roomName") or "").strip()
             if not room:
                 continue
             try:
-                res = check_ap_fn(room, sync_enabled=sync_enabled)
-                if res.get("status") == "matched":
+                res = check_ap_fn(room, sync_enabled=effective_sync)
+                st = str((res or {}).get("status") or "")
+                if st == "matched":
                     return True, f"Already on classroom AP ({room})"
+                if st == "different_ap":
+                    return False, ""
+                if optimistic:
+                    return True, "Trying current campus Wi-Fi first..."
             except Exception:
-                pass
+                if optimistic:
+                    return True, "Trying current campus Wi-Fi first..."
             break
 
-    return False, ""
+    return (True, "Trying current campus Wi-Fi first...") if optimistic else (False, "")

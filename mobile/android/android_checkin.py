@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import getpass
+import gzip
 import hashlib
 import http.client
 import http.cookiejar
@@ -11,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -24,12 +26,15 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-APP_VERSION = "1.9.21"
+APP_VERSION = "1.9.22"
 REPO_SLUG = "mirkomilmukhtorov/xmum-attendance"
 RELEASES_API_URL = f"https://api.github.com/repos/{REPO_SLUG}/releases/latest"
 AP_REGISTRY_URL = "https://xmum-ap.149-118-48-80.sslip.io"
 INSTALL_STATE_PATH = Path.home() / ".xmum-attendance-install.json"
 AP_CACHE_PATH = Path.home() / ".xmum-attendance-room-aps.json"
+SESSION_CACHE_PATH = Path.home() / ".xmum-attendance-session.json"
+SESSION_CACHE_TTL_SEC = 4 * 3600.0
+SEMESTER_CACHE_TTL_SEC = 14 * 86400.0
 MIN_REPORT_SIGNAL_PCT = 55
 UPDATE_CHECK_INTERVAL_SEC = 86400.0
 ALLOWED_UPDATE_HOSTS = {
@@ -156,6 +161,7 @@ def save_creds(username: str, password: str) -> None:
             os.chmod(CRED_PATH, 0o600)
         except Exception:
             pass
+        clear_session_cache(clean_u)
     except Exception:
         try:
             os.unlink(tmp_name)
@@ -167,6 +173,367 @@ def save_creds(username: str, password: str) -> None:
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+class _SessionExpiredError(RuntimeError):
+    """Raised when a cached Academic Portal session is rejected (301/302/401/403 or CAS redirect)."""
+
+
+class _CookieResponseAdapter:
+    def __init__(self, msg: Any) -> None:
+        self._msg = msg
+
+    def info(self) -> Any:
+        return self._msg
+
+
+def _enable_tcp_nodelay(conn: Any) -> None:
+    sock = getattr(conn, "sock", None)
+    if sock is not None and hasattr(sock, "setsockopt"):
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+
+
+class _KeepAliveTransport:
+    """Stdlib HTTP/1.1 keep-alive transport with CookieJar, gzip, TCP_NODELAY, and TLS pre-warming."""
+
+    def __init__(self, timeout: float = 15.0):
+        self.timeout = timeout
+        self.cookie_jar = http.cookiejar.CookieJar()
+        self.ctx = ssl.create_default_context()
+        self._pool_lock = threading.Lock()
+        self._cookie_lock = threading.Lock()
+        self._pool: Dict[Tuple[str, str, int], List[http.client.HTTPConnection]] = {}
+        self._prewarm_events: Dict[Tuple[str, str, int], threading.Event] = {}
+        self._closed = False
+
+    def _new_conn(self, scheme: str, host: str, port: int) -> http.client.HTTPConnection:
+        if scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=self.timeout, context=self.ctx)
+        return http.client.HTTPConnection(host, port, timeout=self.timeout)
+
+    def prewarm(self, url: str) -> bool:
+        parsed = urllib.parse.urlsplit(url)
+        scheme = (parsed.scheme or "https").lower()
+        host = parsed.hostname or ""
+        if not host:
+            return False
+        port = parsed.port or (443 if scheme == "https" else 80)
+        key = (scheme, host, port)
+        with self._pool_lock:
+            if self._closed or self._pool.get(key) or key in self._prewarm_events:
+                return False
+            evt = threading.Event()
+            self._prewarm_events[key] = evt
+        conn = self._new_conn(scheme, host, port)
+        try:
+            conn.connect()
+            _enable_tcp_nodelay(conn)
+            with self._pool_lock:
+                if self._closed:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    return False
+                bucket = self._pool.setdefault(key, [])
+                if len(bucket) < 4:
+                    bucket.append(conn)
+                    return True
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return False
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return False
+        finally:
+            with self._pool_lock:
+                if self._prewarm_events.get(key) is evt:
+                    self._prewarm_events.pop(key, None)
+            evt.set()
+
+    def prewarm_async(self, url: str) -> threading.Thread:
+        t = threading.Thread(target=self.prewarm, args=(url,), daemon=True)
+        t.start()
+        return t
+
+    def _checkout(self, scheme: str, host: str, port: int, *, force_new: bool = False) -> Tuple[http.client.HTTPConnection, bool]:
+        if not force_new:
+            key = (scheme, host, port)
+            evt: Optional[threading.Event] = None
+            with self._pool_lock:
+                bucket = self._pool.get(key)
+                if bucket:
+                    return bucket.pop(), True
+                evt = self._prewarm_events.get(key)
+            if evt is not None:
+                evt.wait(timeout=0.18)
+                with self._pool_lock:
+                    bucket = self._pool.get(key)
+                    if bucket:
+                        return bucket.pop(), True
+        return self._new_conn(scheme, host, port), False
+
+    def _checkin(self, scheme: str, host: str, port: int, conn: http.client.HTTPConnection) -> None:
+        key = (scheme, host, port)
+        with self._pool_lock:
+            if not self._closed:
+                bucket = self._pool.setdefault(key, [])
+                if len(bucket) < 4:
+                    bucket.append(conn)
+                    return
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def _drain(self, scheme: str, host: str, port: int) -> None:
+        with self._pool_lock:
+            stale = self._pool.pop((scheme, host, port), [])
+        for c in stale:
+            try:
+                c.close()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        with self._pool_lock:
+            self._closed = True
+            buckets = list(self._pool.values())
+            self._pool.clear()
+        for b in buckets:
+            for c in b:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+
+    def request(
+        self,
+        url: str,
+        method: str = "GET",
+        headers: Optional[Dict[str, str]] = None,
+        data: Optional[bytes] = None,
+        retries: int = 3,
+    ) -> Tuple[int, Dict[str, str], bytes]:
+        parsed = urllib.parse.urlsplit(url)
+        scheme = (parsed.scheme or "https").lower()
+        host = parsed.hostname or ""
+        if not host:
+            raise RuntimeError(f"Network error: invalid URL {url}")
+        port = parsed.port or (443 if scheme == "https" else 80)
+        target = parsed.path or "/"
+        if parsed.query:
+            target = f"{target}?{parsed.query}"
+
+        req_headers = dict(headers or {})
+        low = {k.lower() for k in req_headers}
+        if "connection" not in low:
+            req_headers["Connection"] = "keep-alive"
+        if "accept-encoding" not in low:
+            req_headers["Accept-Encoding"] = "gzip"
+
+        last_err: Optional[Exception] = None
+        for attempt in range(max(1, retries)):
+            cookie_req = urllib.request.Request(url, data=data, method=method, headers=req_headers)
+            with self._cookie_lock:
+                self.cookie_jar.add_cookie_header(cookie_req)
+            send_headers = dict(cookie_req.header_items())
+            if data is not None and "content-length" not in {k.lower() for k in send_headers}:
+                send_headers["Content-Length"] = str(len(data))
+
+            for sock_try in range(2):
+                conn, reused = self._checkout(scheme, host, port, force_new=(sock_try > 0))
+                try:
+                    if isinstance(conn, http.client.HTTPConnection) and conn.sock is None:
+                        conn.connect()
+                    _enable_tcp_nodelay(conn)
+                    conn.request(method, target, body=data, headers=send_headers)
+                    resp = conn.getresponse()
+                    raw = resp.read()
+                    st = int(resp.status)
+                    resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                    with self._cookie_lock:
+                        self.cookie_jar.extract_cookies(_CookieResponseAdapter(resp.msg), cookie_req)
+                    if resp.will_close or resp_hdrs.get("connection", "").lower() == "close":
+                        conn.close()
+                    else:
+                        self._checkin(scheme, host, port, conn)
+                    if resp_hdrs.get("content-encoding", "").lower() == "gzip" and raw:
+                        try:
+                            raw = gzip.decompress(raw)
+                        except Exception:
+                            pass
+                    return st, resp_hdrs, raw
+                except (http.client.HTTPException, ConnectionResetError, BrokenPipeError, OSError) as err:
+                    last_err = err
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    if reused and sock_try == 0 and not isinstance(err, (TimeoutError, ssl.SSLCertVerificationError)):
+                        self._drain(scheme, host, port)
+                        continue
+                    break
+            if attempt + 1 < max(1, retries):
+                time.sleep(1.5)
+        raise RuntimeError(f"Network error: {last_err}")
+
+    def export_cookies(self) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        with self._cookie_lock:
+            for c in self.cookie_jar:
+                if not c.name or not c.value or c.value == "deleteMe":
+                    continue
+                out.append(
+                    {
+                        "name": str(c.name),
+                        "value": str(c.value),
+                        "domain": str(c.domain or "acad.xmu.edu.my"),
+                        "domain_initial_dot": bool(c.domain_initial_dot),
+                        "path": str(c.path or "/"),
+                        "secure": bool(c.secure),
+                        "expires": c.expires,
+                    }
+                )
+        return out
+
+    def import_cookies(self, items: List[Dict[str, Any]]) -> None:
+        if not items:
+            return
+        with self._cookie_lock:
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or "").strip()
+                val = str(item.get("value") or "")
+                domain = str(item.get("domain") or "acad.xmu.edu.my").strip()
+                if not name or not val or val == "deleteMe" or not domain:
+                    continue
+                exp = item.get("expires")
+                try:
+                    exp_int = int(exp) if exp is not None else None
+                except (TypeError, ValueError):
+                    exp_int = None
+                self.cookie_jar.set_cookie(
+                    http.cookiejar.Cookie(
+                        version=0,
+                        name=name,
+                        value=val,
+                        port=None,
+                        port_specified=False,
+                        domain=domain,
+                        domain_specified=True,
+                        domain_initial_dot=bool(item.get("domain_initial_dot", domain.startswith("."))),
+                        path=str(item.get("path") or "/"),
+                        path_specified=True,
+                        secure=bool(item.get("secure", True)),
+                        expires=exp_int,
+                        discard=exp_int is None,
+                        comment=None,
+                        comment_url=None,
+                        rest={},
+                        rfc2109=False,
+                    )
+                )
+
+
+def load_session_cache(
+    username: str,
+    *,
+    cache_path: Path = SESSION_CACHE_PATH,
+    now_ts: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    user = str(username or "").strip().upper()
+    if not user:
+        return None
+    root = _load_json_file(cache_path)
+    accounts = root.get("accounts") if isinstance(root.get("accounts"), dict) else {}
+    entry = accounts.get(user)
+    if not isinstance(entry, dict):
+        return None
+    ref_now = float(now_ts) if now_ts is not None else time.time()
+    saved_at = float(entry.get("savedAt") or 0.0)
+    sem_saved_at = float(entry.get("semesterSavedAt") or saved_at or 0.0)
+    token = str(entry.get("authToken") or "").strip()
+    sem_id = str(entry.get("semesterId") or "").strip()
+    sess_valid = bool(token) and saved_at > 0.0 and 0.0 <= (ref_now - saved_at) <= SESSION_CACHE_TTL_SEC
+    sem_valid = bool(sem_id) and sem_saved_at > 0.0 and 0.0 <= (ref_now - sem_saved_at) <= SEMESTER_CACHE_TTL_SEC
+    if not sess_valid and not sem_valid:
+        return None
+    out: Dict[str, Any] = {
+        "session_valid": sess_valid,
+        "semester_id": sem_id if sem_valid else "",
+    }
+    if sess_valid:
+        out["auth_token"] = token
+        out["cookies"] = list(entry.get("cookies") or []) if isinstance(entry.get("cookies"), list) else []
+        out["extra_headers"] = dict(entry.get("extraHeaders") or {}) if isinstance(entry.get("extraHeaders"), dict) else {}
+    return out
+
+
+def save_session_cache(
+    username: str,
+    *,
+    auth_token: str = "",
+    cookies: Optional[List[Dict[str, Any]]] = None,
+    extra_headers: Optional[Dict[str, str]] = None,
+    semester_id: str = "",
+    cache_path: Path = SESSION_CACHE_PATH,
+    now_ts: Optional[float] = None,
+) -> None:
+    user = str(username or "").strip().upper()
+    tok = str(auth_token or "").strip()
+    sem = str(semester_id or "").strip()
+    if not user or (not tok and not sem):
+        return
+    ref_now = int(now_ts if now_ts is not None else time.time())
+    root = _load_json_file(cache_path)
+    accounts = dict(root.get("accounts")) if isinstance(root.get("accounts"), dict) else {}
+    entry = dict(accounts.get(user)) if isinstance(accounts.get(user), dict) else {}
+    if tok:
+        entry["authToken"] = tok
+        entry["cookies"] = list(cookies or [])
+        entry["extraHeaders"] = {str(k): str(v) for k, v in (extra_headers or {}).items() if k and v}
+        entry["savedAt"] = ref_now
+    if sem:
+        entry["semesterId"] = sem
+        entry["semesterSavedAt"] = ref_now
+    accounts[user] = entry
+    try:
+        _save_json_file(cache_path, {"version": 1, "accounts": accounts})
+    except Exception:
+        pass
+
+
+def clear_session_cache(username: Optional[str] = None, *, cache_path: Path = SESSION_CACHE_PATH) -> None:
+    if not cache_path.is_file():
+        return
+    if not username:
+        try:
+            cache_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return
+    user = str(username).strip().upper()
+    try:
+        root = _load_json_file(cache_path)
+        accounts = dict(root.get("accounts")) if isinstance(root.get("accounts"), dict) else {}
+        if user in accounts:
+            accounts.pop(user, None)
+            if accounts:
+                _save_json_file(cache_path, {"version": 1, "accounts": accounts})
+            else:
+                cache_path.unlink(missing_ok=True)
+    except Exception:
+        pass
 
 
 def _open_req(opener, url: str, method: str = "GET", headers=None, data: bytes | None = None, retries: int = 3):
@@ -851,6 +1218,7 @@ def main() -> int:
 
     if reset and CRED_PATH.exists():
         CRED_PATH.unlink()
+        clear_session_cache()
 
     username, password = load_creds()
     if not username or not password:
@@ -866,28 +1234,57 @@ def main() -> int:
         save_creds(username, password)
         print(f"Saved to {CRED_PATH}\n")
 
-    jar = http.cookiejar.CookieJar()
-    opener = urllib.request.build_opener(
-        urllib.request.HTTPSHandler(context=ssl.create_default_context()),
-        urllib.request.HTTPCookieProcessor(jar),
-        _NoRedirect(),
-    )
+    # Fetch Termux Wi-Fi info in background so Android IPC never adds latency to check-in
+    wifi_box: Dict[str, Any] = {"info": {}}
+    wifi_done = threading.Event()
 
-    form = urllib.parse.urlencode(
-        {
-            "username": username,
-            "password": encrypt_cas_password(password),
-            "service": SHIRO_CAS_URL,
-            "loginType": "",
-            "id": "",
-            "code": "",
-            "otpcode": "",
+    def _load_wifi_bg() -> None:
+        try:
+            wifi_box["info"] = get_termux_wifi_info()
+        finally:
+            wifi_done.set()
+
+    threading.Thread(target=_load_wifi_bg, daemon=True).start()
+
+    def _get_wifi_now(wait_sec: float = 0.0) -> Dict[str, Any]:
+        if wait_sec > 0:
+            wifi_done.wait(timeout=wait_sec)
+        return dict(wifi_box["info"])
+
+    transport = _KeepAliveTransport(timeout=15.0)
+
+    def _build_api_headers(auth_tok: str, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+        hdrs = {
+            "User-Agent": DESKTOP_UA,
+            "Accept": "application/json, text/plain, */*",
+            "Origin": ACAD_BASE,
+            "Referer": f"{ACAD_BASE}/mobile/",
+            "gatewayappid": "ly-cea-mlxyjw-mobile",
+            "originflag": "1",
+            "X-Requested-With": "XMLHttpRequest",
+            "Authorization": str(auth_tok),
+            "Content-Type": "application/json;charset=UTF-8",
         }
-    ).encode("utf-8")
+        for k, v in (extra or {}).items():
+            if k and v:
+                hdrs[str(k)] = str(v)
+        return hdrs
 
-    try:
-        st, raw = _open_req(
-            opener,
+    def _authenticate_cas() -> Tuple[str, Dict[str, str]]:
+        # Overlap acad.xmu.edu.my TLS handshake while POST cas.xmu.edu.my/v1/tickets runs
+        transport.prewarm_async(ACAD_BASE)
+        form = urllib.parse.urlencode(
+            {
+                "username": username,
+                "password": encrypt_cas_password(password),
+                "service": SHIRO_CAS_URL,
+                "loginType": "",
+                "id": "",
+                "code": "",
+                "otpcode": "",
+            }
+        ).encode("utf-8")
+        st, _, raw = transport.request(
             f"{CAS_BASE}/v1/tickets",
             method="POST",
             headers={
@@ -905,26 +1302,21 @@ def main() -> int:
         t_meta = t_json.get("meta") if isinstance(t_json.get("meta"), dict) else {}
         err_code = str(t_data.get("code") or t_json.get("code") or t_meta.get("code") or "").strip().upper()
         if err_code in ("PASSERROR", "NOUSER", "USERLOCK", "USERDISABLED"):
-            msg = "CAS rejected login. Run with --reset to update password."
-            print(msg, file=sys.stderr)
-            termux_notify("XMUM Attendance Error", msg)
-            return 1
-
+            clear_session_cache(username)
+            raise PermissionError("CAS rejected login. Run with --reset to update password.")
         if st >= 400:
             raise RuntimeError(f"CAS login failed (HTTP {st})")
         ticket = t_json.get("ticket") or t_data.get("ticket")
         if not ticket:
             raise RuntimeError(f"CAS ticket missing (HTTP {st})")
 
-        shiro_st, _ = _open_req(
-            opener,
+        shiro_st, _, _ = transport.request(
             f"{SHIRO_CAS_URL}?ticket={urllib.parse.quote(str(ticket))}",
             headers={"User-Agent": DESKTOP_UA},
         )
         if shiro_st >= 400:
             raise RuntimeError(f"Academic Portal CAS validation failed (HTTP {shiro_st})")
-        info_st, info_raw = _open_req(
-            opener,
+        info_st, _, info_raw = transport.request(
             f"{TRY_LOGIN_URL}?_t={int(time.time())}",
             method="POST",
             headers={
@@ -938,67 +1330,109 @@ def main() -> int:
         )
         info_root = _parse_json_resp(info_st, info_raw, "Academic Portal user info")
         info = info_root.get("data") if isinstance(info_root, dict) and isinstance(info_root.get("data"), dict) else {}
-        token = ""
-        for c in jar:
+        tok = ""
+        for c in transport.cookie_jar:
             if c.name == "Authorization" and c.value and c.value != "deleteMe":
-                token = c.value
+                tok = c.value
                 break
-        token = token or info.get("authorization") or info.get("tokenId") or info.get("accessToken") or ""
-        if not token:
+        tok = tok or info.get("authorization") or info.get("tokenId") or info.get("accessToken") or ""
+        if not tok:
             raise RuntimeError("Academic Portal session initialization failed")
+        extra = {"loginuserid": str(info["userId"])} if info.get("userId") else {}
+        return str(tok), extra
 
-        api_headers = {
-            "User-Agent": DESKTOP_UA,
-            "Accept": "application/json, text/plain, */*",
-            "Origin": ACAD_BASE,
-            "Referer": f"{ACAD_BASE}/mobile/",
-            "gatewayappid": "ly-cea-mlxyjw-mobile",
-            "originflag": "1",
-            "X-Requested-With": "XMLHttpRequest",
-            "Authorization": str(token),
-            "Content-Type": "application/json;charset=UTF-8",
-        }
-        if info.get("userId"):
-            api_headers["loginuserid"] = str(info["userId"])
+    def _acad_request(url: str, *, method: str = "GET", headers: Dict[str, str], data: Optional[bytes] = None, retries: int = 2) -> Tuple[int, bytes]:
+        st, resp_hdrs, raw = transport.request(url, method=method, headers=headers, data=data, retries=retries)
+        loc = str(resp_hdrs.get("location") or "").lower()
+        if st in (301, 302, 401, 403) or "cas.xmu.edu.my" in loc:
+            raise _SessionExpiredError(f"Academic session expired (HTTP {st})")
+        return st, raw
 
+    try:
         now_kl = _dt.datetime.now(MYT_TZ)
         date_iso = now_kl.strftime("%Y-%m-%d")
-        sem = f"{now_kl.year}/09" if now_kl.month >= 9 else (f"{now_kl.year - 1}/09" if now_kl.month == 1 else (f"{now_kl.year}/02" if now_kl.month <= 3 else f"{now_kl.year}/04"))
+        inferred_sem = f"{now_kl.year}/09" if now_kl.month >= 9 else (f"{now_kl.year - 1}/09" if now_kl.month == 1 else (f"{now_kl.year}/02" if now_kl.month <= 3 else f"{now_kl.year}/04"))
 
-        try:
-            _, sem_raw = _open_req(opener, f"{ACAD_BASE}/mobile/api/jwxt-jcsj/common/semester/selectXnXqListTy?_t={int(time.time()*1000)}", headers=api_headers)
-            sem_root = json.loads(sem_raw.decode("utf-8", errors="replace"))
-            sem_data = sem_root.get("data") if isinstance(sem_root, dict) else None
-            if isinstance(sem_data, str) and sem_data.strip():
-                sem = sem_data.strip()
-            elif isinstance(sem_data, list):
-                matched_sem = ""
-                for r in sem_data:
-                    if not isinstance(r, dict):
-                        continue
-                    flag = r.get("sfdqxq")
-                    if flag is True or str(flag or "").strip() == "1":
-                        matched_sem = str(r.get("semester") or r.get("semesterId") or "").strip()
-                        if matched_sem:
-                            break
-                if not matched_sem:
+        cached_sess = load_session_cache(username)
+        used_cached_sess = False
+        token = ""
+        extra_hdrs: Dict[str, str] = {}
+        sem = ""
+
+        if isinstance(cached_sess, dict):
+            if cached_sess.get("semester_id"):
+                sem = str(cached_sess["semester_id"])
+            if cached_sess.get("session_valid") and cached_sess.get("auth_token"):
+                token = str(cached_sess["auth_token"])
+                extra_hdrs = dict(cached_sess.get("extra_headers") or {})
+                transport.import_cookies(list(cached_sess.get("cookies") or []))
+                used_cached_sess = True
+
+        if not token:
+            token, extra_hdrs = _authenticate_cas()
+        api_headers = _build_api_headers(token, extra_hdrs)
+
+        def _fetch_semester() -> str:
+            res_sem = inferred_sem
+            try:
+                _, sem_raw = _acad_request(
+                    f"{ACAD_BASE}/mobile/api/jwxt-jcsj/common/semester/selectXnXqListTy?_t={int(time.time()*1000)}",
+                    headers=api_headers,
+                    retries=1,
+                )
+                sem_root = json.loads(sem_raw.decode("utf-8", errors="replace"))
+                sem_data = sem_root.get("data") if isinstance(sem_root, dict) else None
+                if isinstance(sem_data, str) and sem_data.strip():
+                    res_sem = sem_data.strip()
+                elif isinstance(sem_data, list):
+                    matched_sem = ""
                     for r in sem_data:
                         if not isinstance(r, dict):
                             continue
-                        ksrq = str(r.get("ksrq") or "").strip()[:10]
-                        jsrq = str(r.get("jsrq") or "").strip()[:10]
-                        if ksrq and jsrq and ksrq <= date_iso <= jsrq:
+                        flag = r.get("sfdqxq")
+                        if flag is True or str(flag or "").strip() == "1":
                             matched_sem = str(r.get("semester") or r.get("semesterId") or "").strip()
                             if matched_sem:
                                 break
-                if matched_sem:
-                    sem = matched_sem
-        except Exception:
-            pass
+                    if not matched_sem:
+                        for r in sem_data:
+                            if not isinstance(r, dict):
+                                continue
+                            ksrq = str(r.get("ksrq") or "").strip()[:10]
+                            jsrq = str(r.get("jsrq") or "").strip()[:10]
+                            if ksrq and jsrq and ksrq <= date_iso <= jsrq:
+                                matched_sem = str(r.get("semester") or r.get("semesterId") or "").strip()
+                                if matched_sem:
+                                    break
+                    if matched_sem:
+                        res_sem = matched_sem
+            except _SessionExpiredError:
+                raise
+            except Exception:
+                pass
+            return res_sem
+
+        if not sem:
+            try:
+                sem = _fetch_semester()
+            except _SessionExpiredError:
+                if used_cached_sess:
+                    token, extra_hdrs = _authenticate_cas()
+                    api_headers = _build_api_headers(token, extra_hdrs)
+                    used_cached_sess = False
+                    sem = _fetch_semester()
+                else:
+                    sem = inferred_sem
 
         def query_classes():
             payload = json.dumps({"pageNo": 1, "pageSize": 1000, "param": {"menuType": "4", "arrangeDate": date_iso, "semesterId": sem}}).encode("utf-8")
-            q_st, r = _open_req(opener, f"{ACAD_BASE}/mobile/api/jwxt-ktkq/mobile/attendanceStudent/query/opt?_t={int(time.time()*1000)}", method="POST", headers=api_headers, data=payload)
+            q_st, r = _acad_request(
+                f"{ACAD_BASE}/mobile/api/jwxt-ktkq/mobile/attendanceStudent/query/opt?_t={int(time.time()*1000)}",
+                method="POST",
+                headers=api_headers,
+                data=payload,
+                retries=(1 if used_cached_sess else 2),
+            )
             return parse_query_classes_response(_parse_json_resp(q_st, r, "Class schedule query"))
 
         def maybe_bg_update():
@@ -1010,8 +1444,28 @@ def main() -> int:
             except Exception:
                 pass
 
-        wifi_info = get_termux_wifi_info()
-        classes = query_classes()
+        try:
+            classes = query_classes()
+        except (_SessionExpiredError, RuntimeError) as q_exc:
+            if used_cached_sess and not str(q_exc).startswith("Network error:"):
+                token, extra_hdrs = _authenticate_cas()
+                api_headers = _build_api_headers(token, extra_hdrs)
+                used_cached_sess = False
+                if not sem:
+                    sem = _fetch_semester()
+                classes = query_classes()
+            else:
+                raise
+
+        if not used_cached_sess or not (isinstance(cached_sess, dict) and cached_sess.get("semester_id")):
+            save_session_cache(
+                username,
+                auth_token=token,
+                cookies=transport.export_cookies(),
+                extra_headers=extra_hdrs,
+                semester_id=sem,
+            )
+
         now_hhmm = _dt.datetime.now(MYT_TZ).strftime("%H:%M")
         open_cls = _prioritize_open_classes(
             [c for c in classes if _is_open_for_student(c, today_iso=date_iso, now_hhmm=now_hhmm)],
@@ -1021,23 +1475,28 @@ def main() -> int:
             active_signed = [c for c in classes if _is_class_active_now(c, now_hhmm) and _status_code(c) == "1"]
             if active_signed:
                 c = active_signed[0]
-                report_verified_room_ap(c.get("roomName") or "", wifi_info, sync_enabled=not no_ap_sync)
                 msg = f"Already signed in: {c.get('courseCode') or ''} {c.get('courseName') or ''}".strip()
+                print(msg)
+                termux_notify("XMUM Attendance", msg)
+                report_verified_room_ap(c.get("roomName") or "", _get_wifi_now(wait_sec=1.5), sync_enabled=not no_ap_sync)
             else:
                 msg = "No open attendance slot right now."
-            print(msg)
-            termux_notify("XMUM Attendance", msg)
+                print(msg)
+                termux_notify("XMUM Attendance", msg)
             maybe_bg_update()
             return 0
 
-        ap_match = check_room_ap_match(open_cls[0].get("roomName") or "", wifi_info, sync_enabled=not no_ap_sync)
-        if len(open_cls) > 1 and ap_match.get("status") != "matched":
-            for i in range(1, len(open_cls)):
-                alt_match = check_room_ap_match(open_cls[i].get("roomName") or "", wifi_info, sync_enabled=not no_ap_sync)
-                if alt_match.get("status") == "matched":
-                    open_cls.insert(0, open_cls.pop(i))
-                    ap_match = alt_match
-                    break
+        # Use local AP cache only (0 network calls) to break ties when multiple classes are open
+        if len(open_cls) > 1:
+            wifi_peek = _get_wifi_now(wait_sec=0.05)
+            if wifi_peek.get("bssid"):
+                first_local = check_room_ap_match(open_cls[0].get("roomName") or "", wifi_peek, sync_enabled=False)
+                if first_local.get("status") != "matched":
+                    for i in range(1, len(open_cls)):
+                        alt_local = check_room_ap_match(open_cls[i].get("roomName") or "", wifi_peek, sync_enabled=False)
+                        if alt_local.get("status") == "matched":
+                            open_cls.insert(0, open_cls.pop(i))
+                            break
 
         primary_err = ""
         primary_is_pin_err = False
@@ -1059,8 +1518,7 @@ def main() -> int:
                 body["quickResponse"] = pin
 
             def submit_once() -> dict:
-                sub_st, sub_raw = _open_req(
-                    opener,
+                sub_st, sub_raw = _acad_request(
                     f"{ACAD_BASE}/mobile/api/jwxt-ktkq/mobile/attendanceStudent/updateStuAttendance?_t={int(time.time()*1000)}",
                     method="POST",
                     headers=api_headers,
@@ -1074,6 +1532,24 @@ def main() -> int:
             submit_err = ""
             try:
                 sub_json = submit_once()
+            except _SessionExpiredError:
+                if used_cached_sess:
+                    token, extra_hdrs = _authenticate_cas()
+                    api_headers = _build_api_headers(token, extra_hdrs)
+                    used_cached_sess = False
+                    save_session_cache(
+                        username,
+                        auth_token=token,
+                        cookies=transport.export_cookies(),
+                        extra_headers=extra_hdrs,
+                        semester_id=sem,
+                    )
+                    try:
+                        sub_json = submit_once()
+                    except Exception as sub_exc2:
+                        submit_err = str(sub_exc2)
+                else:
+                    submit_err = "Academic session expired"
             except Exception as sub_exc:
                 submit_err = str(sub_exc)
             meta = sub_json.get("meta") if isinstance(sub_json.get("meta"), dict) else {}
@@ -1099,22 +1575,28 @@ def main() -> int:
                     err_msg = str(meta.get("message") or submit_err or "")
                     is_pin_err = any(k in err_msg.lower() for k in _PIN_KEYWORDS)
 
-            try:
-                refreshed = query_classes()
-            except Exception:
-                refreshed = []
-            verified = any(str(r.get("settingId") or "") == str(cls["settingId"]) and _status_code(r) == "1" for r in refreshed)
             submitted_ok = (
                 bool(sub_json)
                 and meta.get("success") is not False
                 and sub_json.get("data") is not False
-                and (meta.get("success") is True or sub_json.get("data") is True)
+                and (
+                    meta.get("success") is True
+                    or sub_json.get("data") is True
+                    or str(meta.get("statusCode") or "").strip() == "200"
+                )
             )
+            verified = False
+            if not submitted_ok:
+                try:
+                    refreshed = query_classes()
+                except Exception:
+                    refreshed = []
+                verified = any(str(r.get("settingId") or "") == str(cls["settingId"]) and _status_code(r) == "1" for r in refreshed)
             if verified or submitted_ok:
-                report_verified_room_ap(cls.get("roomName") or "", wifi_info, sync_enabled=not no_ap_sync)
                 msg = f"Signed in: {label} ({room_label})"
                 print(msg)
                 termux_notify("XMUM Attendance", msg)
+                report_verified_room_ap(cls.get("roomName") or "", _get_wifi_now(wait_sec=1.5), sync_enabled=not no_ap_sync)
                 maybe_bg_update()
                 return 0
 
@@ -1128,6 +1610,12 @@ def main() -> int:
         err_msg = primary_err
         is_pin_err = primary_is_pin_err
         room_label = primary_room_label
+        wifi_info = _get_wifi_now(wait_sec=1.5)
+        ap_match = (
+            check_room_ap_match(open_cls[0].get("roomName") or "", wifi_info, sync_enabled=not no_ap_sync)
+            if not is_pin_err
+            else {}
+        )
         if not is_pin_err and ap_match.get("status") == "different_ap":
             bssid_str = ap_match.get("bssid") or ""
             err_msg = (
@@ -1143,11 +1631,18 @@ def main() -> int:
         termux_notify("XMUM Attendance Failed", err_msg)
         maybe_bg_update()
         return 1
+    except PermissionError as exc:
+        msg = str(exc)
+        print(msg, file=sys.stderr)
+        termux_notify("XMUM Attendance Error", msg)
+        return 1
     except Exception as exc:
         msg = str(exc)
         print(f"Error: {msg}", file=sys.stderr)
         termux_notify("XMUM Attendance Error", msg)
         return 1
+    finally:
+        transport.close()
 
 
 if __name__ == "__main__":

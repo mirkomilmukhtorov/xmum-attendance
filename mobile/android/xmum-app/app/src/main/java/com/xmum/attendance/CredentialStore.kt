@@ -51,8 +51,10 @@ class CredentialStore(context: Context) {
         private const val KEY_PASS_CT = "pass_ct"
         private const val KEY_PASS_IV = "pass_iv"
         private const val KEY_VAULT_JSON = "accounts_vault_v1"
+        private const val KEY_SESSION_PREFIX = "portal_sess_v1_"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private val vaultLock = Any()
+        @Volatile private var memCachedCreds: Pair<String, String>? = null
 
         internal fun isPermanentKeyFailure(t: Throwable): Boolean {
             var cur: Throwable? = t
@@ -322,18 +324,33 @@ class CredentialStore(context: Context) {
         }
         val next = upsertVaultAccount(baseVault, cleanUser, rec)
         writeVault(next)
+        memCachedCreds = Pair(cleanUser, password)
+        clearSessionCache(cleanUser)
         return true
     }
 
     fun load(): Pair<String, String>? {
         val snap = synchronized(vaultLock) {
             val vault = readVault()
-            if (vault.active.isEmpty()) return null
+            if (vault.active.isEmpty()) {
+                memCachedCreds = null
+                return null
+            }
+            val cached = memCachedCreds
+            if (cached != null && cached.first == vault.active) {
+                return cached
+            }
             val rec = vault.accounts[vault.active] ?: return null
             Pair(vault.active, rec)
         }
         val plain = decrypt(snap.second) ?: return null
-        return Pair(snap.first, plain)
+        val pair = Pair(snap.first, plain)
+        synchronized(vaultLock) {
+            if (readVault().active == snap.first) {
+                memCachedCreds = pair
+            }
+        }
+        return pair
     }
 
     fun listAccounts(): List<String> = synchronized(vaultLock) { readVault().orderedUsernames() }
@@ -347,16 +364,71 @@ class CredentialStore(context: Context) {
             Pair(next.active, rec)
         }
         val plain = decrypt(target.second) ?: return null
+        val pair = Pair(target.first, plain)
         synchronized(vaultLock) {
             val next = switchVaultAccount(readVault(), target.first) ?: return null
             writeVault(next)
+            memCachedCreds = pair
         }
-        return Pair(target.first, plain)
+        return pair
     }
 
     fun removeAccount(username: String): String = synchronized(vaultLock) {
-        val next = removeVaultAccount(readVault(), username)
+        val cleanUser = username.trim().uppercase()
+        val next = removeVaultAccount(readVault(), cleanUser)
         writeVault(next)
+        if (memCachedCreds?.first == cleanUser || next.active.isEmpty()) {
+            memCachedCreds = null
+        }
+        clearSessionCache(cleanUser)
         return next.active
+    }
+
+    fun saveSessionCache(username: String, session: PortalSession?, semesterId: String): Boolean {
+        val cleanUser = username.trim().uppercase()
+        if (cleanUser.isEmpty()) return false
+        val rawJson = AttendanceClient.serializeSessionCache(session, semesterId) ?: return false
+        return try {
+            val key = getOrCreateKey(DEFAULT_KEY_ALIAS)
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            val ct = Base64.encodeToString(cipher.doFinal(rawJson.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
+            val iv = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
+            val envelope = JSONObject().put("ct", ct).put("iv", iv).put("ka", DEFAULT_KEY_ALIAS).toString()
+            prefs.edit().putString("$KEY_SESSION_PREFIX$cleanUser", envelope).apply()
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun loadSessionCache(username: String): CachedPortalSession? {
+        val cleanUser = username.trim().uppercase()
+        if (cleanUser.isEmpty()) return null
+        val rawEnv = prefs.getString("$KEY_SESSION_PREFIX$cleanUser", null) ?: return null
+        return try {
+            val obj = JSONObject(rawEnv)
+            val ct = obj.optStr("ct")
+            val iv = obj.optStr("iv")
+            val ka = obj.optStr("ka").ifBlank { DEFAULT_KEY_ALIAS }
+            if (ct.isEmpty() || iv.isEmpty()) return null
+            val plain = decrypt(EncryptedAccountRecord(ct = ct, iv = iv, keyAlias = ka)) ?: return null
+            AttendanceClient.deserializeSessionCache(plain)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun clearSessionCache(username: String? = null) {
+        val cleanUser = username?.trim()?.uppercase().orEmpty()
+        val editor = prefs.edit()
+        if (cleanUser.isNotEmpty()) {
+            editor.remove("$KEY_SESSION_PREFIX$cleanUser")
+        } else {
+            for (k in prefs.all.keys) {
+                if (k.startsWith(KEY_SESSION_PREFIX)) editor.remove(k)
+            }
+        }
+        editor.apply()
     }
 }

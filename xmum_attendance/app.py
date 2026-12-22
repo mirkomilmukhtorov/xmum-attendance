@@ -23,6 +23,7 @@ from .background import (
 )
 from .client import (
     AuthError,
+    HttpTransport,
     PortalError,
     classify_class_badge,
     fetch_classes_for_date,
@@ -32,17 +33,22 @@ from .client import (
     is_open_for_student,
     is_signed_in,
     offset_date_iso,
+    restore_portal_session,
     run_attendance_checkin,
     select_hud_target_room,
     select_open_classes,
+    serialize_portal_session,
 )
 from .credentials import (
     clear_credentials,
+    clear_portal_session,
     list_saved_accounts,
     load_credentials,
+    load_portal_session,
     load_prefs,
     remove_saved_account,
     save_credentials,
+    save_portal_session,
     save_prefs,
     switch_saved_account,
 )
@@ -69,6 +75,8 @@ from .wifi import (
 )
 
 _REAL_ENSURE_CAMPUS_WIFI = ensure_campus_wifi
+_REAL_SHOULD_SKIP_WIFI_REFRESH = should_skip_wifi_refresh
+_REAL_RUN_ATTENDANCE_CHECKIN = run_attendance_checkin
 _REAL_CHECK_ROOM_AP_MATCH = check_room_ap_match
 _REAL_GET_KNOWN_ROOM_BSSIDS = get_known_room_bssids
 _REAL_LOAD_LAST_WIFI_USER = load_last_wifi_user
@@ -319,6 +327,7 @@ def _call_ensure_campus_wifi(
     wifi_password: str = "",
     forget_and_reauth: bool = False,
     preferred_ssid: str = "",
+    defer_srun: bool = False,
 ) -> Dict[str, Any]:
     if ensure_campus_wifi is _REAL_ENSURE_CAMPUS_WIFI:
         return ensure_campus_wifi(
@@ -328,6 +337,7 @@ def _call_ensure_campus_wifi(
             wifi_password=wifi_password,
             forget_and_reauth=forget_and_reauth,
             preferred_ssid=preferred_ssid,
+            defer_srun=defer_srun,
         )
     # Mocked in tests: try progressively narrower kwargs for compatibility with older test doubles.
     kwargs_candidates: List[Dict[str, Any]] = []
@@ -418,6 +428,9 @@ def _run_checkin_with_ap_refresh(
     semester_id: Optional[str] = None,
     date_iso: Optional[str] = None,
     target_setting_id: Optional[str] = None,
+    prefetched: Optional[Dict[str, Any]] = None,
+    fast_verify: bool = False,
+    preferred_ssid: str = "",
     is_cancelled: Optional[Callable[[], bool]] = None,
     on_status: Optional[Callable[[str], None]] = None,
     on_detail: Optional[Callable[[str], None]] = None,
@@ -426,10 +439,17 @@ def _run_checkin_with_ap_refresh(
 ) -> tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
     """Run check-in with first-time 802.1X auto-connect, AP locking, and wrong-student Wi-Fi recovery."""
     target_kw: Dict[str, Any] = {"target_setting_id": target_setting_id} if target_setting_id else {}
+    verify_kw: Dict[str, Any] = (
+        {"verify": False}
+        if (fast_verify and not status_only and run_attendance_checkin is _REAL_RUN_ATTENDANCE_CHECKIN)
+        else {}
+    )
+    incoming_prefetched = prefetched if (isinstance(prefetched, dict) and not status_only) else None
 
     if status_only or no_wifi_switch:
         if on_status:
             on_status(f"Signing in as {username}...")
+        extra_pf = {"prefetched": incoming_prefetched} if incoming_prefetched is not None else {}
         outcome = _checkin_with_retry(
             attempts=1,
             on_retry=on_retry,
@@ -440,6 +460,8 @@ def _run_checkin_with_ap_refresh(
             date_iso=date_iso,
             session=session,
             semester_id=semester_id,
+            **extra_pf,
+            **verify_kw,
             **target_kw,
         )
         return outcome, {}
@@ -452,8 +474,10 @@ def _run_checkin_with_ap_refresh(
         force_refresh=False,
         wifi_username=username,
         wifi_password=password,
+        preferred_ssid=preferred_ssid,
+        defer_srun=True,
     )
-    pinned_ssid = str(wifi.get("ssid") or "").strip()
+    pinned_ssid = str(wifi.get("ssid") or preferred_ssid or "").strip()
     if wifi.get("provisioned") and wifi.get("on_campus"):
         _record_last_wifi_user(clean_user)
         diff_wifi_user = False
@@ -462,7 +486,7 @@ def _run_checkin_with_ap_refresh(
 
     cur_session = session
     cur_sem = semester_id
-    known_classes: List[Dict[str, Any]] = []
+    known_classes: List[Dict[str, Any]] = list((incoming_prefetched or {}).get("classes") or [])
     room_ap_hints: Dict[str, Dict[str, Any]] = {}
     rejected_bssids: set[str] = set()
     reauth_attempted = False
@@ -530,6 +554,7 @@ def _run_checkin_with_ap_refresh(
             session=None,
             semester_id=cur_sem,
             prefetched=None,
+            **verify_kw,
             **target_kw,
         )
         cur_session = outcome_re.get("session") or cur_session
@@ -547,8 +572,9 @@ def _run_checkin_with_ap_refresh(
         if on_status:
             on_status(f"Signing in as {username}...")
         try:
+            extra_pf_nr = {"prefetched": incoming_prefetched} if incoming_prefetched is not None else {}
             outcome = _checkin_with_retry(
-                attempts=3,
+                attempts=(1 if wifi.get("srun_deferred") else 3),
                 on_retry=on_retry,
                 username=username,
                 password=password,
@@ -557,9 +583,46 @@ def _run_checkin_with_ap_refresh(
                 date_iso=date_iso,
                 session=cur_session,
                 semester_id=cur_sem,
+                **extra_pf_nr,
+                **verify_kw,
                 **target_kw,
             )
         except PortalError as exc:
+            if (
+                wifi.get("srun_deferred")
+                and (not wifi.get("provisioned"))
+                and (not reauth_attempted)
+            ):
+                wifi_srun = _call_ensure_campus_wifi(
+                    force_refresh=False,
+                    wifi_username=username,
+                    wifi_password=password,
+                    preferred_ssid=pinned_ssid,
+                    defer_srun=False,
+                )
+                wifi = wifi_srun
+                if not pinned_ssid and wifi.get("ssid") and wifi.get("on_campus"):
+                    pinned_ssid = str(wifi.get("ssid") or "").strip()
+                if wifi.get("srun_authenticated") and wifi.get("on_campus"):
+                    _record_last_wifi_user(clean_user)
+                    diff_wifi_user = False
+                    if is_cancelled and is_cancelled():
+                        return None, wifi
+                    outcome = _checkin_with_retry(
+                        attempts=2,
+                        on_retry=on_retry,
+                        username=username,
+                        password=password,
+                        code=code,
+                        status_only=False,
+                        date_iso=date_iso,
+                        session=None,
+                        semester_id=cur_sem,
+                        prefetched=None,
+                        **verify_kw,
+                        **target_kw,
+                    )
+                    return outcome, wifi
             if (
                 str(exc).startswith("Network error:")
                 and (not wifi.get("provisioned"))
@@ -615,29 +678,39 @@ def _run_checkin_with_ap_refresh(
     if on_campus_now and do_refresh:
         if on_detail and not wifi.get("provisioned"):
             on_detail("Connected to campus network — checking classroom AP...")
-        prefetched: Optional[Dict[str, Any]] = None
+        prefetched_now: Optional[Dict[str, Any]] = incoming_prefetched
         try:
-            prefetched = _checkin_with_retry(
-                attempts=2,
-                username=username,
-                password=password,
-                status_only=True,
-                session=cur_session,
-                semester_id=cur_sem,
-            )
-            cur_session = prefetched.get("session") or cur_session
-            cur_sem = prefetched.get("semester_id") or cur_sem
-            known_classes = list(prefetched.get("classes") or [])
+            if prefetched_now is None:
+                prefetched_now = _checkin_with_retry(
+                    attempts=(1 if wifi.get("srun_deferred") else 2),
+                    username=username,
+                    password=password,
+                    status_only=True,
+                    session=cur_session,
+                    semester_id=cur_sem,
+                )
+            cur_session = prefetched_now.get("session") or cur_session
+            cur_sem = prefetched_now.get("semester_id") or cur_sem
+            known_classes = list(prefetched_now.get("classes") or [])
             skip_classes = (
                 select_open_classes(known_classes, target_setting_id=target_setting_id)
                 if target_setting_id
                 else known_classes
             )
-            skip, reason = should_skip_wifi_refresh(
-                skip_classes,
-                sync_enabled=sync_on,
-                check_ap_fn=_check_room_ap_tracked,
-            )
+            if should_skip_wifi_refresh is _REAL_SHOULD_SKIP_WIFI_REFRESH:
+                skip, reason = should_skip_wifi_refresh(
+                    skip_classes,
+                    sync_enabled=sync_on,
+                    check_ap_fn=_check_room_ap_tracked,
+                    optimistic=True,
+                    local_ap_only=True,
+                )
+            else:
+                skip, reason = should_skip_wifi_refresh(
+                    skip_classes,
+                    sync_enabled=sync_on,
+                    check_ap_fn=_check_room_ap_tracked,
+                )
             open_rooms_pre = _open_room_names(known_classes, target_setting_id=target_setting_id)
             pre_ap_status = str((room_ap_hints.get(open_rooms_pre[0]) or {}).get("status") or "") if open_rooms_pre else ""
             if skip or (just_connected and pre_ap_status != "different_ap"):
@@ -648,7 +721,7 @@ def _run_checkin_with_ap_refresh(
                 if on_status:
                     on_status(f"Signing in as {username}...")
                 outcome = _checkin_with_retry(
-                    attempts=3,
+                    attempts=(1 if wifi.get("srun_deferred") else 3),
                     on_retry=on_retry,
                     username=username,
                     password=password,
@@ -657,7 +730,8 @@ def _run_checkin_with_ap_refresh(
                     date_iso=date_iso,
                     session=cur_session,
                     semester_id=cur_sem,
-                    prefetched=prefetched,
+                    prefetched=prefetched_now,
+                    **verify_kw,
                     **target_kw,
                 )
                 cur_session = outcome.get("session") or cur_session
@@ -698,7 +772,51 @@ def _run_checkin_with_ap_refresh(
         except AuthError:
             raise
         except Exception:
-            prefetched = None
+            if wifi.get("srun_deferred") and not wifi.get("provisioned"):
+                try:
+                    wifi_srun = _call_ensure_campus_wifi(
+                        force_refresh=False,
+                        wifi_username=username,
+                        wifi_password=password,
+                        preferred_ssid=pinned_ssid,
+                        defer_srun=False,
+                    )
+                    wifi = wifi_srun
+                    if not pinned_ssid and wifi.get("ssid") and wifi.get("on_campus"):
+                        pinned_ssid = str(wifi.get("ssid") or "").strip()
+                    if wifi.get("srun_authenticated") and wifi.get("on_campus"):
+                        _record_last_wifi_user(clean_user)
+                        diff_wifi_user = False
+                        if is_cancelled and is_cancelled():
+                            return None, wifi
+                        srun_out = _checkin_with_retry(
+                            attempts=2,
+                            on_retry=on_retry,
+                            username=username,
+                            password=password,
+                            code=code,
+                            status_only=False,
+                            date_iso=date_iso,
+                            session=None,
+                            semester_id=cur_sem,
+                            prefetched=None,
+                            **verify_kw,
+                            **target_kw,
+                        )
+                        cur_session = srun_out.get("session") or cur_session
+                        cur_sem = srun_out.get("semester_id") or cur_sem
+                        if srun_out.get("classes"):
+                            known_classes = list(srun_out["classes"])
+                        if srun_out["status"] in ("signed_in", "already_signed_in"):
+                            return srun_out, wifi
+                        still_open_sr = bool(_open_room_names(known_classes, target_setting_id=target_setting_id))
+                        if srun_out["status"] != "failed" or _is_pin_error(str(srun_out.get("message") or "")) or not still_open_sr:
+                            return srun_out, wifi
+                except AuthError:
+                    raise
+                except Exception:
+                    pass
+            prefetched_now = None
 
     max_passes = max(1, int(max_refresh_attempts)) if do_refresh else 1
     for refresh_idx in range(1, max_passes + 1):
@@ -801,6 +919,7 @@ def _run_checkin_with_ap_refresh(
                 session=cur_session,
                 semester_id=cur_sem,
                 prefetched=None,
+                **verify_kw,
                 **target_kw,
             )
         except PortalError as exc:
@@ -943,20 +1062,54 @@ def run_cli(args: argparse.Namespace) -> int:
             daemon=True,
         ).start()
 
+    def _load_cached_session_for(user: str) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+        try:
+            cached = load_portal_session(user)
+            if isinstance(cached, dict):
+                sem_c = str(cached.get("semester_id") or "").strip() or None
+                sess_c = restore_portal_session(cached, prewarm=True) if cached.get("session_valid") else None
+                return sess_c, sem_c
+        except Exception:
+            pass
+        return None, None
+
+    def _save_cached_session_for(user: str, sess_obj: Optional[Dict[str, Any]], sem_val: Optional[str]) -> None:
+        if not isinstance(sess_obj, dict) or not isinstance(sess_obj.get("transport"), HttpTransport):
+            return
+        try:
+            ser = serialize_portal_session(sess_obj, semester_id=str(sem_val or ""))
+            if ser:
+                save_portal_session(user, ser, semester_id=str(sem_val or ""))
+        except Exception:
+            pass
+
     if args.watch:
         if not acquire_watch_lock():
             _safe_print("XMUM Attendance background runner is already running.")
             return 0
         _safe_print(f"Background runner for {username}: signs in during class windows, then exits until the next one.")
         prefs_w = load_prefs()
+        init_sess, init_sem = _load_cached_session_for(username)
 
-        def _bg_checkin(u: str, p: str, *, date_iso: Optional[str] = None) -> tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+        def _bg_checkin(
+            u: str,
+            p: str,
+            *,
+            date_iso: Optional[str] = None,
+            session: Optional[Dict[str, Any]] = None,
+            semester_id: Optional[str] = None,
+            prefetched: Optional[Dict[str, Any]] = None,
+        ) -> tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
             return _run_checkin_with_ap_refresh(
                 u,
                 p,
                 do_refresh=bool(prefs_w.get("refresh_wifi", True)),
                 sync_on=not args.no_ap_sync,
                 date_iso=date_iso,
+                session=session,
+                semester_id=semester_id,
+                prefetched=prefetched,
+                fast_verify=True,
             )
 
         runner = AutoCheckinRunner(
@@ -964,6 +1117,9 @@ def run_cli(args: argparse.Namespace) -> int:
             password,
             checkin_fn=_bg_checkin,
             log_fn=lambda m: _safe_print(f"[watch] {m}"),
+            initial_session=init_sess,
+            initial_semester_id=init_sem,
+            on_session_update=lambda s, sem_id: _save_cached_session_for(username, s, sem_id),
         )
         try:
             rc = runner.run()
@@ -987,6 +1143,7 @@ def run_cli(args: argparse.Namespace) -> int:
     prefs = load_prefs()
     do_refresh = (not args.no_wifi_refresh) and bool(prefs.get("refresh_wifi", True))
     sync_on = not args.no_ap_sync
+    cli_sess, cli_sem = _load_cached_session_for(username)
 
     if not args.no_wifi_switch and not status_mode:
         _safe_print("Checking campus Wi-Fi...")
@@ -1002,17 +1159,24 @@ def run_cli(args: argparse.Namespace) -> int:
             no_wifi_switch=bool(args.no_wifi_switch),
             do_refresh=do_refresh,
             sync_on=sync_on,
+            session=cli_sess,
+            semester_id=cli_sem,
             date_iso=target_date,
+            fast_verify=True,
             on_status=lambda m: _safe_print(m),
             on_detail=lambda m: _safe_print(m),
         )
     except AuthError as exc:
+        clear_portal_session(username)
         _safe_print(f"Error: {exc}", err=True)
         _safe_print("Run with --reset to update saved credentials.", err=True)
         return 3
     except Exception as exc:
         _safe_print(f"Error: {exc}", err=True)
         return 1
+
+    if isinstance(outcome, dict) and outcome.get("session") is not None:
+        _save_cached_session_for(username, outcome.get("session"), outcome.get("semester_id"))
 
     if wifi.get("switched") and not wifi.get("on_campus"):
         _safe_print(f"Switched to {wifi.get('ssid')}, waiting for campus network...")
