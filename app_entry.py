@@ -1,4 +1,5 @@
 """PyInstaller & direct execution entry point for XMUM Attendance."""
+import os
 import sys
 import threading
 
@@ -21,6 +22,8 @@ def _kickoff_early_prewarm() -> None:
 
 
 if __name__ == "__main__":
+    if sys.platform == "darwin":
+        os.environ.setdefault("XMUM_FILE_SECRETS", "1")
     if "--help" not in sys.argv and "-h" not in sys.argv and "--version" not in sys.argv:
         threading.Thread(target=_kickoff_early_prewarm, daemon=True).start()
     from xmum_attendance.app import main

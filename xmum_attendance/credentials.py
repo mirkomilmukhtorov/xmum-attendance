@@ -24,9 +24,12 @@ _SESSION_CACHE_LOCK = threading.Lock()
 _KEYCHAIN_CACHE_LOCK = threading.RLock()
 _KEYCHAIN_MEM_CACHE: Dict[Tuple[str, str], Tuple[str, str]] = {}
 _KEYCHAIN_ANY_CACHE: Dict[str, Tuple[str, str]] = {}
+_LEGACY_MIGRATION_DONE: set[Tuple[str, str]] = set()
 _SEC_FRAMEWORK_CTX: Optional[Dict[str, Any]] = None
 _SEC_FRAMEWORK_LOCK = threading.Lock()
+_SEC_INTERACTION_LOCK = threading.Lock()
 _ERR_SEC_SUCCESS = 0
+_ERR_SEC_INTERACTION_NOT_ALLOWED = -25308
 
 
 def _get_macos_security_ctx() -> Optional[Dict[str, Any]]:
@@ -47,6 +50,34 @@ def _get_macos_security_ctx() -> Optional[Dict[str, Any]]:
             cf_str.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
             cf_str.restype = ctypes.c_void_p
 
+            cf_str_len = cf.CFStringGetLength
+            cf_str_len.argtypes = [ctypes.c_void_p]
+            cf_str_len.restype = ctypes.c_long
+
+            cf_str_get_cstr = cf.CFStringGetCString
+            cf_str_get_cstr.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+            cf_str_get_cstr.restype = ctypes.c_bool
+
+            cf_get_type_id = cf.CFGetTypeID
+            cf_get_type_id.argtypes = [ctypes.c_void_p]
+            cf_get_type_id.restype = ctypes.c_ulong
+
+            cf_str_type_id = cf.CFStringGetTypeID
+            cf_str_type_id.argtypes = []
+            cf_str_type_id.restype = ctypes.c_ulong
+
+            cf_arr_type_id = cf.CFArrayGetTypeID
+            cf_arr_type_id.argtypes = []
+            cf_arr_type_id.restype = ctypes.c_ulong
+
+            cf_arr_count = cf.CFArrayGetCount
+            cf_arr_count.argtypes = [ctypes.c_void_p]
+            cf_arr_count.restype = ctypes.c_long
+
+            cf_arr_val = cf.CFArrayGetValueAtIndex
+            cf_arr_val.argtypes = [ctypes.c_void_p, ctypes.c_long]
+            cf_arr_val.restype = ctypes.c_void_p
+
             cf_data_create = cf.CFDataCreate
             cf_data_create.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long]
             cf_data_create.restype = ctypes.c_void_p
@@ -65,6 +96,10 @@ def _get_macos_security_ctx() -> Optional[Dict[str, Any]]:
 
             cf_dict_set = cf.CFDictionarySetValue
             cf_dict_set.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+
+            cf_dict_get = cf.CFDictionaryGetValue
+            cf_dict_get.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            cf_dict_get.restype = ctypes.c_void_p
 
             cf_release = cf.CFRelease
             cf_release.argtypes = [ctypes.c_void_p]
@@ -85,21 +120,42 @@ def _get_macos_security_ctx() -> Optional[Dict[str, Any]]:
             sec_access_create.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
             sec_access_create.restype = ctypes.c_int32
 
+            sec_get_ui = getattr(sec, "SecKeychainGetUserInteractionAllowed", None)
+            sec_set_ui = getattr(sec, "SecKeychainSetUserInteractionAllowed", None)
+            if sec_get_ui is not None and sec_set_ui is not None:
+                sec_get_ui.argtypes = [ctypes.POINTER(ctypes.c_bool)]
+                sec_get_ui.restype = ctypes.c_int32
+                sec_set_ui.argtypes = [ctypes.c_bool]
+                sec_set_ui.restype = ctypes.c_int32
+            else:
+                sec_get_ui = None
+                sec_set_ui = None
+
             def _sym(lib: Any, name: str) -> Any:
                 return ctypes.c_void_p.in_dll(lib, name).value
 
             _SEC_FRAMEWORK_CTX = {
                 "cf_str": cf_str,
+                "cf_str_len": cf_str_len,
+                "cf_str_get_cstr": cf_str_get_cstr,
+                "cf_get_type_id": cf_get_type_id,
+                "cf_str_type_id": cf_str_type_id,
+                "cf_arr_type_id": cf_arr_type_id,
+                "cf_arr_count": cf_arr_count,
+                "cf_arr_val": cf_arr_val,
                 "cf_data_create": cf_data_create,
                 "cf_data_len": cf_data_len,
                 "cf_data_ptr": cf_data_ptr,
                 "cf_dict_new": cf_dict_new,
                 "cf_dict_set": cf_dict_set,
+                "cf_dict_get": cf_dict_get,
                 "cf_release": cf_release,
                 "sec_copy": sec_copy,
                 "sec_add": sec_add,
                 "sec_del": sec_del,
                 "sec_access_create": sec_access_create,
+                "sec_get_ui": sec_get_ui,
+                "sec_set_ui": sec_set_ui,
                 "kSecAttrAccess": _sym(sec, "kSecAttrAccess"),
                 "key_cbs": ctypes.c_void_p.in_dll(cf, "kCFTypeDictionaryKeyCallBacks"),
                 "val_cbs": ctypes.c_void_p.in_dll(cf, "kCFTypeDictionaryValueCallBacks"),
@@ -110,8 +166,11 @@ def _get_macos_security_ctx() -> Optional[Dict[str, Any]]:
                 "kSecAttrAccount": _sym(sec, "kSecAttrAccount"),
                 "kSecValueData": _sym(sec, "kSecValueData"),
                 "kSecReturnData": _sym(sec, "kSecReturnData"),
+                "kSecReturnAttributes": _sym(sec, "kSecReturnAttributes"),
                 "kSecMatchLimit": _sym(sec, "kSecMatchLimit"),
                 "kSecMatchLimitOne": _sym(sec, "kSecMatchLimitOne"),
+                "kSecMatchLimitAll": _sym(sec, "kSecMatchLimitAll"),
+                "kSecMatchSearchList": _sym(sec, "kSecMatchSearchList"),
                 "kSecUseAuthenticationUI": _sym(sec, "kSecUseAuthenticationUI"),
                 "kSecUseAuthenticationUIFail": _sym(sec, "kSecUseAuthenticationUIFail"),
             }
@@ -120,13 +179,103 @@ def _get_macos_security_ctx() -> Optional[Dict[str, Any]]:
             return None
 
 
-def _keychain_native_load(service: str, account: str) -> Optional[str]:
-    """Silent non-interactive Keychain lookup via SecItemCopyMatching (~2ms, never shows ACL prompt)."""
+def _cfstring_to_py(ctx: Dict[str, Any], cf_val: Any) -> Optional[str]:
+    if not cf_val:
+        return None
+    if int(ctx["cf_get_type_id"](cf_val)) != int(ctx["cf_str_type_id"]()):
+        return None
+    n_chars = int(ctx["cf_str_len"](cf_val))
+    buf_size = max(64, n_chars * 4 + 1)
+    buf = ctypes.create_string_buffer(buf_size)
+    if not ctx["cf_str_get_cstr"](cf_val, buf, buf_size, 0x08000100):
+        return None
+    return buf.value.decode("utf-8", errors="strict")
+
+
+def _sec_copy_matching_silent(ctx: Dict[str, Any], query: Any) -> Tuple[int, ctypes.c_void_p]:
+    """Run SecItemCopyMatching with legacy macOS Keychain UI interaction strictly disabled.
+
+    kSecUseAuthenticationUIFail alone is ignored by macOS for legacy file-based login.keychain-db items
+    (per Apple SecItem.h), so we must also toggle SecKeychainSetUserInteractionAllowed(False).
+    """
+    sec_get_ui = ctx.get("sec_get_ui")
+    sec_set_ui = ctx.get("sec_set_ui")
+    if sec_get_ui is None or sec_set_ui is None:
+        return _ERR_SEC_INTERACTION_NOT_ALLOWED, ctypes.c_void_p(0)
+    out = ctypes.c_void_p(0)
+    with _SEC_INTERACTION_LOCK:
+        prev_ui = ctypes.c_bool(True)
+        had_prev = int(sec_get_ui(ctypes.byref(prev_ui))) == _ERR_SEC_SUCCESS
+        if int(sec_set_ui(False)) != _ERR_SEC_SUCCESS:
+            return _ERR_SEC_INTERACTION_NOT_ALLOWED, ctypes.c_void_p(0)
+        try:
+            st = int(ctx["sec_copy"](query, ctypes.byref(out)))
+        finally:
+            try:
+                sec_set_ui(bool(prev_ui.value) if had_prev else True)
+            except Exception:
+                pass
+    return st, out
+
+
+def _keychain_native_list_accounts(service: str, *, _search_list: Any = None) -> List[str]:
+    """Silently list account names stored under ``service`` in macOS Keychain (attributes-only, zero prompts)."""
+    ctx = _get_macos_security_ctx()
+    if ctx is None or not service:
+        return []
+    refs: list[Any] = []
+    try:
+        q = ctx["cf_dict_new"](None, 0, ctypes.byref(ctx["key_cbs"]), ctypes.byref(ctx["val_cbs"]))
+        if not q:
+            return []
+        refs.append(q)
+        svc_cf = ctx["cf_str"](None, service.encode("utf-8"), 0x08000100)
+        if not svc_cf:
+            return []
+        refs.append(svc_cf)
+        ctx["cf_dict_set"](q, ctx["kSecClass"], ctx["kSecClassGenericPassword"])
+        ctx["cf_dict_set"](q, ctx["kSecAttrService"], svc_cf)
+        ctx["cf_dict_set"](q, ctx["kSecReturnAttributes"], ctx["kCFBooleanTrue"])
+        ctx["cf_dict_set"](q, ctx["kSecMatchLimit"], ctx["kSecMatchLimitAll"])
+        ctx["cf_dict_set"](q, ctx["kSecUseAuthenticationUI"], ctx["kSecUseAuthenticationUIFail"])
+        if _search_list:
+            ctx["cf_dict_set"](q, ctx["kSecMatchSearchList"], _search_list)
+        st, out = _sec_copy_matching_silent(ctx, q)
+        if st != _ERR_SEC_SUCCESS or not out.value:
+            return []
+        refs.append(out.value)
+        accounts: List[str] = []
+        if int(ctx["cf_get_type_id"](out.value)) == int(ctx["cf_arr_type_id"]()):
+            count = int(ctx["cf_arr_count"](out.value))
+            entries = [ctx["cf_arr_val"](out.value, i) for i in range(count)]
+        else:
+            entries = [out.value]
+        for entry in entries:
+            if not entry:
+                continue
+            acct_cf = ctx["cf_dict_get"](entry, ctx["kSecAttrAccount"])
+            acct_str = _cfstring_to_py(ctx, acct_cf)
+            if acct_str:
+                raw_acct = acct_str.strip()
+                if raw_acct and raw_acct not in accounts:
+                    accounts.append(raw_acct)
+        return accounts
+    except Exception:
+        return []
+    finally:
+        for ref in reversed(refs):
+            try:
+                ctx["cf_release"](ref)
+            except Exception:
+                pass
+
+
+def _keychain_native_load(service: str, account: str, *, _search_list: Any = None) -> Optional[str]:
+    """Strictly silent non-interactive Keychain lookup via SecItemCopyMatching (~2ms, never shows ACL prompt)."""
     ctx = _get_macos_security_ctx()
     if ctx is None or not service or not account:
         return None
     refs: list[Any] = []
-    out = ctypes.c_void_p(0)
     try:
         q = ctx["cf_dict_new"](None, 0, ctypes.byref(ctx["key_cbs"]), ctypes.byref(ctx["val_cbs"]))
         if not q:
@@ -143,7 +292,9 @@ def _keychain_native_load(service: str, account: str) -> Optional[str]:
         ctx["cf_dict_set"](q, ctx["kSecReturnData"], ctx["kCFBooleanTrue"])
         ctx["cf_dict_set"](q, ctx["kSecMatchLimit"], ctx["kSecMatchLimitOne"])
         ctx["cf_dict_set"](q, ctx["kSecUseAuthenticationUI"], ctx["kSecUseAuthenticationUIFail"])
-        st = int(ctx["sec_copy"](q, ctypes.byref(out)))
+        if _search_list:
+            ctx["cf_dict_set"](q, ctx["kSecMatchSearchList"], _search_list)
+        st, out = _sec_copy_matching_silent(ctx, q)
         if st != _ERR_SEC_SUCCESS or not out.value:
             return None
         refs.append(out.value)
@@ -194,8 +345,7 @@ def _keychain_native_save(service: str, account: str, password: str) -> bool:
         ctx["cf_dict_set"](aq, ctx["kSecAttrService"], svc_cf)
         ctx["cf_dict_set"](aq, ctx["kSecAttrAccount"], acct_cf)
         ctx["cf_dict_set"](aq, ctx["kSecValueData"], val_cf)
-        # Open ACL (NULL trusted-app list = any app) so app updates / re-signing never re-trigger the
-        # Keychain password prompt. Item stays encrypted in the user's login keychain.
+        # Attach a default SecAccessRef for the creating app (note: NULL trustedlist means calling app only).
         access = ctypes.c_void_p(0)
         desc_cf = ctx["cf_str"](None, b"XMUM Attendance", 0x08000100)
         if desc_cf:
@@ -233,24 +383,83 @@ def _secret_store_path() -> Path:
     return Path.home() / ".xmum-attendance-secrets.json"
 
 
+def _macos_platform_uuid() -> str:
+    """Read macOS IOPlatformUUID via IOKit (zero PATH/subprocess dependency), with /usr/sbin/ioreg fallback."""
+    if sys.platform != "darwin":
+        return ""
+    try:
+        iokit = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/IOKit.framework/IOKit")
+        cf = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        io_matching = iokit.IOServiceMatching
+        io_matching.argtypes = [ctypes.c_char_p]
+        io_matching.restype = ctypes.c_void_p
+        io_get_svc = iokit.IOServiceGetMatchingService
+        io_get_svc.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+        io_get_svc.restype = ctypes.c_uint32
+        io_create_prop = iokit.IORegistryEntryCreateCFProperty
+        io_create_prop.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
+        io_create_prop.restype = ctypes.c_void_p
+        io_release = iokit.IOObjectRelease
+        io_release.argtypes = [ctypes.c_uint32]
+
+        cf_str = cf.CFStringCreateWithCString
+        cf_str.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        cf_str.restype = ctypes.c_void_p
+        cf_get_cstr = cf.CFStringGetCString
+        cf_get_cstr.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+        cf_get_cstr.restype = ctypes.c_bool
+        cf_release = cf.CFRelease
+        cf_release.argtypes = [ctypes.c_void_p]
+
+        matching = io_matching(b"IOPlatformExpertDevice")
+        svc = int(io_get_svc(0, matching)) if matching else 0
+        if svc:
+            key_cf = None
+            prop_cf = None
+            try:
+                key_cf = cf_str(None, b"IOPlatformUUID", 0x08000100)
+                if key_cf:
+                    prop_cf = io_create_prop(svc, key_cf, None, 0)
+                    if prop_cf:
+                        buf = ctypes.create_string_buffer(128)
+                        if cf_get_cstr(prop_cf, buf, 128, 0x08000100):
+                            val = buf.value.decode("utf-8", errors="strict").strip()
+                            if val:
+                                return val
+            finally:
+                if prop_cf:
+                    cf_release(prop_cf)
+                if key_cf:
+                    cf_release(key_cf)
+                io_release(svc)
+    except Exception:
+        pass
+    for ioreg_bin in ("/usr/sbin/ioreg", "ioreg"):
+        try:
+            rc, out, _ = run_cmd([ioreg_bin, "-rd1", "-c", "IOPlatformExpertDevice"], timeout=5)
+            m = re.search(r'"IOPlatformUUID"\s*=\s*"([^"]+)"', out or "")
+            if rc == 0 and m:
+                return m.group(1).strip()
+        except Exception:
+            continue
+    return ""
+
+
 def _machine_key() -> bytes:
     """32-byte key bound to this Mac (IOPlatformUUID) + user; never leaves the device."""
     global _MACHINE_KEY_CACHE
-    if _MACHINE_KEY_CACHE is not None:
-        return _MACHINE_KEY_CACHE
+    with _SECRET_STORE_LOCK:
+        if _MACHINE_KEY_CACHE is not None:
+            return _MACHINE_KEY_CACHE
     import hashlib
 
-    hw = ""
-    try:
-        rc, out, _ = run_cmd(["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"], timeout=5)
-        m = re.search(r'"IOPlatformUUID"\s*=\s*"([^"]+)"', out or "")
-        if rc == 0 and m:
-            hw = m.group(1)
-    except Exception:
-        pass
+    hw = _macos_platform_uuid()
     seed = f"xmum-attendance|v1|{hw}|{os.getuid() if hasattr(os, 'getuid') else ''}|{Path.home()}"
-    _MACHINE_KEY_CACHE = hashlib.pbkdf2_hmac("sha256", seed.encode("utf-8"), b"xmum-attendance-secret-store", 120_000, 32)
-    return _MACHINE_KEY_CACHE
+    derived = hashlib.pbkdf2_hmac("sha256", seed.encode("utf-8"), b"xmum-attendance-secret-store", 120_000, 32)
+    if hw or sys.platform != "darwin":
+        with _SECRET_STORE_LOCK:
+            _MACHINE_KEY_CACHE = derived
+    return derived
 
 
 def _stream_xor(key: bytes, nonce: bytes, data: bytes) -> bytes:
@@ -332,6 +541,7 @@ def _file_secret_set(service: str, account: str, password: str, *, mark_migrated
             store["items"][f"{service}|{account}"] = _seal_secret(password)
             if mark_migrated:
                 store["migrated"] = True
+                _LEGACY_MIGRATION_DONE.add((str(_secret_store_path()), service))
             _write_secret_store(store)
         return _file_secret_get(service, account) == password
     except Exception:
@@ -347,15 +557,17 @@ def _file_secret_delete(service: str, account: Optional[str]) -> None:
             else:
                 store["items"] = {k: v for k, v in store["items"].items() if not k.startswith(f"{service}|")}
             store["migrated"] = True  # never resurrect deleted secrets from the legacy Keychain
+            _LEGACY_MIGRATION_DONE.add((str(_secret_store_path()), service))
             _write_secret_store(store)
     except Exception:
         pass
 
 
-def _file_secret_mark_migrated() -> None:
+def _file_secret_mark_migrated(service: str = KEYCHAIN_SERVICE) -> None:
     try:
         with _SECRET_STORE_LOCK:
             store = _read_secret_store()
+            _LEGACY_MIGRATION_DONE.add((str(_secret_store_path()), service))
             if not store["migrated"]:
                 store["migrated"] = True
                 _write_secret_store(store)
@@ -368,6 +580,8 @@ def clear_keychain_mem_cache() -> None:
     with _KEYCHAIN_CACHE_LOCK:
         _KEYCHAIN_MEM_CACHE.clear()
         _KEYCHAIN_ANY_CACHE.clear()
+    with _SECRET_STORE_LOCK:
+        _LEGACY_MIGRATION_DONE.clear()
 
 
 class _DataBlob(ctypes.Structure):
@@ -587,32 +801,38 @@ def _keychain_save(
     return ok
 
 
-def _legacy_keychain_read(service: str, account: str) -> Tuple[str, str]:
-    """Read a pre-1.9.30 Keychain item once. Marks migration done when the item is simply absent."""
-    acct = account
-    if not acct:
-        rc, out, _ = _default_security_run(["find-generic-password", "-s", service], None)
-        if rc == 44:
-            _file_secret_mark_migrated()
-            return "", ""
-        m = _ACCT_RE.search(out or "") if rc == 0 else None
-        if not m:
-            return "", ""
-        acct = m.group(1).strip()
-    acct = acct.upper()
-    pw = _keychain_native_load(service, acct)
-    if not pw:
-        rc, out, _ = _default_security_run(["find-generic-password", "-s", service, "-a", acct, "-w"], None)
-        if rc == 44:
-            _file_secret_mark_migrated()
-            return "", ""
-        if rc != 0:
-            return "", ""
+def _migrate_legacy_keychain_once(service: str, account: str = "") -> Dict[str, Any]:
+    """Silently migrate readable pre-1.9.30 Keychain items once; never triggers a macOS password prompt."""
+    store_key = (str(_secret_store_path()), service)
+    with _SECRET_STORE_LOCK:
+        store = _read_secret_store()
+        if store["migrated"] or store_key in _LEGACY_MIGRATION_DONE:
+            return store
+        items = dict(store["items"])
+        candidates: List[str] = []
+        for acct in _keychain_native_list_accounts(service):
+            raw_acct = str(acct or "").strip()
+            if raw_acct and raw_acct not in candidates:
+                candidates.append(raw_acct)
+        clean_req = str(account or "").strip().upper()
+        if clean_req and not any(c.upper() == clean_req for c in candidates):
+            candidates.append(clean_req)
+        for raw_acct in candidates:
+            clean_acct = raw_acct.upper()
+            item_key = f"{service}|{clean_acct}"
+            existing = items.get(item_key)
+            if existing and _open_secret(existing):
+                continue
+            pw = _keychain_native_load(service, raw_acct)
+            if pw:
+                items[item_key] = _seal_secret(pw)
+        store = {"migrated": True, "items": items}
+        _LEGACY_MIGRATION_DONE.add(store_key)
         try:
-            pw = _decode_keychain_secret(out)
+            _write_secret_store(store)
         except Exception:
-            return "", ""
-    return (acct, pw) if pw else ("", "")
+            pass
+        return store
 
 
 def _keychain_load(
@@ -638,30 +858,26 @@ def _keychain_load(
                     return hit
     file_mode = run_fn is None and _file_secrets_enabled()
     if file_mode:
+        store = _migrate_legacy_keychain_once(service, lookup_acct)
+        items = store["items"]
         if lookup_acct:
-            pw = _file_secret_get(service, lookup_acct)
+            token = items.get(f"{service}|{lookup_acct}")
+            pw = _open_secret(token) if token else None
             if pw:
                 with _KEYCHAIN_CACHE_LOCK:
                     _KEYCHAIN_MEM_CACHE[(service, lookup_acct)] = (lookup_acct, pw)
                     _KEYCHAIN_ANY_CACHE.setdefault(service, (lookup_acct, pw))
                 return lookup_acct, pw
-        else:
-            fa, fp = _file_secret_any(service)
-            if fa and fp:
-                with _KEYCHAIN_CACHE_LOCK:
-                    _KEYCHAIN_MEM_CACHE[(service, fa)] = (fa, fp)
-                    _KEYCHAIN_ANY_CACHE.setdefault(service, (fa, fp))
-                return fa, fp
-        if _read_secret_store()["migrated"]:
             return "", ""
-        # One-time migration from the legacy Keychain item (may prompt once), then never touch Keychain again.
-        legacy_u, legacy_p = _legacy_keychain_read(service, lookup_acct)
-        if legacy_u and legacy_p:
-            if _file_secret_set(service, legacy_u, legacy_p, mark_migrated=False):
-                with _KEYCHAIN_CACHE_LOCK:
-                    _KEYCHAIN_MEM_CACHE[(service, legacy_u)] = (legacy_u, legacy_p)
-                    _KEYCHAIN_ANY_CACHE.setdefault(service, (legacy_u, legacy_p))
-            return legacy_u, legacy_p
+        for k, token in items.items():
+            svc, _, acct = k.partition("|")
+            if svc == service and acct:
+                pw = _open_secret(token)
+                if pw:
+                    with _KEYCHAIN_CACHE_LOCK:
+                        _KEYCHAIN_MEM_CACHE[(service, acct)] = (acct, pw)
+                        _KEYCHAIN_ANY_CACHE.setdefault(service, (acct, pw))
+                    return acct, pw
         return "", ""
     if not lookup_acct:
         rc_meta, meta_out, _ = runner(["find-generic-password", "-s", service], None)

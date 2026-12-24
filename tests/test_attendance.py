@@ -4914,9 +4914,10 @@ console.log("IOS_PARITY_OK");
             today_iso="2026-12-16",
         )
         sem_rows = [{"arrangeDate": "2026-12-24", "courseCode": "MAT203", "startClassTime": "10:00", "endClassTime": "12:00"}]
-        with ctrl._cond:
-            ctrl._calendar_cache = cal
-            ctrl._index_semester_classes_locked(sem_rows, calendar=cal)
+        with mock.patch("xmum_attendance.desktop_bridge.get_kl_now", return_value=("2026-12-16", "10:00", 2026, 12)):
+            with ctrl._cond:
+                ctrl._calendar_cache = cal
+                ctrl._index_semester_classes_locked(sem_rows, calendar=cal)
         self.assertEqual(len(ctrl._schedule_cache["2026-12-24"]["classes"]), 1)
         self.assertEqual(ctrl._schedule_cache["2026-12-25"]["classes"], [])
 
@@ -8658,6 +8659,160 @@ const mod = require({json.dumps(str(ios_script))});
 """
             proc_r2 = subprocess.run(["node", "-e", node_r2], capture_output=True, text=True, check=False)
             self.assertEqual(proc_r2.returncode, 0, f"iOS round-2 node test failed:\n{proc_r2.stderr}\n{proc_r2.stdout}")
+
+    def test_macos_file_secret_store_zero_keychain_prompts(self):
+        import ctypes
+        import xmum_attendance.credentials as creds_mod
+
+        # 1. ACL-blocked legacy Keychain never invokes interactive `security -w`, marks migrated=True once, and never retries
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "secrets.json"
+            idx_path = Path(tmp) / "accounts.json"
+            idx_path.write_text(json.dumps({"active": "DSC2502221", "accounts": ["DSC2502221"]}), encoding="utf-8")
+            sec_cli_calls = []
+            native_list_calls = []
+            native_load_calls = []
+
+            creds_mod.clear_keychain_mem_cache()
+            try:
+                with mock.patch.object(creds_mod.sys, "platform", "darwin"), \
+                     mock.patch.dict(os.environ, {"XMUM_FILE_SECRETS": "1", "XMUM_SECRET_STORE_PATH": str(store_path)}), \
+                     mock.patch.object(creds_mod, "_default_security_run", side_effect=lambda *a, **k: (sec_cli_calls.append(a), (1, "", ""))[1]), \
+                     mock.patch.object(creds_mod, "_keychain_native_list_accounts", side_effect=lambda svc: (native_list_calls.append(svc), ["DSC2502221"])[1]), \
+                     mock.patch.object(creds_mod, "_keychain_native_load", side_effect=lambda svc, acct: (native_load_calls.append((svc, acct)), None)[1]):
+                    u, p = creds_mod.load_credentials(env={}, platform="darwin", accounts_path=idx_path, use_keychain=True)
+                    self.assertEqual((u, p), ("", ""))
+                    self.assertEqual(creds_mod.list_saved_accounts(platform="darwin", accounts_path=idx_path, use_keychain=True), [])
+                    # Simulate a new app version launch (clear RAM cache): must NOT touch Keychain again
+                    creds_mod.clear_keychain_mem_cache()
+                    self.assertEqual(creds_mod.load_credentials(env={}, platform="darwin", accounts_path=idx_path, use_keychain=True), ("", ""))
+                    self.assertEqual(creds_mod.list_saved_accounts(platform="darwin", accounts_path=idx_path, use_keychain=True), [])
+
+                self.assertEqual(sec_cli_calls, [], "file secret store must never call interactive security CLI")
+                self.assertEqual(len(native_list_calls), 1, "legacy Keychain discovery must run at most once")
+                self.assertEqual(len(native_load_calls), 1, "legacy Keychain silent read must run at most once")
+                on_disk = json.loads(store_path.read_text(encoding="utf-8"))
+                self.assertTrue(on_disk["migrated"])
+            finally:
+                creds_mod.clear_keychain_mem_cache()
+
+        # 2. Silent multi-account migration migrates all readable accounts in one pass and persists across restarts
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "secrets.json"
+            idx_path = Path(tmp) / "accounts.json"
+            idx_path.write_text(json.dumps({"active": "CST2309001", "accounts": ["CST2309001", "DSC2502221"]}), encoding="utf-8")
+            legacy_items = {"cst2309001": "PassOne#1", "DSC2502221": "PassTwo#2"}
+            native_calls = []
+
+            creds_mod.clear_keychain_mem_cache()
+            try:
+                with mock.patch.object(creds_mod.sys, "platform", "darwin"), \
+                     mock.patch.dict(os.environ, {"XMUM_FILE_SECRETS": "1", "XMUM_SECRET_STORE_PATH": str(store_path)}), \
+                     mock.patch.object(creds_mod, "_default_security_run", side_effect=AssertionError("security CLI must not be called")), \
+                     mock.patch.object(creds_mod, "_keychain_native_list_accounts", return_value=list(legacy_items.keys())), \
+                     mock.patch.object(creds_mod, "_keychain_native_load", side_effect=lambda svc, acct: (native_calls.append(acct), legacy_items.get(acct))[1]):
+                    self.assertEqual(
+                        creds_mod.load_credentials(env={}, platform="darwin", accounts_path=idx_path, use_keychain=True),
+                        ("CST2309001", "PassOne#1"),
+                    )
+                    self.assertEqual(
+                        creds_mod.list_saved_accounts(platform="darwin", accounts_path=idx_path, use_keychain=True),
+                        ["CST2309001", "DSC2502221"],
+                    )
+                    # Simulate app update / restart: Keychain must not be touched at all
+                    creds_mod.clear_keychain_mem_cache()
+                    self.assertEqual(
+                        creds_mod.switch_saved_account("DSC2502221", platform="darwin", accounts_path=idx_path, use_keychain=True),
+                        ("DSC2502221", "PassTwo#2"),
+                    )
+                    self.assertEqual(
+                        creds_mod.load_credentials(env={}, platform="darwin", accounts_path=idx_path, use_keychain=True),
+                        ("DSC2502221", "PassTwo#2"),
+                    )
+                self.assertEqual(len(native_calls), 2)
+                self.assertTrue(json.loads(store_path.read_text(encoding="utf-8"))["migrated"])
+            finally:
+                creds_mod.clear_keychain_mem_cache()
+
+        # 3. Upgrading a v1.9.30 store (migrated=False with already-sealed item) flips migrated=True without re-reading that item
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "secrets.json"
+            idx_path = Path(tmp) / "accounts.json"
+            idx_path.write_text(json.dumps({"active": "DSC2502221", "accounts": ["DSC2502221"]}), encoding="utf-8")
+            creds_mod.clear_keychain_mem_cache()
+            try:
+                with mock.patch.object(creds_mod.sys, "platform", "darwin"), \
+                     mock.patch.dict(os.environ, {"XMUM_FILE_SECRETS": "1", "XMUM_SECRET_STORE_PATH": str(store_path)}):
+                    self.assertTrue(creds_mod._file_secret_set(creds_mod.KEYCHAIN_SERVICE, "DSC2502221", "SavedIn1930!", mark_migrated=False))
+                    self.assertFalse(json.loads(store_path.read_text(encoding="utf-8"))["migrated"])
+                    creds_mod.clear_keychain_mem_cache()
+                    with mock.patch.object(creds_mod, "_keychain_native_list_accounts", return_value=["DSC2502221"]), \
+                         mock.patch.object(creds_mod, "_keychain_native_load", side_effect=AssertionError("already-migrated item must not be re-read from Keychain")):
+                        self.assertEqual(
+                            creds_mod.load_credentials(env={}, platform="darwin", accounts_path=idx_path, use_keychain=True),
+                            ("DSC2502221", "SavedIn1930!"),
+                        )
+                    self.assertTrue(json.loads(store_path.read_text(encoding="utf-8"))["migrated"])
+            finally:
+                creds_mod.clear_keychain_mem_cache()
+
+        # 4. Real macOS verification: IOKit UUID works without /usr/sbin in PATH, and native Keychain helpers never prompt
+        if sys.platform == "darwin":
+            with tempfile.TemporaryDirectory() as tmp:
+                store_path = Path(tmp) / "secrets-path.json"
+                creds_mod.clear_keychain_mem_cache()
+                old_key_cache = creds_mod._MACHINE_KEY_CACHE
+                try:
+                    with mock.patch.dict(os.environ, {"XMUM_FILE_SECRETS": "1", "XMUM_SECRET_STORE_PATH": str(store_path)}):
+                        creds_mod._MACHINE_KEY_CACHE = None
+                        self.assertTrue(creds_mod._file_secret_set(creds_mod.KEYCHAIN_SERVICE, "PATHUSER", "PathSafe#99"))
+                    with mock.patch.dict(os.environ, {"XMUM_FILE_SECRETS": "1", "XMUM_SECRET_STORE_PATH": str(store_path), "PATH": "/usr/bin:/bin"}):
+                        creds_mod._MACHINE_KEY_CACHE = None
+                        self.assertTrue(bool(creds_mod._macos_platform_uuid()))
+                        self.assertEqual(creds_mod._file_secret_get(creds_mod.KEYCHAIN_SERVICE, "PATHUSER"), "PathSafe#99")
+                finally:
+                    creds_mod._MACHINE_KEY_CACHE = old_key_cache
+                    creds_mod.clear_keychain_mem_cache()
+
+            with tempfile.TemporaryDirectory() as tmp:
+                kc_path = Path(tmp) / "isolated.keychain-db"
+                svc_name = f"com.xmum.attendance.test.{os.getpid()}"
+                subprocess.run(["security", "create-keychain", "-p", "testpass123", str(kc_path)], check=True, capture_output=True)
+                subprocess.run(["security", "unlock-keychain", "-p", "testpass123", str(kc_path)], check=True, capture_output=True)
+                subprocess.run(
+                    ["security", "add-generic-password", "-a", "BLOCKED", "-s", svc_name, "-w", "secret-blocked", "-T", "/usr/bin/true", str(kc_path)],
+                    check=True,
+                    capture_output=True,
+                )
+                subprocess.run(
+                    ["security", "add-generic-password", "-a", "ALLOWED", "-s", svc_name, "-w", "secret-allowed", "-A", str(kc_path)],
+                    check=True,
+                    capture_output=True,
+                )
+                cf = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+                sec = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/Security.framework/Security")
+                sec_open = sec.SecKeychainOpen
+                sec_open.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
+                sec_open.restype = ctypes.c_int32
+                cf_arr = cf.CFArrayCreate
+                cf_arr.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_long, ctypes.c_void_p]
+                cf_arr.restype = ctypes.c_void_p
+                cf_release = cf.CFRelease
+                cf_release.argtypes = [ctypes.c_void_p]
+                kc_ref = ctypes.c_void_p(0)
+                self.assertEqual(sec_open(str(kc_path).encode("utf-8"), ctypes.byref(kc_ref)), 0)
+                arr_vals = (ctypes.c_void_p * 1)(kc_ref)
+                search_list = cf_arr(None, arr_vals, 1, ctypes.byref(ctypes.c_void_p.in_dll(cf, "kCFTypeArrayCallBacks")))
+                try:
+                    self.assertEqual(set(creds_mod._keychain_native_list_accounts(svc_name, _search_list=search_list)), {"BLOCKED", "ALLOWED"})
+                    self.assertIsNone(creds_mod._keychain_native_load(svc_name, "BLOCKED", _search_list=search_list))
+                    self.assertEqual(creds_mod._keychain_native_load(svc_name, "ALLOWED", _search_list=search_list), "secret-allowed")
+                    subprocess.run(["security", "lock-keychain", str(kc_path)], check=True, capture_output=True)
+                    self.assertEqual(set(creds_mod._keychain_native_list_accounts(svc_name, _search_list=search_list)), {"BLOCKED", "ALLOWED"})
+                    self.assertIsNone(creds_mod._keychain_native_load(svc_name, "ALLOWED", _search_list=search_list))
+                finally:
+                    cf_release(search_list)
+                    cf_release(kc_ref)
 
 
 if __name__ == "__main__":
