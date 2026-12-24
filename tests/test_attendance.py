@@ -527,16 +527,16 @@ class TestAttendance(unittest.TestCase):
             pp = Path(tmp) / "prefs.json"
             self.assertEqual(
                 load_prefs(prefs_path=pp, platform="darwin"),
-                {"refresh_wifi": True, "watch_enabled": True, "sync_room_ap": True, "auto_checkin_ap": False, "auto_update": True},
+                {"refresh_wifi": True, "watch_enabled": True, "sync_room_ap": True, "auto_checkin_ap": False, "auto_update": True, "class_reminders": True},
             )
             save_prefs(
-                {"refresh_wifi": False, "watch_enabled": False, "sync_room_ap": False, "auto_checkin_ap": True, "auto_update": False},
+                {"refresh_wifi": False, "watch_enabled": False, "sync_room_ap": False, "auto_checkin_ap": True, "auto_update": False, "class_reminders": False},
                 prefs_path=pp,
                 platform="darwin",
             )
             self.assertEqual(
                 load_prefs(prefs_path=pp, platform="darwin"),
-                {"refresh_wifi": False, "watch_enabled": False, "sync_room_ap": False, "auto_checkin_ap": True, "auto_update": False},
+                {"refresh_wifi": False, "watch_enabled": False, "sync_room_ap": False, "auto_checkin_ap": True, "auto_update": False, "class_reminders": False},
             )
 
         # Notifier commands
@@ -9263,6 +9263,542 @@ const mod = require({json.dumps(str(ios_script))});
                 self.assertEqual(commits_4, [], "must not instant-restart while user is viewing Stats")
             finally:
                 ctrl4.shutdown()
+
+    def test_course_detail_sessions_and_whatif_simulator(self):
+        from xmum_attendance.client import (
+            build_course_sessions,
+            compute_attendance_summary,
+            simulate_course_attendance,
+        )
+        from xmum_attendance.desktop_bridge import DesktopController
+
+        records = [
+            {
+                "courseId": "c1",
+                "courseCode": "AIT103",
+                "courseName": "Intro AI",
+                "attendedCount": 4,
+                "absentCount": 1,
+                "attendedLearningTime": 8.0,
+                "absenceHours": 2.0,
+                "actualLearningTime": 10.0,
+                "attendanceRatePercent": 80,
+                "noPhysicalClass": False,
+            },
+        ]
+        sem_classes = [
+            {
+                "courseId": "c1",
+                "courseCode": "AIT103",
+                "courseName": "Intro AI",
+                "roomName": "A1#110",
+                "arrangeDate": "2026-12-07",
+                "startClassTime": "10:00",
+                "endClassTime": "12:00",
+                "settingId": "s1",
+                "attendanceStatus": "1",
+                "studentCourseSign": "2",
+            },
+            {
+                "courseId": "c1",
+                "courseCode": "AIT103",
+                "courseName": "Intro AI",
+                "roomName": "A1#110",
+                "arrangeDate": "2026-12-10",
+                "startClassTime": "10:00",
+                "endClassTime": "12:00",
+                "settingId": "s2",
+                "attendanceStatus": "0",
+                "studentCourseSign": "2",
+            },
+            {
+                "courseId": "c1",
+                "courseCode": "AIT103",
+                "courseName": "Intro AI",
+                "roomName": "A1#110",
+                "arrangeDate": "2026-12-21",
+                "startClassTime": "10:00",
+                "endClassTime": "11:00",
+                "studentCourseSign": "0",
+            },
+            {
+                "courseId": "c1",
+                "courseCode": "AIT103",
+                "courseName": "Intro AI",
+                "roomName": "A1#110",
+                "arrangeDate": "2026-12-23",
+                "startClassTime": "14:00",
+                "endClassTime": "16:00",
+                "studentCourseSign": "0",
+            },
+            {
+                "courseId": "c1",
+                "courseCode": "AIT103",
+                "courseName": "Intro AI",
+                "roomName": "A1#110",
+                "arrangeDate": "2026-12-28",
+                "startClassTime": "10:00",
+                "endClassTime": "12:00",
+                "studentCourseSign": "0",
+            },
+        ]
+        summary = compute_attendance_summary(
+            records,
+            sem_classes,
+            semester_id="2026/09",
+            today_iso="2026-12-16",
+            now_hhmm="15:00",
+        )
+        self.assertEqual(len(summary["courses"]), 1)
+        course = summary["courses"][0]
+        # Total projected = 10h conducted + 5h upcoming = 15h; max absent = 3.0h; current absent = 2.0h -> 1.0h buffer
+        self.assertEqual(course["projectedTotalHours"], 15.0)
+        self.assertEqual(course["safeSkipHours"], 1.0)
+        sessions = course["sessions"]
+        self.assertEqual(len(sessions), 5)
+        self.assertEqual([s["dateIso"] for s in sessions], sorted(s["dateIso"] for s in sessions))
+        self.assertEqual(sum(1 for s in sessions if s["upcoming"]), 3)
+        self.assertEqual(sum(1 for s in sessions if not s["upcoming"]), 2)
+        self.assertEqual(sessions[0]["badge"], "Signed In")
+        self.assertEqual(sessions[1]["badge"], "Absent")
+        self.assertEqual(sessions[2]["hours"], 1.0)
+        self.assertEqual(sessions[3]["hours"], 2.0)
+
+        # What-If Skip Simulator math: 0h -> 86.7% (safe, 1.0h buffer); 1h -> 80.0% (warn, 0h buffer); 2h -> 73.3% (danger, -1.0h)
+        sim0 = simulate_course_attendance(course, 0.0)
+        self.assertEqual(sim0["simulatedRatePercent"], 86.7)
+        self.assertEqual(sim0["remainingBufferHours"], 1.0)
+        self.assertTrue(sim0["meetsThreshold"])
+        self.assertEqual(sim0["tone"], "success")
+
+        sim1 = simulate_course_attendance(course, 1.0)
+        self.assertEqual(sim1["simulatedRatePercent"], 80.0)
+        self.assertEqual(sim1["remainingBufferHours"], 0.0)
+        self.assertTrue(sim1["meetsThreshold"])
+        self.assertEqual(sim1["tone"], "warn")
+
+        sim2 = simulate_course_attendance(course, 2.0)
+        self.assertEqual(sim2["simulatedRatePercent"], 73.3)
+        self.assertEqual(sim2["remainingBufferHours"], -1.0)
+        self.assertFalse(sim2["meetsThreshold"])
+        self.assertEqual(sim2["tone"], "danger")
+
+        # Direct build_course_sessions filters by courseId/courseCode
+        direct_s = build_course_sessions(sem_classes, course_code="AIT103", today_iso="2026-12-16", now_hhmm="15:00")
+        self.assertEqual(len(direct_s), 5)
+
+        # DesktopController attaches sessions from cached schedule map even when cached stats omitted sessions
+        args = argparse.Namespace(reset=False, no_ap_sync=True, no_wifi_refresh=True, no_wifi_switch=True, status=True, code="", ap_hud=False)
+        ctrl = DesktopController(
+            args,
+            load_creds_fn=lambda: ("CST2309001", "pw"),
+            list_accounts_fn=lambda: ["CST2309001"],
+            load_prefs_fn=lambda: {"refresh_wifi": True, "auto_checkin_ap": False},
+            save_prefs_fn=lambda _p: None,
+            enable_background_threads=False,
+        )
+        ctrl._schedule_cache["2026-12-21"] = {"date_iso": "2026-12-21", "classes": [sem_classes[2]], "offline": True}
+        stripped = dict(course)
+        stripped.pop("sessions", None)
+        with ctrl._cond:
+            enriched = ctrl._attach_course_sessions_locked([stripped])
+        self.assertEqual(len(enriched[0]["sessions"]), 1)
+        self.assertEqual(enriched[0]["sessions"][0]["dateIso"], "2026-12-21")
+
+    def test_weekly_timetable_grid_and_desktop_week_actions(self):
+        from xmum_attendance.client import build_week_schedule, parse_academic_calendar
+        from xmum_attendance.desktop_bridge import DesktopController
+
+        cal = parse_academic_calendar(
+            [
+                {
+                    "week": 12,
+                    "isCurrentWeek": "1",
+                    "yearMonth": "2026-12",
+                    "monday": "14",
+                    "tuesday": "15",
+                    "wednesday": "16",
+                    "thursday": "17",
+                    "friday": "18",
+                    "thursFestivalName": "XMUM Day",
+                }
+            ],
+            semester_id="2026/09",
+            today_iso="2026-12-16",
+        )
+        sched_map = {
+            "2026-12-14": [
+                {"arrangeDate": "2026-12-14", "courseCode": "MAT203", "courseName": "Stats", "roomName": "A2#101", "startClassTime": "10:00", "endClassTime": "12:00", "settingId": "s1", "attendanceStatus": "1", "studentCourseSign": "2"},
+            ],
+            "2026-12-16": [
+                {"arrangeDate": "2026-12-16", "courseCode": "AIT103", "courseName": "Intro AI", "roomName": "A1#110", "startClassTime": "14:00", "endClassTime": "16:00", "settingId": "s_open", "attendanceStatus": "0", "studentCourseSign": "1"},
+            ],
+        }
+        wk = build_week_schedule(
+            sched_map,
+            week_offset=0,
+            today_iso="2026-12-16",
+            now_hhmm="14:10",
+            calendar=cal,
+        )
+        self.assertEqual(wk["weekOffset"], 0)
+        self.assertTrue(wk["isCurrentWeek"])
+        self.assertFalse(wk["hasWeekendClasses"])
+        self.assertEqual(wk["rangeLabel"], "Dec 14 – 18")
+        self.assertEqual(wk["weekLabel"], "W12")
+        self.assertEqual(wk["totalClasses"], 2)
+        self.assertEqual(len(wk["days"]), 7)
+        wed = wk["days"][2]
+        self.assertTrue(wed["isToday"])
+        self.assertEqual(wed["dayOffset"], 0)
+        self.assertTrue(wed["classes"][0]["canCheckin"])
+        self.assertEqual(wk["days"][3]["holiday"], "XMUM Day")
+
+        # Weekend class enables 7-day range and hasWeekendClasses=True
+        sched_weekend = dict(sched_map)
+        sched_weekend["2026-12-19"] = [
+            {"arrangeDate": "2026-12-19", "courseCode": "LAB101", "courseName": "Lab", "roomName": "B1#201", "startClassTime": "09:00", "endClassTime": "11:00", "studentCourseSign": "0"},
+        ]
+        wk_end = build_week_schedule(sched_weekend, week_offset=0, today_iso="2026-12-16", now_hhmm="14:10", calendar=cal)
+        self.assertTrue(wk_end["hasWeekendClasses"])
+        self.assertEqual(wk_end["rangeLabel"], "Dec 14 – 20")
+
+        # DesktopController load_week / step_week / step_day delegation
+        fetch_calls = []
+        args = argparse.Namespace(reset=False, no_ap_sync=True, no_wifi_refresh=True, no_wifi_switch=True, status=True, code="", ap_hud=False)
+        ctrl = DesktopController(
+            args,
+            fetch_stats_fn=lambda u, p, **_kw: (
+                fetch_calls.append(u),
+                {
+                    "semesterId": "2026/09",
+                    "thresholdPercent": 80,
+                    "overallRatePercent": 90,
+                    "atRiskCount": 0,
+                    "courses": [],
+                    "semesterClasses": [sched_map["2026-12-14"][0], sched_map["2026-12-16"][0]],
+                },
+            )[1],
+            load_creds_fn=lambda: ("CST2309001", "pw"),
+            list_accounts_fn=lambda: ["CST2309001"],
+            load_prefs_fn=lambda: {"refresh_wifi": True, "auto_checkin_ap": False},
+            save_prefs_fn=lambda _p: None,
+            enable_background_threads=False,
+        )
+        ctrl._calendar_cache = cal
+        ctrl._schedule_cache["2026-12-14"] = {"date_iso": "2026-12-14", "classes": sched_map["2026-12-14"]}
+        ctrl._schedule_cache["2026-12-16"] = {"date_iso": "2026-12-16", "classes": sched_map["2026-12-16"]}
+
+        with mock.patch("xmum_attendance.desktop_bridge.get_kl_now", return_value=("2026-12-16", "14:10", 2026, 12)):
+            with mock.patch("xmum_attendance.client.get_kl_now", return_value=("2026-12-16", "14:10", 2026, 12)):
+                # Instant cached week load (0 network calls)
+                self.assertTrue(ctrl.handle_action({"action": "load_week", "weekOffset": 0})["ok"])
+                v0 = ctrl.get_state()["view"]
+                self.assertEqual(v0["screen"], "week")
+                self.assertEqual(v0["activeDay"], "week")
+                self.assertEqual(v0["weekOffset"], 0)
+                self.assertEqual(len(fetch_calls), 0)
+
+                # step_week moves forward 1 week
+                self.assertTrue(ctrl.handle_action({"action": "step_week", "delta": 1})["ok"])
+                self.assertEqual(ctrl.get_state()["view"]["weekOffset"], 1)
+
+                # step_day delegates to week stepping while on week screen
+                self.assertTrue(ctrl.handle_action({"action": "step_day", "delta": -1})["ok"])
+                self.assertEqual(ctrl.get_state()["view"]["weekOffset"], 0)
+
+                # forceRefresh triggers fetch_stats_fn and updates week view
+                self.assertTrue(ctrl.handle_action({"action": "load_week", "weekOffset": 0, "forceRefresh": True})["ok"])
+                deadline = time.time() + 3.0
+                while time.time() < deadline and (ctrl.get_state()["view"].get("loading") or len(fetch_calls) < 1):
+                    time.sleep(0.02)
+                self.assertEqual(len(fetch_calls), 1)
+                self.assertFalse(ctrl.get_state()["view"]["loading"])
+
+    def test_preclass_reminders_and_richer_tray_details(self):
+        from xmum_attendance.desktop_bridge import DesktopController
+        from xmum_attendance.notifier import AttendanceWatcher, select_reminder_classes
+
+        classes = [
+            # Starts in 8 min -> SHOULD remind
+            {"courseId": "c1", "courseCode": "AIT103", "courseName": "Intro AI", "roomName": "A1#110", "arrangeDate": "2026-12-16", "startClassTime": "10:08", "endClassTime": "12:00", "settingId": "", "attendanceStatus": "", "studentCourseSign": "0"},
+            # Starts in 25 min -> too early
+            {"courseId": "c2", "courseCode": "MAT203", "courseName": "Stats", "roomName": "A2#205", "arrangeDate": "2026-12-16", "startClassTime": "10:25", "endClassTime": "12:00", "settingId": "", "attendanceStatus": "", "studentCourseSign": "0"},
+            # Starts in 5 min BUT already open -> skip reminder (open alert handles it)
+            {"courseId": "c3", "courseCode": "CSC101", "courseName": "Algo", "roomName": "A3#101", "arrangeDate": "2026-12-16", "startClassTime": "10:05", "endClassTime": "12:00", "settingId": "open1", "attendanceStatus": "0", "studentCourseSign": "1"},
+        ]
+        due = select_reminder_classes(classes, "10:00", today_iso="2026-12-16", lead_minutes=10)
+        self.assertEqual(len(due), 1)
+        self.assertEqual(due[0][0]["courseCode"], "AIT103")
+        self.assertEqual(due[0][1], 8)
+
+        # AttendanceWatcher fires on_upcoming_class once and deduplicates across polls
+        upcoming_hits = []
+        w = AttendanceWatcher(
+            "CST2309001",
+            "pw",
+            on_upcoming_class=lambda cls, mins: upcoming_hits.append((cls["courseCode"], mins)),
+            notify_fn=lambda _t, _m: True,
+            check_fn=lambda *a, **kw: {"status": "status_only", "date_iso": "2026-12-16", "semester_id": "2026/09", "classes": classes, "session": {"tok": 1}},
+            now_fn=lambda: ("2026-12-16", "10:00", 2026, 12),
+        )
+        w.poll_once()
+        w.poll_once()
+        self.assertEqual(upcoming_hits, [("AIT103", 8)])
+
+        # DesktopController reminder includes low-skip risk note, deduplicates, respects class_reminders pref,
+        # and emits rich tray details (nextClass + statsSummary)
+        notifs = []
+        tray_updates = []
+        saved_prefs = {}
+        args = argparse.Namespace(reset=False, no_ap_sync=True, no_wifi_refresh=True, no_wifi_switch=True, status=True, code="", ap_hud=False)
+        ctrl = DesktopController(
+            args,
+            on_tray_details=lambda d: tray_updates.append(dict(d)),
+            notify_fn=lambda title, body: notifs.append((title, body)),
+            load_creds_fn=lambda: ("CST2309001", "pw"),
+            list_accounts_fn=lambda: ["CST2309001"],
+            load_prefs_fn=lambda: {"refresh_wifi": True, "auto_checkin_ap": False, "class_reminders": True},
+            save_prefs_fn=lambda p: saved_prefs.update(p),
+            enable_background_threads=False,
+        )
+        ctrl._stats_cache = {
+            "semesterId": "2026/09",
+            "thresholdPercent": 80,
+            "overallRatePercent": 86,
+            "atRiskCount": 1,
+            "courses": [
+                {"courseId": "c1", "courseCode": "AIT103", "skipTone": "danger", "skipLabel": "0 skips left"},
+            ],
+        }
+        ctrl._schedule_cache["2026-12-16"] = {"date_iso": "2026-12-16", "classes": classes[:2]}
+
+        with mock.patch("xmum_attendance.desktop_bridge.get_kl_now", return_value=("2026-12-16", "10:00", 2026, 12)):
+            self.assertTrue(ctrl._handle_upcoming_class(classes[0], 8))
+            # Deduplicated on repeat
+            self.assertFalse(ctrl._handle_upcoming_class(classes[0], 7))
+            self.assertEqual(len(notifs), 1)
+            self.assertEqual(notifs[0][0], "Class in 8 min")
+            self.assertIn("AIT103", notifs[0][1])
+            self.assertIn("0 skips left", notifs[0][1])
+
+            # Disabling class_reminders blocks notifications
+            self.assertTrue(ctrl.handle_action({"action": "set_pref", "key": "class_reminders", "value": False})["ok"])
+            self.assertFalse(saved_prefs["class_reminders"])
+            self.assertFalse(ctrl.get_state()["prefs"]["class_reminders"])
+            self.assertFalse(ctrl._handle_upcoming_class(classes[1], 10))
+            self.assertEqual(len(notifs), 1)
+
+            # Richer tray details include next class countdown + stats summary
+            ctrl._set_tray("No open attendance", "calendar")
+            self.assertTrue(tray_updates)
+            last_td = tray_updates[-1]
+            self.assertIn("AIT103", last_td["nextClass"])
+            self.assertIn("in 8m", last_td["nextClass"])
+            self.assertIn("86% avg", last_td["statsSummary"])
+            self.assertIn("1 at risk", last_td["statsSummary"])
+
+    def test_room_ap_visibility_fast_fail_and_scoped_wifi_reauth(self):
+        from xmum_attendance import app as app_mod
+        from xmum_attendance.wifi import scan_room_ap_visibility
+
+        # 1. scan_room_ap_visibility distinguishes visible, not_visible, and redacted/unknown
+        self.assertEqual(
+            scan_room_ap_visibility(
+                ["aa:bb:cc:dd:ee:01"],
+                visible_aps=[{"ssid": "Student-5G", "bssid": "aa:bb:cc:dd:ee:01", "rssi": -55}],
+            ),
+            "visible",
+        )
+        self.assertEqual(
+            scan_room_ap_visibility(
+                ["aa:bb:cc:dd:ee:01"],
+                visible_aps=[{"ssid": "Student-5G", "bssid": "99:88:77:66:55:44", "rssi": -52}],
+            ),
+            "not_visible",
+        )
+        # Empty / redacted BSSID scan must return "unknown" so it never falsely blocks
+        self.assertEqual(
+            scan_room_ap_visibility(
+                ["aa:bb:cc:dd:ee:01"],
+                visible_aps=[{"ssid": "Student-5G", "bssid": "", "rssi": -55}],
+            ),
+            "unknown",
+        )
+        self.assertEqual(
+            scan_room_ap_visibility(["aa:bb:cc:dd:ee:01"], visible_aps=[]),
+            "unknown",
+        )
+
+        open_cls = {
+            "courseCode": "AIT103",
+            "courseName": "Intro AI",
+            "roomName": "A1#110",
+            "settingId": "sid_110",
+            "attendanceStatus": "0",
+            "studentCourseSign": "1",
+        }
+
+        # 2. Fast-fail when optimistic check-in fails and A1#110 AP is not visible in Wi-Fi scan (dorm):
+        #    0 force_refresh Wi-Fi power cycles, 0 forget_and_reauth calls!
+        wifi_calls_2 = []
+
+        def fake_wifi_2(**kw):
+            wifi_calls_2.append(dict(kw))
+            return {"ssid": "Student-5G", "on_campus": True, "already_on_campus": True, "switched": False, "refreshed": False}
+
+        def fake_checkin_2(**kw):
+            if kw.get("status_only"):
+                return {"status": "status_only", "classes": [open_cls], "session": {"s": 1}, "semester_id": "2026/09"}
+            return {"status": "failed", "message": "Not in classroom range", "classes": [open_cls], "session": {"s": 1}, "semester_id": "2026/09"}
+
+        with (
+            mock.patch.object(app_mod, "ensure_campus_wifi", side_effect=fake_wifi_2),
+            mock.patch.object(app_mod, "run_attendance_checkin", side_effect=fake_checkin_2),
+            mock.patch.object(app_mod, "check_room_ap_match", return_value={"status": "different_ap", "bssid": "99:88:77:66:55:44", "known_bssids": ["aa:bb:cc:dd:ee:01"]}),
+            mock.patch.object(app_mod, "get_known_room_bssids", return_value=["aa:bb:cc:dd:ee:01"]),
+            mock.patch.object(app_mod, "scan_room_ap_visibility", return_value="not_visible"),
+            mock.patch.object(app_mod, "load_last_wifi_user", return_value="CST2309001"),
+            mock.patch.object(app_mod, "save_last_wifi_user"),
+        ):
+            out2, _ = app_mod._run_checkin_with_ap_refresh(
+                "CST2309001",
+                "pw",
+                no_wifi_switch=False,
+                do_refresh=True,
+                max_refresh_attempts=3,
+                retry_pause_sec=0.0,
+                sleep_fn=lambda _s: None,
+            )
+        self.assertEqual(out2["status"], "failed")
+        self.assertIn("not in Wi-Fi range", out2["message"])
+        self.assertEqual([c for c in wifi_calls_2 if c.get("force_refresh")], [], "must skip all Wi-Fi power-cycles when room AP not visible")
+        self.assertEqual([c for c in wifi_calls_2 if c.get("forget_and_reauth")], [], "must not forget/reauth Wi-Fi when room AP is not visible")
+
+        # 2b. Fast-fail ALSO works after optimistic check-in rejection when known room AP is not visible
+        wifi_calls_2b = []
+
+        def fake_wifi_2b(**kw):
+            wifi_calls_2b.append(dict(kw))
+            return {"ssid": "Student-5G", "on_campus": True, "already_on_campus": True, "switched": False, "refreshed": False}
+
+        with (
+            mock.patch.object(app_mod, "ensure_campus_wifi", side_effect=fake_wifi_2b),
+            mock.patch.object(app_mod, "run_attendance_checkin", side_effect=fake_checkin_2),
+            mock.patch.object(app_mod, "should_skip_wifi_refresh", return_value=(True, "optimistic")),
+            mock.patch.object(app_mod, "check_room_ap_match", return_value={"status": "different_ap", "bssid": "99:88:77:66:55:44", "known_bssids": ["aa:bb:cc:dd:ee:01"]}),
+            mock.patch.object(app_mod, "get_known_room_bssids", return_value=["aa:bb:cc:dd:ee:01"]),
+            mock.patch.object(app_mod, "scan_room_ap_visibility", return_value="not_visible"),
+            mock.patch.object(app_mod, "load_last_wifi_user", return_value="CST2309001"),
+            mock.patch.object(app_mod, "save_last_wifi_user"),
+        ):
+            out2b, _ = app_mod._run_checkin_with_ap_refresh(
+                "CST2309001",
+                "pw",
+                no_wifi_switch=False,
+                do_refresh=True,
+                max_refresh_attempts=3,
+                retry_pause_sec=0.0,
+                sleep_fn=lambda _s: None,
+            )
+        self.assertEqual(out2b["status"], "failed")
+        self.assertIn("not in Wi-Fi range", out2b["message"])
+        self.assertEqual([c for c in wifi_calls_2b if c.get("force_refresh")], [])
+
+        # 3. Scoped forget_and_reauth: when BSSID is redacted (unknown_bssid) and same student gets a generic rejection,
+        #    do NOT blindly forget & re-sign into campus Wi-Fi (both do_refresh=False and do_refresh=True)
+        for refresh_flag in (False, True):
+            wifi_calls_3 = []
+
+            def fake_wifi_3(**kw):
+                wifi_calls_3.append(dict(kw))
+                return {"ssid": "Student-5G", "on_campus": True, "already_on_campus": True, "switched": False, "refreshed": False}
+
+            with (
+                mock.patch.object(app_mod, "ensure_campus_wifi", side_effect=fake_wifi_3),
+                mock.patch.object(app_mod, "run_attendance_checkin", side_effect=fake_checkin_2),
+                mock.patch.object(app_mod, "check_room_ap_match", return_value={"status": "unknown_bssid", "bssid": "", "known_bssids": []}),
+                mock.patch.object(app_mod, "get_known_room_bssids", return_value=[]),
+                mock.patch.object(app_mod, "scan_room_ap_visibility", return_value="unknown"),
+                mock.patch.object(app_mod, "load_last_wifi_user", return_value="CST2309001"),
+                mock.patch.object(app_mod, "save_last_wifi_user"),
+            ):
+                out3, _ = app_mod._run_checkin_with_ap_refresh(
+                    "CST2309001",
+                    "pw",
+                    no_wifi_switch=False,
+                    do_refresh=refresh_flag,
+                    max_refresh_attempts=1,
+                    retry_pause_sec=0.0,
+                    sleep_fn=lambda _s: None,
+                )
+            self.assertEqual(out3["status"], "failed")
+            self.assertEqual(
+                [c for c in wifi_calls_3 if c.get("forget_and_reauth")],
+                [],
+                f"must not blindly forget Wi-Fi on redacted generic failure (do_refresh={refresh_flag})",
+            )
+
+        # 4. Scoped forget_and_reauth STILL triggers immediately on explicit account-mismatch error
+        wifi_calls_4 = []
+
+        def fake_wifi_4(**kw):
+            wifi_calls_4.append(dict(kw))
+            return {
+                "ssid": "Student-5G",
+                "on_campus": True,
+                "already_on_campus": not kw.get("forget_and_reauth"),
+                "provisioned": bool(kw.get("forget_and_reauth")),
+                "switched": bool(kw.get("forget_and_reauth")),
+                "refreshed": bool(kw.get("force_refresh")),
+            }
+
+        def fake_checkin_mismatch(**kw):
+            if kw.get("status_only"):
+                return {"status": "status_only", "classes": [open_cls], "session": {"s": 1}, "semester_id": "2026/09"}
+            if not any(c.get("forget_and_reauth") for c in wifi_calls_4):
+                return {"status": "failed", "message": "Wi-Fi belongs to another student account", "classes": [open_cls], "session": {"s": 1}, "semester_id": "2026/09"}
+            return {"status": "signed_in", "course": open_cls, "classes": [open_cls], "session": {"s": 1}, "semester_id": "2026/09"}
+
+        with (
+            mock.patch.object(app_mod, "ensure_campus_wifi", side_effect=fake_wifi_4),
+            mock.patch.object(app_mod, "run_attendance_checkin", side_effect=fake_checkin_mismatch),
+            mock.patch.object(app_mod, "check_room_ap_match", return_value={"status": "unknown_bssid", "bssid": "", "known_bssids": []}),
+            mock.patch.object(app_mod, "get_known_room_bssids", return_value=[]),
+            mock.patch.object(app_mod, "scan_room_ap_visibility", return_value="unknown"),
+            mock.patch.object(app_mod, "load_last_wifi_user", return_value="CST2309001"),
+            mock.patch.object(app_mod, "save_last_wifi_user"),
+        ):
+            out4, _ = app_mod._run_checkin_with_ap_refresh(
+                "CST2309001",
+                "pw",
+                no_wifi_switch=False,
+                do_refresh=False,
+                max_refresh_attempts=1,
+                retry_pause_sec=0.0,
+                sleep_fn=lambda _s: None,
+            )
+        self.assertEqual(out4["status"], "signed_in")
+        self.assertEqual(len([c for c in wifi_calls_4 if c.get("forget_and_reauth")]), 1)
+
+    def test_desktop_html_v2_features_present(self):
+        root = Path(__file__).resolve().parent.parent
+        html_src = (root / "xmum_attendance" / "ui_assets" / "desktop.html").read_text(encoding="utf-8")
+        for token in (
+            'data-day="week"',
+            'data-day="stats"',
+            'id="reminders-switch"',
+            "week-grid",
+            "whatif-simulator",
+            "btn-sim-minus",
+            "btn-sim-plus",
+            "computeSimResult",
+            "renderCourseDetail",
+            "load_week",
+            "step_week",
+            "class_reminders",
+        ):
+            self.assertIn(token, html_src)
 
 
 if __name__ == "__main__":

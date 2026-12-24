@@ -71,11 +71,13 @@ from .wifi import (
     ensure_campus_wifi,
     load_last_wifi_user,
     save_last_wifi_user,
+    scan_room_ap_visibility,
     should_skip_wifi_refresh,
 )
 
 _REAL_ENSURE_CAMPUS_WIFI = ensure_campus_wifi
 _REAL_SHOULD_SKIP_WIFI_REFRESH = should_skip_wifi_refresh
+_REAL_SCAN_ROOM_AP_VISIBILITY = scan_room_ap_visibility
 _REAL_RUN_ATTENDANCE_CHECKIN = run_attendance_checkin
 _REAL_CHECK_ROOM_AP_MATCH = check_room_ap_match
 _REAL_GET_KNOWN_ROOM_BSSIDS = get_known_room_bssids
@@ -662,7 +664,7 @@ def _run_checkin_with_ap_refresh(
                     ap_status_nr = str(_check_room_ap_tracked(open_rooms_nr[0], sync_enabled=sync_on).get("status") or "")
                 except Exception:
                     ap_status_nr = ""
-            if is_mismatch or diff_wifi_user or ap_status_nr != "different_ap":
+            if is_mismatch or diff_wifi_user or (ap_status_nr == "matched" and prev_wifi_user != clean_user):
                 re_out, re_wifi = _attempt_forget_and_reauth(
                     f"Wi-Fi may be signed in as another student — forgetting Wi-Fi & signing in as {clean_user}..."
                 )
@@ -767,6 +769,30 @@ def _run_checkin_with_ap_refresh(
                     hint_bssid = str((room_ap_hints.get(rname) or {}).get("bssid") or "").strip().lower()
                     if hint_bssid:
                         rejected_bssids.add(hint_bssid)
+
+                # Visibility fast-fail: if known classroom APs aren't even in Wi-Fi range (e.g. in dorm),
+                # skip all 3 Wi-Fi power-cycles and return immediately.
+                open_rooms_vis = _open_room_names(known_classes, target_setting_id=target_setting_id)
+                active_vis_room = open_rooms_vis[0] if open_rooms_vis else ""
+                if active_vis_room and (
+                    scan_room_ap_visibility is not _REAL_SCAN_ROOM_AP_VISIBILITY
+                    or ensure_campus_wifi is _REAL_ENSURE_CAMPUS_WIFI
+                ):
+                    vis_targets = _resolve_target_room_bssids(
+                        active_vis_room,
+                        sync_on=sync_on,
+                        ap_hint=room_ap_hints.get(active_vis_room),
+                        excluded=rejected_bssids,
+                    )
+                    if vis_targets and scan_room_ap_visibility(vis_targets) == "not_visible":
+                        if on_detail:
+                            on_detail(f"{active_vis_room} AP not in Wi-Fi range — skipped Wi-Fi refresh")
+                        base_msg = fail_msg_pre or f"Not near {active_vis_room} classroom Wi-Fi AP."
+                        return dict(
+                            outcome,
+                            message=f"{base_msg} ({active_vis_room} classroom AP not in Wi-Fi range — try again inside {active_vis_room}.)",
+                        ), wifi
+
                 if on_detail:
                     on_detail("Cached AP rejected — refreshing campus Wi-Fi...")
         except AuthError:
@@ -835,6 +861,49 @@ def _run_checkin_with_ap_refresh(
             if (do_refresh and active_room)
             else []
         )
+
+        # Visibility fast-fail before power-cycling Wi-Fi on pass 1 (when optimistic path was skipped,
+        # e.g. already detected different_ap from dorm/another building): try 1 quick check-in in case
+        # the room got a new unmapped AP, then fail fast without cycling Wi-Fi 3 times.
+        if (
+            refresh_idx == 1
+            and do_refresh
+            and target_bssids
+            and wifi.get("on_campus")
+            and (
+                scan_room_ap_visibility is not _REAL_SCAN_ROOM_AP_VISIBILITY
+                or ensure_campus_wifi is _REAL_ENSURE_CAMPUS_WIFI
+            )
+            and scan_room_ap_visibility(target_bssids) == "not_visible"
+        ):
+            if on_detail:
+                on_detail(f"{active_room} AP not in Wi-Fi range — skipped Wi-Fi refresh")
+            if on_status:
+                on_status(f"Signing in as {username}...")
+            quick_out = _checkin_with_retry(
+                attempts=1,
+                on_retry=on_retry,
+                username=username,
+                password=password,
+                code=code,
+                status_only=False,
+                date_iso=date_iso,
+                session=cur_session,
+                semester_id=cur_sem,
+                prefetched=prefetched_now,
+                **verify_kw,
+                **target_kw,
+            )
+            if quick_out["status"] in ("signed_in", "already_signed_in"):
+                _record_last_wifi_user(clean_user)
+                return quick_out, wifi
+            if quick_out["status"] != "failed" or _is_pin_error(str(quick_out.get("message") or "")):
+                return quick_out, wifi
+            base_q = str(quick_out.get("message") or "") or f"Not near {active_room} classroom Wi-Fi AP."
+            return dict(
+                quick_out,
+                message=f"{base_q} ({active_room} classroom AP not in Wi-Fi range — try again inside {active_room}.)",
+            ), wifi
 
         # Do not spam 802.1X retries when first-time enterprise authentication was already rejected
         if not (refresh_idx == 1 and wifi.get("auth_failed") and not wifi.get("on_campus")):
@@ -1004,14 +1073,15 @@ def _run_checkin_with_ap_refresh(
             except Exception:
                 ap_res_final = {}
 
-        # Final wrong-student recovery: on campus Wi-Fi & NOT on a mismatched corridor AP,
-        # yet check-in still failed -> forget saved Wi-Fi & re-sign in with student's own credentials once.
+        # Final wrong-student recovery: ONLY when confirmed on the matched classroom AP with an
+        # unknown/different Wi-Fi user (never blindly forget Wi-Fi when BSSID is redacted or in dorm).
         if (
             not reauth_attempted
             and wifi.get("on_campus")
             and still_open
             and (not wifi.get("provisioned"))
-            and ap_res_final.get("status") != "different_ap"
+            and ap_res_final.get("status") == "matched"
+            and prev_wifi_user != clean_user
         ):
             re_out, re_wifi = _attempt_forget_and_reauth(
                 f"Sign-in failed on campus Wi-Fi — forgetting Wi-Fi & signing in as {clean_user}..."

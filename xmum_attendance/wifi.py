@@ -1538,6 +1538,74 @@ def _connect_macos_enterprise(
         return {"connected": False, "on_campus": False, "reason": "exception", "error": str(exc)}
 
 
+def scan_room_ap_visibility(
+    target_bssids: Sequence[str],
+    *,
+    candidates: Sequence[str] = DEFAULT_STUDENT_SSIDS,
+    platform: Optional[str] = None,
+    run_fn: Callable[[List[str]], tuple[int, str, str]] = _default_run,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    wlan_scan_fn: Optional[Callable[..., bool]] = None,
+    visible_aps: Optional[Sequence[Dict[str, Any]]] = None,
+) -> str:
+    """Check whether any known classroom AP (or same physical AP block) is visible in Wi-Fi range.
+
+    Returns:
+      - ``"visible"``: at least one target classroom BSSID is detected nearby.
+      - ``"not_visible"``: real unredacted BSSIDs were scanned, and none belong to the target classroom.
+      - ``"unknown"``: BSSIDs are redacted, no targets provided, or scan unavailable.
+    """
+    norm_targets = [m for m in (normalize_bssid_str(b) for b in (target_bssids or [])) if m]
+    if not norm_targets:
+        return "unknown"
+
+    if visible_aps is not None:
+        aps = list(visible_aps)
+        if not any(normalize_bssid_str(ap.get("bssid")) for ap in aps):
+            return "unknown"
+        return "visible" if select_best_visible_room_ap(aps, norm_targets, candidates=candidates) else "not_visible"
+
+    plat = platform or sys.platform
+    if plat == "darwin":
+        if run_fn is not _default_run:
+            return "unknown"
+        try:
+            with _CoreWlanBridge() as bridge:
+                iface, _ = bridge.get_interface()
+                if not iface or not bridge.msg_bool(iface, bridge.sel(b"powerOn")):
+                    return "unknown"
+                scanned = bridge.scan_networks(iface)
+                if not scanned or not any(ap.get("bssid") for ap in scanned):
+                    return "unknown"
+                return "visible" if select_best_visible_room_ap(scanned, norm_targets, candidates=candidates) else "not_visible"
+        except Exception:
+            return "unknown"
+
+    if plat == "win32":
+        try:
+            rc, scan_out, _ = run_fn(["netsh", "wlan", "show", "networks", "mode=bssid"])
+            parsed = parse_windows_bssid_scan(scan_out, candidates=candidates) if (rc == 0 and scan_out) else []
+            if parsed and select_best_visible_room_ap(parsed, norm_targets, candidates=candidates):
+                return "visible"
+            scanner = wlan_scan_fn
+            if scanner is None and sys.platform == "win32" and run_fn is _default_run:
+                scanner = _wlanapi_trigger_scan
+            if scanner is not None and scanner(sleep_fn=sleep_fn):
+                rc2, scan_out2, _ = run_fn(["netsh", "wlan", "show", "networks", "mode=bssid"])
+                parsed2 = parse_windows_bssid_scan(scan_out2, candidates=candidates) if (rc2 == 0 and scan_out2) else []
+                if parsed2:
+                    parsed = parsed2
+                    if select_best_visible_room_ap(parsed, norm_targets, candidates=candidates):
+                        return "visible"
+            if not any(ap.get("bssid") for ap in parsed):
+                return "unknown"
+            return "not_visible"
+        except Exception:
+            return "unknown"
+
+    return "unknown"
+
+
 def detect_current_campus_ssid(
     candidates: Sequence[str] = DEFAULT_STUDENT_SSIDS,
     *,

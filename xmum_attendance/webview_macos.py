@@ -108,6 +108,8 @@ def run_macos_webview(args: Any) -> int:
     status_bar_ref: List[Any] = [None]
     status_item_ref: List[Any] = [None]
     menu_status_ref: List[Any] = [None]
+    menu_next_ref: List[Any] = [None]
+    menu_stats_ref: List[Any] = [None]
     current_symbol = [""]
     bridge_ref: List[Optional[DesktopBridgeServer]] = [None]
 
@@ -263,6 +265,34 @@ def run_macos_webview(args: Any) -> int:
         except Exception:
             pass
 
+    def apply_tray_details_main(details: Any) -> None:
+        if not isinstance(details, dict):
+            return
+        try:
+            next_txt = str(details.get("nextClass") or "").strip()
+            stats_txt = str(details.get("statsSummary") or "").strip()
+            if menu_next_ref[0]:
+                if next_txt:
+                    msg_obj(menu_next_ref[0], sel(b"setTitle:"), nsstr(next_txt))
+                    msg_bool(menu_next_ref[0], sel(b"setHidden:"), False)
+                else:
+                    msg_bool(menu_next_ref[0], sel(b"setHidden:"), True)
+            if menu_stats_ref[0]:
+                if stats_txt:
+                    msg_obj(menu_stats_ref[0], sel(b"setTitle:"), nsstr(stats_txt))
+                    msg_bool(menu_stats_ref[0], sel(b"setHidden:"), False)
+                else:
+                    msg_bool(menu_stats_ref[0], sel(b"setHidden:"), True)
+            si = status_item_ref[0]
+            if si:
+                btn = msg_void(si, sel(b"button"))
+                if btn:
+                    tip_parts = [p for p in (str(details.get("status") or ""), next_txt, stats_txt) if p]
+                    if tip_parts:
+                        msg_obj(btn, sel(b"setToolTip:"), nsstr("XMUM Attendance\n" + "\n".join(tip_parts)))
+        except Exception:
+            pass
+
     # Main-thread delegate & script-message handler
     del_cls_name = f"XMUMAttendanceWebHost_{next(_CLASS_SEQ)}".encode("ascii")
     del_cls = objc.objc_allocateClassPair(cls(b"NSObject"), del_cls_name, 0)
@@ -342,6 +372,18 @@ def run_macos_webview(args: Any) -> int:
         if ctrl is not None:
             ctrl.start_checkin()
 
+    def _tray_stats(_self: Any, _cmd: Any, _sender: Any) -> None:
+        restore_window_main()
+        ctrl = controller_ref[0]
+        if ctrl is not None:
+            ctrl.load_attendance_stats(force_refresh=False)
+
+    def _tray_week(_self: Any, _cmd: Any, _sender: Any) -> None:
+        restore_window_main()
+        ctrl = controller_ref[0]
+        if ctrl is not None:
+            ctrl.load_week(week_offset=0, force_refresh=False)
+
     def _tray_portal(_self: Any, _cmd: Any, _sender: Any) -> None:
         ctrl = controller_ref[0]
         if ctrl is not None:
@@ -364,6 +406,8 @@ def run_macos_webview(args: Any) -> int:
         (b"userContentController:didReceiveScriptMessage:", cb_v_obj2(_did_receive_script_msg), b"v@:@@"),
         (b"onTrayOpen:", cb_v_obj(_tray_open), b"v@:@"),
         (b"onTrayCheckIn:", cb_v_obj(_tray_checkin), b"v@:@"),
+        (b"onTrayStats:", cb_v_obj(_tray_stats), b"v@:@"),
+        (b"onTrayWeek:", cb_v_obj(_tray_week), b"v@:@"),
         (b"onTrayPortal:", cb_v_obj(_tray_portal), b"v@:@"),
         (b"onTrayQuit:", cb_v_obj(_tray_quit), b"v@:@"),
     ]
@@ -440,9 +484,22 @@ def run_macos_webview(args: Any) -> int:
             msg_bool(status_mi, sel(b"setEnabled:"), False)
             menu_status_ref[0] = status_mi
             msg_obj(tray_menu, sel(b"addItem:"), status_mi)
+
+            next_mi = make_menu_item("", None, "")
+            msg_bool(next_mi, sel(b"setEnabled:"), False)
+            msg_bool(next_mi, sel(b"setHidden:"), True)
+            menu_next_ref[0] = next_mi
+            msg_obj(tray_menu, sel(b"addItem:"), next_mi)
+
+            stats_mi = make_menu_item("", b"onTrayStats:", "", target=delegate)
+            msg_bool(stats_mi, sel(b"setHidden:"), True)
+            menu_stats_ref[0] = stats_mi
+            msg_obj(tray_menu, sel(b"addItem:"), stats_mi)
+
             msg_obj(tray_menu, sel(b"addItem:"), msg_void(cls(b"NSMenuItem"), sel(b"separatorItem")))
             msg_obj(tray_menu, sel(b"addItem:"), make_menu_item("Open Attendance", b"onTrayOpen:", "", target=delegate))
             msg_obj(tray_menu, sel(b"addItem:"), make_menu_item("Check In Now", b"onTrayCheckIn:", "", target=delegate))
+            msg_obj(tray_menu, sel(b"addItem:"), make_menu_item("Weekly Timetable", b"onTrayWeek:", "", target=delegate))
             msg_obj(tray_menu, sel(b"addItem:"), make_menu_item("Open Portal", b"onTrayPortal:", "", target=delegate))
             msg_obj(tray_menu, sel(b"addItem:"), msg_void(cls(b"NSMenuItem"), sel(b"separatorItem")))
             msg_obj(tray_menu, sel(b"addItem:"), make_menu_item("Quit", b"onTrayQuit:", "", target=delegate))
@@ -457,6 +514,7 @@ def run_macos_webview(args: Any) -> int:
         controller = DesktopController(
             args,
             on_tray_status=lambda t, s: dispatch_main(lambda txt=t, sym=s: apply_tray_status_main(txt, sym)),
+            on_tray_details=lambda d: dispatch_main(lambda snap=dict(d): apply_tray_details_main(snap)),
             on_restore_window=lambda: dispatch_main(restore_window_main),
             on_quit=lambda: dispatch_main(stop_runloop),
             on_request_location=lambda: dispatch_main(request_macos_location_access),

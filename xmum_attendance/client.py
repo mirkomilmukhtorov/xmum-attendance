@@ -1082,6 +1082,238 @@ def _format_skip_breakdown(
     return f"{long_combo} or {short_combo}"
 
 
+def _format_short_date(date_iso: str) -> str:
+    try:
+        d = _dt.date.fromisoformat(str(date_iso)[:10])
+    except Exception:
+        return str(date_iso or "")
+    return f"{d.strftime('%a, %b')} {d.day}"
+
+
+def build_course_sessions(
+    semester_classes: Optional[List[Dict[str, Any]]],
+    *,
+    course_id: str = "",
+    course_code: str = "",
+    today_iso: Optional[str] = None,
+    now_hhmm: Optional[str] = None,
+    now: Optional[_dt.datetime] = None,
+) -> List[Dict[str, Any]]:
+    """Build chronological per-session history and upcoming schedule for a single course."""
+    cur_date, cur_hhmm, _, _ = get_kl_now(now)
+    ref_date = str(today_iso or cur_date).strip()[:10]
+    ref_hhmm = str(now_hhmm or cur_hhmm).strip()
+    try:
+        ref_dt = _dt.date.fromisoformat(ref_date)
+    except Exception:
+        ref_dt = None
+
+    cid_target = str(course_id or "").strip()
+    code_target = str(course_code or "").strip()
+    if not cid_target and not code_target:
+        return []
+
+    matched: List[Dict[str, Any]] = []
+    for cls in semester_classes or []:
+        if not isinstance(cls, dict):
+            continue
+        cid = str(cls.get("courseId") or "").strip()
+        code = str(cls.get("courseCode") or "").strip()
+        if cid_target and cid:
+            if cid != cid_target:
+                continue
+        elif code_target:
+            if code != code_target:
+                continue
+        else:
+            continue
+
+        arr_date = str(cls.get("arrangeDate") or "").strip()[:10]
+        day_offset = 0
+        if ref_dt is not None and len(arr_date) == 10:
+            try:
+                day_offset = (_dt.date.fromisoformat(arr_date) - ref_dt).days
+            except Exception:
+                day_offset = 0
+        badge, tone, can_checkin = classify_class_badge(
+            cls,
+            day_offset,
+            today_iso=ref_date,
+            now_hhmm=ref_hhmm,
+        )
+        st = get_status_code(cls)
+        ended = is_class_ended(cls, today_iso=ref_date, now_hhmm=ref_hhmm)
+        upcoming = bool(
+            st not in ("0", "1", "2")
+            and str(cls.get("studentCourseSign") or "").strip() != "2"
+            and not ended
+            and (not arr_date or arr_date >= ref_date)
+        )
+        start_t = str(cls.get("startClassTime") or cls.get("startTime") or "").strip()[:5]
+        end_t = str(cls.get("endClassTime") or cls.get("endTime") or "").strip()[:5]
+        dur = _session_duration_hours(cls)
+        matched.append(
+            {
+                "dateIso": arr_date,
+                "dateLabel": _format_short_date(arr_date),
+                "startClassTime": start_t,
+                "endClassTime": end_t,
+                "timeRange": f"{start_t} – {end_t}" if (start_t and end_t) else "",
+                "roomName": str(cls.get("roomName") or "Campus").strip() or "Campus",
+                "hours": dur,
+                "hoursLabel": _fmt_hours(dur),
+                "badge": badge,
+                "badgeTone": tone,
+                "canCheckin": can_checkin,
+                "upcoming": upcoming,
+                "settingId": str(cls.get("settingId") or ""),
+            }
+        )
+
+    matched.sort(key=lambda s: (s["dateIso"], s["startClassTime"]))
+    return matched
+
+
+def simulate_course_attendance(
+    course: Dict[str, Any],
+    extra_skip_hours: float,
+    *,
+    threshold: float = 0.80,
+) -> Dict[str, Any]:
+    """Compute projected final attendance rate and remaining buffer after simulating extra skipped hours."""
+    conducted_h = max(0.0, _safe_float(course.get("conductedHours"), 0.0))
+    absent_h = max(0.0, _safe_float(course.get("absentHours"), 0.0))
+    rem_h = max(0.0, _safe_float(course.get("remainingHours"), 0.0))
+    total_h = _safe_float(course.get("projectedTotalHours"), 0.0)
+    if total_h <= 0.0:
+        total_h = round(conducted_h + rem_h, 2)
+    extra_h = max(0.0, min(rem_h, float(extra_skip_hours or 0.0)))
+    sim_absent_h = round(absent_h + extra_h, 2)
+    thresh_pct = float(threshold) * 100.0
+    max_absent_h = total_h * (1.0 - float(threshold))
+    buffer_h = round(max_absent_h - sim_absent_h, 2) if total_h > 0.0 else 0.0
+    if total_h > 0.0:
+        sim_rate = round(100.0 * max(0.0, total_h - sim_absent_h) / total_h, 1)
+    else:
+        sim_rate = None
+    meets = (sim_rate is None) or (sim_rate + 1e-6 >= thresh_pct)
+    if sim_rate is None:
+        tone = "neutral"
+    elif not meets:
+        tone = "danger"
+    elif sim_rate < thresh_pct + 5.0:
+        tone = "warn"
+    else:
+        tone = "success"
+    return {
+        "extraSkipHours": round(extra_h, 2),
+        "simulatedAbsentHours": sim_absent_h,
+        "projectedTotalHours": round(total_h, 2),
+        "simulatedRatePercent": sim_rate,
+        "remainingBufferHours": buffer_h,
+        "meetsThreshold": meets,
+        "tone": tone,
+    }
+
+
+def build_week_schedule(
+    schedule_by_date: Dict[str, List[Dict[str, Any]]],
+    *,
+    week_offset: int = 0,
+    today_iso: Optional[str] = None,
+    now_hhmm: Optional[str] = None,
+    now: Optional[_dt.datetime] = None,
+    calendar: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build a Mon–Sun weekly timetable snapshot from date->classes map (zero network calls)."""
+    cur_date, cur_hhmm, _, _ = get_kl_now(now)
+    ref_date_str = str(today_iso or cur_date).strip()[:10]
+    ref_hhmm = str(now_hhmm or cur_hhmm).strip()
+    ref_date = _dt.date.fromisoformat(ref_date_str)
+    w_off = max(-8, min(8, int(week_offset)))
+    monday = ref_date - _dt.timedelta(days=ref_date.weekday()) + _dt.timedelta(weeks=w_off)
+    sunday = monday + _dt.timedelta(days=6)
+
+    day_names = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+    days_out: List[Dict[str, Any]] = []
+    week_label = ""
+    total_classes = 0
+    has_weekend = False
+
+    for idx in range(7):
+        d = monday + _dt.timedelta(days=idx)
+        d_iso = d.isoformat()
+        day_offset = (d - ref_date).days
+        raw_rows = list((schedule_by_date or {}).get(d_iso) or [])
+        raw_rows.sort(key=lambda r: str(r.get("startClassTime") or r.get("startTime") or ""))
+        cal_info = get_date_calendar_info(d_iso, calendar=calendar, classes=raw_rows)
+        if not week_label and cal_info.get("weekLabel"):
+            week_label = str(cal_info["weekLabel"])
+
+        ser_classes: List[Dict[str, Any]] = []
+        for cls in raw_rows:
+            badge, tone, open_now = classify_class_badge(
+                cls,
+                day_offset,
+                today_iso=ref_date_str,
+                now_hhmm=ref_hhmm,
+            )
+            start_t = str(cls.get("startClassTime") or cls.get("startTime") or "--:--").strip()[:5]
+            end_t = str(cls.get("endClassTime") or cls.get("endTime") or "--:--").strip()[:5]
+            code = str(cls.get("courseCode") or "").strip()
+            name = str(cls.get("courseName") or "").strip()
+            title = " ".join(p for p in (code, name) if p) or "Class"
+            room = str(cls.get("roomName") or "Campus").strip() or "Campus"
+            ser_classes.append(
+                {
+                    "courseCode": code or title,
+                    "courseName": name,
+                    "title": title,
+                    "roomName": room,
+                    "startClassTime": start_t,
+                    "endClassTime": end_t,
+                    "timeRange": f"{start_t} – {end_t}",
+                    "settingId": str(cls.get("settingId") or ""),
+                    "canCheckin": open_now,
+                    "badge": badge,
+                    "badgeTone": tone,
+                }
+            )
+        total_classes += len(ser_classes)
+        if idx >= 5 and ser_classes:
+            has_weekend = True
+        days_out.append(
+            {
+                "dateIso": d_iso,
+                "shortDay": day_names[idx],
+                "dayNum": str(d.day),
+                "monthShort": d.strftime("%b"),
+                "isToday": d_iso == ref_date_str,
+                "dayOffset": day_offset,
+                "holiday": str(cal_info.get("holiday") or ""),
+                "classes": ser_classes,
+            }
+        )
+
+    display_end = sunday if has_weekend else (monday + _dt.timedelta(days=4))
+    if monday.month == display_end.month:
+        range_label = f"{monday.strftime('%b')} {monday.day} – {display_end.day}"
+    else:
+        range_label = f"{monday.strftime('%b')} {monday.day} – {display_end.strftime('%b')} {display_end.day}"
+    if monday.year != ref_date.year or display_end.year != ref_date.year:
+        range_label = f"{range_label}, {display_end.year}"
+
+    return {
+        "weekOffset": w_off,
+        "weekLabel": week_label,
+        "rangeLabel": range_label,
+        "isCurrentWeek": w_off == 0,
+        "hasWeekendClasses": has_weekend,
+        "totalClasses": total_classes,
+        "days": days_out,
+    }
+
+
 def compute_attendance_summary(
     course_records: Optional[List[Dict[str, Any]]],
     semester_classes: Optional[List[Dict[str, Any]]],
@@ -1241,6 +1473,17 @@ def compute_attendance_summary(
             meta_parts.append(buf_lbl)
 
         title = " ".join(p for p in (code, name) if p) or "Course"
+        course_sessions = (
+            build_course_sessions(
+                semester_classes,
+                course_id=cid,
+                course_code=code,
+                today_iso=ref_date,
+                now_hhmm=ref_hhmm,
+            )
+            if semester_classes
+            else []
+        )
         courses_out.append(
             {
                 "courseId": cid,
@@ -1267,6 +1510,7 @@ def compute_attendance_summary(
                 "bestFinalPercent": best_final_pct,
                 "meta": " · ".join(meta_parts) or "No records yet",
                 "noPhysicalClass": no_phys,
+                "sessions": course_sessions,
             }
         )
 

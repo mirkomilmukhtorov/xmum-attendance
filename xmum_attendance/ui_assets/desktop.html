@@ -1074,7 +1074,7 @@
     .seg-control {
       position: relative;
       display: grid;
-      grid-template-columns: repeat(4, 1fr);
+      grid-template-columns: repeat(5, 1fr);
       padding: 3.5px;
       border-radius: 999px;
       background: var(--platter);
@@ -1087,7 +1087,7 @@
       position: absolute;
       top: 3.5px;
       left: 3.5px;
-      width: calc((100% - 7px) / 4);
+      width: calc((100% - 7px) / 5);
       height: calc(100% - 7px);
       border-radius: 999px;
       background: var(--seg-thumb);
@@ -1107,7 +1107,7 @@
       z-index: 1;
       height: 32px;
       border-radius: 999px;
-      font-size: 13px;
+      font-size: 12.5px;
       font-weight: 500;
       color: var(--muted);
       transition: color 180ms var(--ease-apple-out), transform 110ms var(--ease-apple-out);
@@ -1842,6 +1842,447 @@
       -webkit-user-select: text;
     }
 
+    .stat-row.is-interactive {
+      cursor: pointer;
+    }
+
+    .stat-row.is-interactive:active {
+      transform: scale(0.992);
+    }
+
+    .stat-chev {
+      display: inline-flex;
+      align-items: center;
+      color: var(--subtle);
+      opacity: 0.72;
+      transition: transform 160ms var(--ease-apple-out), opacity 160ms var(--ease-apple-out);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .stat-row.is-interactive:hover .stat-chev {
+        transform: translateX(2px);
+        opacity: 1;
+      }
+    }
+
+    /* Weekly Timetable Grid */
+    .week-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 6px;
+      align-items: stretch;
+      padding-bottom: 4px;
+    }
+
+    .week-grid[data-cols="7"] {
+      grid-template-columns: repeat(7, minmax(0, 1fr));
+      gap: 4px;
+    }
+
+    .week-col {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      min-width: 0;
+      min-height: 176px;
+      padding: 6px 4px;
+      border-radius: 12px;
+      background: var(--surface-alt);
+      border: 1px solid var(--hairline);
+      transition: border-color 160ms var(--ease-apple-out), background-color 160ms var(--ease-apple-out);
+    }
+
+    .week-col[data-today="true"] {
+      background: color-mix(in srgb, var(--success-bg) 52%, var(--surface-alt));
+      border-color: var(--success-border);
+    }
+
+    .week-day-head {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 2px;
+      padding: 2px 2px 5px;
+      border-bottom: 1px solid var(--divider);
+      border-radius: 7px 7px 0 0;
+      width: 100%;
+      transition: background-color 140ms var(--ease-apple-out);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .week-day-head:hover {
+        background: var(--ghost-hover);
+      }
+    }
+
+    .week-day-name {
+      font-size: 10.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--subtle);
+      line-height: 1.1;
+    }
+
+    .week-col[data-today="true"] .week-day-name {
+      color: var(--success-fg);
+    }
+
+    .week-day-num {
+      display: inline-grid;
+      place-items: center;
+      min-width: 22px;
+      height: 22px;
+      padding: 0 5px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+    }
+
+    .week-col[data-today="true"] .week-day-num {
+      background: var(--action);
+      color: #ffffff;
+    }
+
+    .week-day-hol {
+      font-size: 9.5px;
+      font-weight: 600;
+      color: var(--warn-fg);
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      padding: 0 2px;
+    }
+
+    .week-cards {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      flex: 1;
+    }
+
+    .week-empty {
+      flex: 1;
+      display: grid;
+      place-items: center;
+      font-size: 11px;
+      color: var(--subtle);
+      opacity: 0.65;
+      padding: 12px 2px;
+      text-align: center;
+    }
+
+    .week-card {
+      width: 100%;
+      text-align: left;
+      padding: 5px 5px 5px 7px;
+      border-radius: 8px;
+      background: var(--surface);
+      border: 1px solid var(--hairline);
+      border-left: 3px solid var(--subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 1.5px;
+      min-width: 0;
+      transition: transform 140ms var(--ease-apple-out), border-color 140ms var(--ease-apple-out), background-color 140ms var(--ease-apple-out);
+    }
+
+    .week-card[data-tone="success"] { border-left-color: var(--dot-online); }
+    .week-card[data-tone="warn"] { border-left-color: var(--warn-fg); }
+    .week-card[data-tone="danger"] { border-left-color: var(--danger-fg); }
+    .week-card[data-tone="info"] { border-left-color: var(--info-fg); }
+    .week-card[data-tone="neutral"] { border-left-color: var(--input-border); }
+
+    .week-card[data-open="true"] {
+      background: var(--warn-bg);
+      border-color: var(--warn-border);
+      border-left-color: var(--warn-fg);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .week-card:hover {
+        transform: translateY(-1px);
+        border-color: var(--action);
+      }
+    }
+
+    .week-card:active {
+      transform: scale(0.97);
+    }
+
+    .week-card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 3px;
+    }
+
+    .week-card-time {
+      font-size: 10px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      color: var(--subtle);
+      line-height: 1.15;
+    }
+
+    .week-card-open {
+      font-size: 9px;
+      font-weight: 700;
+      text-transform: uppercase;
+      color: var(--warn-fg);
+      letter-spacing: 0.02em;
+      flex-shrink: 0;
+    }
+
+    .week-card-code {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--ink);
+      line-height: 1.2;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .week-card-room {
+      font-size: 10px;
+      color: var(--muted);
+      line-height: 1.15;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .week-grid[data-cols="7"] .week-col { padding: 5px 3px; }
+    .week-grid[data-cols="7"] .week-card { padding: 4px 3px 4px 5px; }
+    .week-grid[data-cols="7"] .week-card-code { font-size: 10px; }
+    .week-grid[data-cols="7"] .week-card-time,
+    .week-grid[data-cols="7"] .week-card-room { font-size: 9.5px; }
+
+    /* Course Detail & What-If Skip Simulator */
+    .detail-topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+
+    .detail-title {
+      margin: 0;
+      font-family: var(--font-display);
+      font-size: 15.5px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+      line-height: 1.25;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+
+    .detail-sub {
+      margin: 3px 0 10px;
+      font-size: 12px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+
+    .sim-card {
+      padding: 11px 12px;
+      border-radius: 14px;
+      background: var(--surface-alt);
+      border: 1px solid var(--hairline);
+      margin-bottom: 12px;
+    }
+
+    .sim-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .sim-label {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--ink);
+      letter-spacing: -0.01em;
+    }
+
+    .sim-rate {
+      font-size: 15px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+    }
+
+    .sim-rate[data-tone="success"] { color: var(--success-fg); }
+    .sim-rate[data-tone="warn"] { color: var(--warn-fg); }
+    .sim-rate[data-tone="danger"] { color: var(--danger-fg); }
+    .sim-rate[data-tone="neutral"] { color: var(--subtle); }
+
+    .sim-controls {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-top: 8px;
+    }
+
+    .sim-stepper {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .sim-step-btn {
+      width: 28px;
+      height: 28px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--hairline);
+      color: var(--ink);
+      font-size: 15px;
+      font-weight: 600;
+      display: inline-grid;
+      place-items: center;
+      transition: background-color 140ms var(--ease-apple-out), transform 110ms var(--ease-apple-out), opacity 140ms var(--ease-apple-out);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .sim-step-btn:hover:not(:disabled) {
+        background: var(--sec-hover);
+      }
+    }
+
+    .sim-step-btn:active:not(:disabled) { transform: scale(0.93); }
+    .sim-step-btn:disabled { opacity: 0.4; cursor: default; }
+
+    .sim-count {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink);
+      font-variant-numeric: tabular-nums;
+      min-width: 82px;
+      text-align: center;
+    }
+
+    .sim-verdict {
+      margin-top: 7px;
+      font-size: 11.5px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      color: var(--muted);
+    }
+
+    .sim-verdict[data-tone="success"] { color: var(--success-fg); }
+    .sim-verdict[data-tone="warn"] { color: var(--warn-fg); }
+    .sim-verdict[data-tone="danger"] { color: var(--danger-fg); }
+
+    .session-sec-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      margin: 10px 0 5px;
+    }
+
+    .session-sec-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--muted);
+      letter-spacing: -0.01em;
+    }
+
+    .session-sec-hint {
+      font-size: 11px;
+      color: var(--subtle);
+    }
+
+    .session-list {
+      display: flex;
+      flex-direction: column;
+    }
+
+    .session-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 8px;
+      margin: 0 -6px;
+      width: calc(100% + 12px);
+      border-radius: 10px;
+      border-top: 1px solid var(--divider);
+      text-align: left;
+      transition: background-color 140ms var(--ease-apple-out), transform 110ms var(--ease-apple-out);
+    }
+
+    .session-row:first-child { border-top: 0; }
+
+    .session-row.is-upcoming {
+      cursor: pointer;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .session-row.is-upcoming:hover {
+        background: var(--row-hover-bg);
+      }
+    }
+
+    .session-row.is-upcoming:active {
+      transform: scale(0.99);
+    }
+
+    .session-row[data-sim-skip="true"] {
+      background: color-mix(in srgb, var(--danger-bg) 55%, transparent);
+    }
+
+    .session-info { min-width: 0; }
+
+    .session-date {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ink);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .session-row[data-sim-skip="true"] .session-date {
+      text-decoration: line-through;
+      color: var(--muted);
+    }
+
+    .session-meta {
+      font-size: 11.5px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .session-right {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .session-hrs {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--subtle);
+      font-variant-numeric: tabular-nums;
+    }
+
     .empty-state {
       flex: 1;
       display: grid;
@@ -2194,7 +2635,7 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      gap: 8px;
       padding: 10px 2px 0;
       flex-shrink: 0;
     }
@@ -2202,7 +2643,7 @@
     .switch-wrap {
       display: inline-flex;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
       min-height: 32px;
       padding: 4px 0;
       cursor: pointer;
@@ -2249,9 +2690,10 @@
     }
 
     .switch-label {
-      font-size: 12.5px;
+      font-size: 12px;
       font-weight: 500;
       color: var(--ink);
+      white-space: nowrap;
     }
 
     .footer-bar {
@@ -2477,9 +2919,10 @@
     <section class="main-card" aria-label="Attendance">
       <div class="seg-control" id="seg-control" role="tablist" aria-label="Views" hidden>
         <div class="seg-thumb" aria-hidden="true"></div>
-        <button type="button" class="seg-btn" role="tab" data-day="yesterday" aria-selected="false" tabindex="-1">Yesterday</button>
+        <button type="button" class="seg-btn" role="tab" data-day="yesterday" aria-selected="false" tabindex="-1">Yest.</button>
         <button type="button" class="seg-btn" role="tab" data-day="today" aria-selected="true" tabindex="0">Today</button>
-        <button type="button" class="seg-btn" role="tab" data-day="tomorrow" aria-selected="false" tabindex="-1">Tomorrow</button>
+        <button type="button" class="seg-btn" role="tab" data-day="tomorrow" aria-selected="false" tabindex="-1">Tmrw</button>
+        <button type="button" class="seg-btn" role="tab" data-day="week" aria-selected="false" tabindex="-1">Week</button>
         <button type="button" class="seg-btn" role="tab" data-day="stats" aria-selected="false" tabindex="-1">Stats</button>
       </div>
       <div class="card-body" id="card-body"></div>
@@ -2493,6 +2936,10 @@
       <button type="button" class="switch-wrap" id="auto-switch" role="switch" aria-checked="false" title="Auto check in when attendance opens on the classroom AP">
         <span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span>
         <span class="switch-label">Auto check-in</span>
+      </button>
+      <button type="button" class="switch-wrap" id="reminders-switch" role="switch" aria-checked="true" title="Send a 10-minute reminder before each class">
+        <span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span>
+        <span class="switch-label">Reminders</span>
       </button>
     </div>
 
@@ -2576,6 +3023,10 @@
       let lastScreen = "";
       let lastDayKey = "";
       let lastDayOffset = 0;
+      let lastWeekOffset = 0;
+      let selectedCourseKey = "";
+      let simSkippedIdxs = new Set();
+      let simFallbackHours = 0;
       let modalResolve = null;
       let modalPrevFocus = null;
       let toastTimer = null;
@@ -2593,6 +3044,7 @@
       const elControls = document.getElementById("controls-row");
       const elSwitch = document.getElementById("refresh-switch");
       const elAutoSwitch = document.getElementById("auto-switch");
+      const elRemindersSwitch = document.getElementById("reminders-switch");
       const elFooter = document.getElementById("footer-bar");
       const elCheckAgain = document.getElementById("btn-check-again");
       const elPortal = document.getElementById("btn-portal");
@@ -2604,7 +3056,23 @@
       const elModalConfirm = document.getElementById("modal-confirm");
       const elToast = document.getElementById("copy-toast");
 
-      const DAY_INDEX = { yesterday: 0, today: 1, tomorrow: 2, stats: 3 };
+      const DAY_INDEX = { yesterday: 0, today: 1, tomorrow: 2, week: 3, stats: 4 };
+
+      function clearCourseDetailSelection() {
+        selectedCourseKey = "";
+        simSkippedIdxs = new Set();
+        simFallbackHours = 0;
+      }
+
+      function courseKeyOf(c) {
+        return String((c && (c.courseId || c.courseCode || c.title)) || "");
+      }
+
+      function fmtHours(val) {
+        const rounded = Math.round(Number(val || 0) * 10) / 10;
+        if (Math.abs(rounded - Math.round(rounded)) < 0.05) return `${Math.round(rounded)}h`;
+        return `${rounded.toFixed(1)}h`;
+      }
 
       function esc(val) {
         return String(val == null ? "" : val)
@@ -2690,14 +3158,27 @@
       /* Persistent segmented tab interactions (WAI-ARIA roving tabindex + arrow keys) */
       function activateSegTab(key, moveFocus) {
         const prevDay = (state.view && state.view.activeDay) || "today";
+        if (key !== "stats") {
+          clearCourseDetailSelection();
+        } else if (selectedCourseKey && state.view && state.view.screen === "stats") {
+          clearCourseDetailSelection();
+          lastScreenSig = "";
+          renderView(state);
+          return;
+        }
         updateSegmented(key);
         if (moveFocus) {
           const target = elSegBtns.find((b) => b.getAttribute("data-day") === key);
           if (target) target.focus();
         }
-        const req = key === "stats"
-          ? sendAction("load_stats", { forceRefresh: false })
-          : sendAction("load_day", { dayKey: key, forceRefresh: key === "today" && prevDay !== "today" && prevDay !== "stats" });
+        let req;
+        if (key === "stats") {
+          req = sendAction("load_stats", { forceRefresh: false });
+        } else if (key === "week") {
+          req = sendAction("load_week", { weekOffset: 0, forceRefresh: false });
+        } else {
+          req = sendAction("load_day", { dayKey: key, forceRefresh: key === "today" && prevDay !== "today" && prevDay !== "stats" && prevDay !== "week" });
+        }
         req.then((res) => {
           if (!res || !res.ok) updateSegmented((state.view && state.view.activeDay) || "today");
         }).catch(() => {
@@ -2794,6 +3275,17 @@
         showToast(next ? "Auto check-in on (matching room AP)" : "Auto check-in off");
       });
 
+      if (elRemindersSwitch) {
+        elRemindersSwitch.addEventListener("click", () => {
+          const cur = !(state.prefs && state.prefs.class_reminders === false);
+          const next = !cur;
+          elRemindersSwitch.setAttribute("aria-checked", next ? "true" : "false");
+          if (state.prefs) state.prefs.class_reminders = next;
+          sendAction("set_pref", { key: "class_reminders", value: next });
+          showToast(next ? "Pre-class reminders on (10m before)" : "Pre-class reminders off");
+        });
+      }
+
       elCheckAgain.addEventListener("click", () => sendAction("checkin"));
       elPortal.addEventListener("click", () => sendAction("open_portal"));
 
@@ -2840,6 +3332,13 @@
           sendAction("cancel_account_switch");
           return;
         }
+        if (e.key === "Escape" && state.view && state.view.screen === "stats" && selectedCourseKey) {
+          e.preventDefault();
+          clearCourseDetailSelection();
+          lastScreenSig = "";
+          renderView(state);
+          return;
+        }
         const mod = state.platform === "darwin" ? e.metaKey : e.ctrlKey;
         if (!mod || e.altKey) return;
         const k = e.key.toLowerCase();
@@ -2854,7 +3353,8 @@
         if (k === "1") { e.preventDefault(); activateSegTab("yesterday", false); }
         else if (k === "2") { e.preventDefault(); activateSegTab("today", false); }
         else if (k === "3") { e.preventDefault(); activateSegTab("tomorrow", false); }
-        else if (k === "4") { e.preventDefault(); activateSegTab("stats", false); }
+        else if (k === "4") { e.preventDefault(); activateSegTab("week", false); }
+        else if (k === "5") { e.preventDefault(); activateSegTab("stats", false); }
         else if (curScr === "loading") return;
         else if (k === "r") { e.preventDefault(); sendAction("checkin"); }
         else if (k === "[") { e.preventDefault(); sendAction("step_day", { delta: -1 }); }
@@ -3563,10 +4063,250 @@
         });
       }
 
+      function computeSimResult(course, extraSkipH, threshPct) {
+        const thresh = Number(threshPct || 80) / 100;
+        const conductedH = Math.max(0, Number(course.conductedHours || 0));
+        const absentH = Math.max(0, Number(course.absentHours || 0));
+        const remH = Math.max(0, Number(course.remainingHours || 0));
+        const totalH = Number(course.projectedTotalHours || 0) > 0
+          ? Number(course.projectedTotalHours)
+          : Math.round((conductedH + remH) * 100) / 100;
+        const clampedExtra = Math.max(0, Math.min(remH, Number(extraSkipH || 0)));
+        const simAbsentH = Math.round((absentH + clampedExtra) * 100) / 100;
+        const maxAbsentH = totalH * (1 - thresh);
+        const bufferH = totalH > 0 ? Math.round((maxAbsentH - simAbsentH) * 10) / 10 : 0;
+        const simPct = totalH > 0
+          ? Math.round((1000 * Math.max(0, totalH - simAbsentH)) / totalH) / 10
+          : null;
+        const meets = simPct == null || simPct + 1e-6 >= Number(threshPct || 80);
+        let tone = "neutral";
+        if (simPct != null) {
+          if (!meets) tone = "danger";
+          else if (simPct < Number(threshPct || 80) + 5) tone = "warn";
+          else tone = "success";
+        }
+        return {
+          extraSkipH: Math.round(clampedExtra * 100) / 100,
+          simAbsentH: simAbsentH,
+          totalH: Math.round(totalH * 100) / 100,
+          simPct: simPct,
+          bufferH: bufferH,
+          meets: meets,
+          tone: tone,
+        };
+      }
+
+      function renderCourseDetail(v, course, animateIn) {
+        const thresh = Number(v.thresholdPercent || 80);
+        const sessions = Array.isArray(course.sessions) ? course.sessions : [];
+        const upcoming = sessions.filter((s) => s && s.upcoming);
+        const past = sessions.filter((s) => s && !s.upcoming).slice().reverse();
+
+        // Prune out-of-range simulator indices if sessions changed
+        const validSet = new Set();
+        simSkippedIdxs.forEach((idx) => {
+          if (idx >= 0 && idx < upcoming.length) validSet.add(idx);
+        });
+        simSkippedIdxs = validSet;
+
+        const useUpcomingList = upcoming.length > 0;
+        let extraSkipH = 0;
+        let skippedCount = 0;
+        if (useUpcomingList) {
+          simSkippedIdxs.forEach((idx) => {
+            extraSkipH += Number((upcoming[idx] && upcoming[idx].hours) || 0);
+            skippedCount += 1;
+          });
+        } else {
+          const remH = Math.max(0, Number(course.remainingHours || 0));
+          simFallbackHours = Math.max(0, Math.min(remH, simFallbackHours));
+          extraSkipH = simFallbackHours;
+        }
+
+        const sim = computeSimResult(course, extraSkipH, thresh);
+        const barPct = sim.simPct == null ? 0 : Math.max(0, Math.min(100, sim.simPct));
+        const barRatio = (barPct / 100).toFixed(4);
+        const simPctLabel = sim.simPct == null
+          ? "N/A"
+          : `${Math.abs(sim.simPct - Math.round(sim.simPct)) < 0.05 ? Math.round(sim.simPct) : sim.simPct.toFixed(1)}%`;
+
+        let verdictTxt = "No scheduled hours left to simulate";
+        if (sim.totalH > 0) {
+          if (!sim.meets || sim.bufferH < -0.05) {
+            verdictTxt = `Below ${thresh}% · ${fmtHours(Math.abs(sim.bufferH))} over limit`;
+          } else if (sim.bufferH <= 0.05) {
+            verdictTxt = `Right at ${thresh}% · 0h buffer left`;
+          } else {
+            verdictTxt = `Safe · ${fmtHours(sim.bufferH)} buffer left`;
+          }
+        }
+
+        const canMinus = useUpcomingList ? skippedCount > 0 : simFallbackHours > 0;
+        const remH = Math.max(0, Number(course.remainingHours || 0));
+        const canPlus = useUpcomingList
+          ? skippedCount < upcoming.length
+          : (remH > 0 && simFallbackHours + 0.01 < remH);
+
+        const countLabel = useUpcomingList
+          ? (skippedCount === 0 ? "0 skipped" : `${skippedCount} skipped (${fmtHours(sim.extraSkipH)})`)
+          : (sim.extraSkipH <= 0 ? "0h skipped" : `${fmtHours(sim.extraSkipH)} skipped`);
+
+        const subParts = [];
+        if (Number(course.conductedHours || 0) > 0) {
+          subParts.push(`${fmtHours(course.attendedHours || 0)}/${fmtHours(course.conductedHours || 0)} attended`);
+        }
+        subParts.push(`${Number(course.absentCount || 0)} absent`);
+        if (Number(course.remainingCount || 0) > 0) {
+          subParts.push(`${course.remainingCount} upcoming (${fmtHours(remH)})`);
+        }
+
+        const backSvg = `<svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M8.75 2.75L4.5 7l4.25 4.25" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+
+        const upcomingHtml = upcoming.length > 0 ? `
+          <div class="session-sec-head">
+            <span class="session-sec-title">Upcoming (${upcoming.length})</span>
+            <span class="session-sec-hint">Tap to toggle skip</span>
+          </div>
+          <div class="session-list">
+            ${upcoming.map((s, idx) => {
+              const skipped = simSkippedIdxs.has(idx);
+              const metaStr = [s.timeRange, s.roomName].filter(Boolean).join(" · ");
+              return `
+                <button type="button" class="session-row is-upcoming" data-sim-idx="${idx}" data-sim-skip="${skipped ? "true" : "false"}" aria-pressed="${skipped ? "true" : "false"}">
+                  <div class="session-info">
+                    <div class="session-date">${esc(s.dateLabel || s.dateIso || "")}</div>
+                    <div class="session-meta">${esc(metaStr)}</div>
+                  </div>
+                  <div class="session-right">
+                    <span class="session-hrs">${esc(s.hoursLabel || fmtHours(s.hours))}</span>
+                    <span class="pill" data-tone="${skipped ? "danger" : (s.canCheckin ? "warn" : "neutral")}">${skipped ? "Skip" : (s.canCheckin ? "Open" : "Attend")}</span>
+                  </div>
+                </button>`;
+            }).join("")}
+          </div>` : "";
+
+        const pastHtml = past.length > 0 ? `
+          <div class="session-sec-head">
+            <span class="session-sec-title">History (${past.length})</span>
+          </div>
+          <div class="session-list">
+            ${past.map((s) => {
+              const metaStr = [s.timeRange, s.roomName, s.hoursLabel || fmtHours(s.hours)].filter(Boolean).join(" · ");
+              return `
+                <div class="session-row">
+                  <div class="session-info">
+                    <div class="session-date">${esc(s.dateLabel || s.dateIso || "")}</div>
+                    <div class="session-meta">${esc(metaStr)}</div>
+                  </div>
+                  <div class="session-right">
+                    <span class="pill" data-tone="${esc(s.badgeTone || "neutral")}">${esc(s.badge || "N/A")}</span>
+                  </div>
+                </div>`;
+            }).join("")}
+          </div>` : "";
+
+        const emptySessionsHtml = (upcoming.length === 0 && past.length === 0)
+          ? `<div class="empty-state" style="padding:14px 8px">No session list cached yet. Refresh stats to load session history.</div>`
+          : "";
+
+        const cls = animateIn ? "view-stage" : "view-stage no-enter";
+        const dirAttr = animateIn ? ` data-dir="fwd"` : "";
+        elCardBody.innerHTML = `
+          <div class="${cls}"${dirAttr}>
+            <div class="detail-topbar">
+              <button type="button" class="back-link" id="btn-stats-back">${backSvg}<span>Stats</span></button>
+              <span class="pill" data-tone="${esc(course.rateTone || "neutral")}">${esc(course.rateLabel || "N/A")} now</span>
+            </div>
+            <h2 class="detail-title">${esc(course.title || "Course")}</h2>
+            <p class="detail-sub">${esc(subParts.join(" · "))}</p>
+            <div class="sim-card" id="whatif-simulator">
+              <div class="sim-head">
+                <span class="sim-label">What-If Skip Simulator</span>
+                <span class="sim-rate" data-tone="${esc(sim.tone)}">${esc(simPctLabel)} final</span>
+              </div>
+              <div class="stat-bar-track" aria-hidden="true">
+                <div class="stat-bar-fill" data-tone="${esc(sim.tone)}" style="--pct:${barRatio};transition-delay:0ms"></div>
+                <div class="stat-bar-mark" style="left:${thresh}%"></div>
+              </div>
+              <div class="sim-controls">
+                <div class="sim-stepper">
+                  <button type="button" class="sim-step-btn" id="btn-sim-minus" aria-label="Simulate fewer skips"${canMinus ? "" : " disabled"}>−</button>
+                  <span class="sim-count" id="sim-count">${esc(countLabel)}</span>
+                  <button type="button" class="sim-step-btn" id="btn-sim-plus" aria-label="Simulate one more skip"${canPlus ? "" : " disabled"}>+</button>
+                </div>
+                <button type="button" class="btn btn-ghost" id="btn-sim-reset"${canMinus ? "" : " hidden"}>Reset</button>
+              </div>
+              <div class="sim-verdict" data-tone="${esc(sim.tone)}">${esc(verdictTxt)}</div>
+            </div>
+            ${upcomingHtml}
+            ${pastHtml}
+            ${emptySessionsHtml}
+          </div>`;
+
+        const btnBack = document.getElementById("btn-stats-back");
+        if (btnBack) {
+          btnBack.addEventListener("click", () => {
+            clearCourseDetailSelection();
+            lastScreenSig = "";
+            renderView(state);
+          });
+        }
+        const btnMinus = document.getElementById("btn-sim-minus");
+        if (btnMinus) {
+          btnMinus.addEventListener("click", () => {
+            if (useUpcomingList) {
+              if (simSkippedIdxs.size === 0) return;
+              const arr = Array.from(simSkippedIdxs).sort((a, b) => a - b);
+              simSkippedIdxs.delete(arr[arr.length - 1]);
+            } else {
+              simFallbackHours = Math.max(0, Math.round((simFallbackHours - 1) * 10) / 10);
+            }
+            renderCourseDetail(v, course, false);
+          });
+        }
+        const btnPlus = document.getElementById("btn-sim-plus");
+        if (btnPlus) {
+          btnPlus.addEventListener("click", () => {
+            if (useUpcomingList) {
+              for (let i = 0; i < upcoming.length; i += 1) {
+                if (!simSkippedIdxs.has(i)) {
+                  simSkippedIdxs.add(i);
+                  break;
+                }
+              }
+            } else {
+              const step = remH - simFallbackHours >= 2 ? 2 : Math.max(0, remH - simFallbackHours);
+              simFallbackHours = Math.min(remH, Math.round((simFallbackHours + step) * 10) / 10);
+            }
+            renderCourseDetail(v, course, false);
+          });
+        }
+        const btnReset = document.getElementById("btn-sim-reset");
+        if (btnReset) {
+          btnReset.addEventListener("click", () => {
+            simSkippedIdxs = new Set();
+            simFallbackHours = 0;
+            renderCourseDetail(v, course, false);
+          });
+        }
+        elCardBody.querySelectorAll("[data-sim-idx]").forEach((rowBtn) => {
+          rowBtn.addEventListener("click", () => {
+            const idx = parseInt(rowBtn.getAttribute("data-sim-idx") || "-1", 10);
+            if (idx < 0 || idx >= upcoming.length) return;
+            if (simSkippedIdxs.has(idx)) simSkippedIdxs.delete(idx);
+            else simSkippedIdxs.add(idx);
+            renderCourseDetail(v, course, false);
+          });
+        });
+      }
+
       function renderView(nextState) {
         const v = nextState.view || {};
         const screen = v.screen || "loading";
-        const showTabs = screen === "today" || screen === "schedule" || screen === "stats" || screen === "open_alert" || screen === "error" || (screen === "loading" && Boolean(nextState.activeUser));
+        if (screen !== "stats" && selectedCourseKey) {
+          clearCourseDetailSelection();
+        }
+        const showTabs = screen === "today" || screen === "schedule" || screen === "week" || screen === "stats" || screen === "open_alert" || screen === "error" || (screen === "loading" && Boolean(nextState.activeUser));
         const showFooter = screen !== "loading" && screen !== "login";
 
         elSeg.hidden = !showTabs;
@@ -3579,6 +4319,9 @@
           elCheckAgain.className = primaryCheck ? "btn btn-primary btn-md" : "btn btn-secondary btn-md";
           elSwitch.setAttribute("aria-checked", (nextState.prefs && nextState.prefs.refresh_wifi) ? "true" : "false");
           elAutoSwitch.setAttribute("aria-checked", (nextState.prefs && nextState.prefs.auto_checkin_ap) ? "true" : "false");
+          if (elRemindersSwitch) {
+            elRemindersSwitch.setAttribute("aria-checked", (nextState.prefs && nextState.prefs.class_reminders !== false) ? "true" : "false");
+          }
         }
 
         /* Fast in-place progress text update without re-triggering entrance animation */
@@ -3599,6 +4342,12 @@
           kind: v.kind,
           day: v.activeDay,
           dayOffset: v.dayOffset,
+          weekOffset: v.weekOffset,
+          rangeLabel: v.rangeLabel || "",
+          hasWeekend: Boolean(v.hasWeekendClasses),
+          weekDaysKey: (v.days || [])
+            .map((d) => `${d.dateIso}:${d.holiday || ""}:${(d.classes || []).map((c) => `${c.settingId}:${c.badge}:${c.canCheckin ? 1 : 0}`).join(",")}`)
+            .join("|"),
           loading: v.loading,
           headline: v.headline,
           detail: v.detail || "",
@@ -3624,7 +4373,9 @@
           classesKey: (v.classes || [])
             .map((c) => `${c.settingId}:${c.badge}:${c.canCheckin ? 1 : 0}:${c.title || ""}:${c.roomLabel || ""}`)
             .join("|"),
-          statsKey: (v.courses || []).map((c) => `${c.courseCode}:${c.ratePercent}:${c.skipLabel}:${c.meta || ""}`).join("|"),
+          statsKey: (v.courses || [])
+            .map((c) => `${c.courseCode}:${c.ratePercent}:${c.skipLabel}:${c.meta || ""}:${(c.sessions || []).length}`)
+            .join("|"),
           semesterId: v.semesterId || "",
           thresholdPercent: v.thresholdPercent || 80,
           overallRate: v.overallRatePercent,
@@ -3640,26 +4391,30 @@
         if (sig === lastScreenSig) return;
         const nextDayKey = String(v.activeDay || "");
         const nextDayOffset = Number(v.dayOffset || 0);
+        const nextWeekOffset = Number(v.weekOffset || 0);
         const prevTabIdx = DAY_INDEX[lastDayKey];
         const nextTabIdx = DAY_INDEX[nextDayKey];
         let navDir = "";
-        if (screen === "today" || screen === "schedule" || screen === "stats") {
-          if (lastScreen === "today" || lastScreen === "schedule" || lastScreen === "stats") {
-            if (prevTabIdx != null && nextTabIdx != null && prevTabIdx !== nextTabIdx) {
-              navDir = nextTabIdx > prevTabIdx ? "fwd" : "back";
-            } else if (nextDayOffset !== lastDayOffset) {
-              navDir = nextDayOffset > lastDayOffset ? "fwd" : "back";
-            }
+        const tabbedScreens = (s) => s === "today" || s === "schedule" || s === "week" || s === "stats";
+        if (tabbedScreens(screen) && tabbedScreens(lastScreen)) {
+          if (prevTabIdx != null && nextTabIdx != null && prevTabIdx !== nextTabIdx) {
+            navDir = nextTabIdx > prevTabIdx ? "fwd" : "back";
+          } else if (screen === "week" && lastScreen === "week" && nextWeekOffset !== lastWeekOffset) {
+            navDir = nextWeekOffset > lastWeekOffset ? "fwd" : "back";
+          } else if (nextDayOffset !== lastDayOffset) {
+            navDir = nextDayOffset > lastDayOffset ? "fwd" : "back";
           }
         }
         const navChanged =
           screen !== lastScreen ||
           nextDayKey !== lastDayKey ||
-          nextDayOffset !== lastDayOffset;
+          nextDayOffset !== lastDayOffset ||
+          (screen === "week" && nextWeekOffset !== lastWeekOffset);
         lastScreenSig = sig;
         lastScreen = screen;
         lastDayKey = nextDayKey;
         lastDayOffset = nextDayOffset;
+        lastWeekOffset = nextWeekOffset;
         if (navChanged) elCardBody.scrollTop = 0;
 
         const stageCls = navChanged ? "view-stage" : "view-stage no-enter";
@@ -3742,7 +4497,114 @@
           return;
         }
 
+        if (screen === "week") {
+          const allDays = Array.isArray(v.days) ? v.days : [];
+          const showDays = v.hasWeekendClasses ? allDays.slice(0, 7) : allDays.slice(0, 5);
+          const colCount = showDays.length === 7 ? 7 : 5;
+          const headHtml = `
+            <div class="date-strip">
+              <div class="date-nav">
+                <button type="button" class="step-btn" data-step-week="-1" aria-label="Previous week" title="Previous week">${svgChevLeft()}</button>
+                <span class="date-label" style="min-width:96px">${esc(v.rangeLabel || "This Week")}</span>
+                <button type="button" class="step-btn" data-step-week="1" aria-label="Next week" title="Next week">${svgChevRight()}</button>
+                ${v.weekLabel ? `<span class="week-badge">${esc(v.weekLabel)}</span>` : ""}
+                ${!v.isCurrentWeek ? `<button type="button" class="today-jump-btn" data-jump-this-week="1" aria-label="Jump to current week" title="Return to this week">This Week</button>` : ""}
+              </div>
+              <div class="stats-head-right">
+                ${v.offline ? `<span class="pill" data-tone="warn">Offline</span>` : ""}
+                <button type="button" class="step-btn" id="btn-refresh-week" aria-label="Refresh weekly timetable" title="Refresh week"${v.loading ? ' disabled aria-busy="true"' : ""}>${svgRefresh()}</button>
+              </div>
+            </div>`;
+          if (v.loading) {
+            elCardBody.innerHTML = `
+              <div class="${stageCls}"${stageDirAttr}>
+                ${headHtml}
+                <div class="loading-center" style="min-height:190px">
+                  <div class="progress-track" role="progressbar" aria-label="Loading weekly timetable"><div class="progress-fill"></div></div>
+                </div>
+              </div>`;
+          } else {
+            const gridHtml = showDays.length > 0 ? `
+              <div class="week-grid" id="week-grid" data-cols="${colCount}">
+                ${showDays.map((d) => {
+                  const list = Array.isArray(d.classes) ? d.classes : [];
+                  const cardsHtml = list.length > 0
+                    ? list.map((c) => {
+                        const tip = `${c.title || c.courseCode || "Class"} · ${c.timeRange || ""} · ${c.roomName || "Campus"} (${c.badge || ""})`;
+                        return `
+                          <button type="button" class="week-card" data-tone="${esc(c.badgeTone || "neutral")}" data-open="${c.canCheckin ? "true" : "false"}" data-week-checkin="${c.canCheckin ? esc(c.settingId || "") : ""}" data-week-day-offset="${esc(d.dayOffset)}" title="${esc(tip)}">
+                            <div class="week-card-top">
+                              <span class="week-card-time">${esc(c.startClassTime || "")}</span>
+                              ${c.canCheckin ? `<span class="week-card-open">Open</span>` : ""}
+                            </div>
+                            <div class="week-card-code">${esc(c.courseCode || c.title || "Class")}</div>
+                            <div class="week-card-room">${esc(c.roomName || "Campus")}</div>
+                          </button>`;
+                      }).join("")
+                    : `<div class="week-empty">${d.holiday ? esc(d.holiday) : "—"}</div>`;
+                  return `
+                    <div class="week-col" data-today="${d.isToday ? "true" : "false"}">
+                      <button type="button" class="week-day-head" data-week-jump-day="${esc(d.dayOffset)}" title="View ${esc(d.shortDay)} ${esc(d.dayNum)}">
+                        <span class="week-day-name">${esc(d.shortDay || "")}</span>
+                        <span class="week-day-num">${esc(d.dayNum || "")}</span>
+                        ${d.holiday ? `<span class="week-day-hol" title="${esc(d.holiday)}">${esc(d.holiday)}</span>` : ""}
+                      </button>
+                      <div class="week-cards">${cardsHtml}</div>
+                    </div>`;
+                }).join("")}
+              </div>` : `<div class="empty-state">No classes this week</div>`;
+            elCardBody.innerHTML = `<div class="${stageCls}"${stageDirAttr}>${headHtml}${gridHtml}</div>`;
+          }
+
+          elCardBody.querySelectorAll("[data-step-week]").forEach((btn) => {
+            btn.addEventListener("click", () => {
+              const delta = parseInt(btn.getAttribute("data-step-week") || "0", 10);
+              if (delta) sendAction("step_week", { delta: delta });
+            });
+          });
+          const btnThisWeek = elCardBody.querySelector("[data-jump-this-week]");
+          if (btnThisWeek) {
+            btnThisWeek.addEventListener("click", () => sendAction("load_week", { weekOffset: 0, forceRefresh: false }));
+          }
+          const btnRefWeek = document.getElementById("btn-refresh-week");
+          if (btnRefWeek) {
+            btnRefWeek.addEventListener("click", () => {
+              btnRefWeek.classList.remove("is-spinning");
+              void btnRefWeek.offsetWidth;
+              btnRefWeek.classList.add("is-spinning");
+              sendAction("load_week", { weekOffset: Number(v.weekOffset || 0), forceRefresh: true });
+            });
+          }
+          elCardBody.querySelectorAll("[data-week-jump-day]").forEach((btn) => {
+            btn.addEventListener("click", () => {
+              const off = parseInt(btn.getAttribute("data-week-jump-day") || "0", 10);
+              sendAction("load_day", { dayOffset: off, forceRefresh: false });
+            });
+          });
+          elCardBody.querySelectorAll(".week-card").forEach((cardBtn) => {
+            cardBtn.addEventListener("click", () => {
+              const openSid = cardBtn.getAttribute("data-week-checkin") || "";
+              if (cardBtn.getAttribute("data-open") === "true" && openSid) {
+                sendAction("checkin", { targetSettingId: openSid });
+                return;
+              }
+              const off = parseInt(cardBtn.getAttribute("data-week-day-offset") || "0", 10);
+              sendAction("load_day", { dayOffset: off, forceRefresh: false });
+            });
+          });
+          return;
+        }
+
         if (screen === "stats") {
+          const courses = Array.isArray(v.courses) ? v.courses : [];
+          if (!v.loading && selectedCourseKey) {
+            const matchedCourse = courses.find((c) => courseKeyOf(c) === selectedCourseKey);
+            if (matchedCourse) {
+              renderCourseDetail(v, matchedCourse, false);
+              return;
+            }
+            clearCourseDetailSelection();
+          }
           const sem = v.semesterId || "";
           const wkLbl = v.weekLabel || "";
           const thresh = v.thresholdPercent || 80;
@@ -3771,7 +4633,6 @@
               </div>`;
             return;
           }
-          const courses = Array.isArray(v.courses) ? v.courses : [];
           const animateBars = navChanged && !prefersReducedMotion();
           let listHtml = `<div class="empty-state">No attendance records yet</div>`;
           if (courses.length > 0) {
@@ -3780,13 +4641,15 @@
               const pct = hasPct ? Math.max(0, Math.min(100, Math.round(Number(c.ratePercent)))) : 0;
               const ratio = (pct / 100).toFixed(4);
               const fillTone = c.rateTone || "neutral";
+              const cKey = courseKeyOf(c);
               return `
-                <div class="stat-row" style="--row-i:${Math.min(i, 5)}">
+                <div class="stat-row is-interactive" role="button" tabindex="0" data-course-key="${esc(cKey)}" style="--row-i:${Math.min(i, 5)}">
                   <div class="stat-top">
                     <div class="stat-title" title="${esc(c.title)}">${esc(c.title)}</div>
                     <div class="stat-right">
                       <span class="stat-pct" data-tone="${esc(fillTone)}"${hasPct && animateBars ? ` data-count-to="${pct}"` : ""}>${esc(c.rateLabel || "N/A")}</span>
                       <span class="pill" data-tone="${esc(c.skipTone || "neutral")}">${esc(c.skipLabel || "N/A")}</span>
+                      <span class="stat-chev" aria-hidden="true">${svgChevRight()}</span>
                     </div>
                   </div>
                   <div class="stat-bar-track" aria-hidden="true">
@@ -3798,6 +4661,25 @@
             }).join("")}</div>`;
           }
           elCardBody.innerHTML = `<div class="${stageCls}"${stageDirAttr}>${headHtml}${listHtml}</div>`;
+          elCardBody.querySelectorAll("[data-course-key]").forEach((rowEl) => {
+            const openDetail = () => {
+              const key = rowEl.getAttribute("data-course-key") || "";
+              const target = courses.find((c) => courseKeyOf(c) === key);
+              if (!target) return;
+              selectedCourseKey = key;
+              simSkippedIdxs = new Set();
+              simFallbackHours = 0;
+              elCardBody.scrollTop = 0;
+              renderCourseDetail(v, target, true);
+            };
+            rowEl.addEventListener("click", openDetail);
+            rowEl.addEventListener("keydown", (e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                openDetail();
+              }
+            });
+          });
           if (animateBars) {
             requestAnimationFrame(() => {
               requestAnimationFrame(() => {

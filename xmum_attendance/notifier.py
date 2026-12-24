@@ -181,6 +181,38 @@ def compute_next_poll_delay(
     return min(float(day_done_interval), max(float(active_interval), float(secs_to_rollover))), None
 
 
+def select_reminder_classes(
+    classes: List[Dict[str, Any]],
+    now_hhmm: str,
+    *,
+    today_iso: Optional[str] = None,
+    lead_minutes: int = 10,
+) -> List[Tuple[Dict[str, Any], int]]:
+    """Return ``(class, minutes_until_start)`` for upcoming unsigned classes starting within ``lead_minutes``."""
+    now_m = _hhmm_to_minutes(now_hhmm)
+    lead = max(1, int(lead_minutes))
+    if now_m is None:
+        return []
+    out: List[Tuple[Dict[str, Any], int]] = []
+    for c in classes or []:
+        if (
+            is_signed_in(c)
+            or is_open_for_student(c, today_iso=today_iso, now_hhmm=now_hhmm)
+            or get_status_code(c) == "2"
+            or _is_truthy_flag(c.get("teacherMarkedAbsentLocked"))
+            or is_class_ended(c, today_iso=today_iso, now_hhmm=now_hhmm)
+        ):
+            continue
+        start_m = _hhmm_to_minutes(str(c.get("startClassTime") or c.get("startTime") or ""))
+        if start_m is None:
+            continue
+        diff = start_m - now_m
+        if 0 < diff <= lead:
+            out.append((c, diff))
+    out.sort(key=lambda item: item[1])
+    return out
+
+
 class AttendanceWatcher:
     """Polls today's schedule in read-only mode (8s near/during class, sleeps until 10 min before next class otherwise)."""
 
@@ -190,6 +222,7 @@ class AttendanceWatcher:
         password: str,
         *,
         on_open_classes: Optional[Callable[[List[Dict[str, Any]], List[Dict[str, Any]]], None]] = None,
+        on_upcoming_class: Optional[Callable[[Dict[str, Any], int], None]] = None,
         on_status_update: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_error: Optional[Callable[[Exception], None]] = None,
         active_interval: float = 8.0,
@@ -200,6 +233,7 @@ class AttendanceWatcher:
         active_error_cap: float = 60.0,
         wake_check_interval: float = 60.0,
         lead_minutes: int = 10,
+        reminder_minutes: int = 10,
         session_refresh_age_sec: float = 3.5 * 3600.0,
         initial_session: Optional[Dict[str, Any]] = None,
         initial_semester_id: Optional[str] = None,
@@ -212,6 +246,7 @@ class AttendanceWatcher:
         self.username = username
         self.password = password
         self.on_open_classes = on_open_classes
+        self.on_upcoming_class = on_upcoming_class
         self.on_status_update = on_status_update
         self.on_error = on_error
         self.active_interval = float(active_interval)
@@ -222,6 +257,7 @@ class AttendanceWatcher:
         self.active_error_cap = float(active_error_cap)
         self.wake_check_interval = max(0.01, float(wake_check_interval))
         self.lead_minutes = int(lead_minutes)
+        self.reminder_minutes = max(1, int(reminder_minutes))
         self.session_refresh_age_sec = max(60.0, float(session_refresh_age_sec))
         self.check_fn = check_fn
         self.login_fn = login_fn
@@ -230,6 +266,7 @@ class AttendanceWatcher:
         self.time_fn = time_fn
 
         self.notified_keys: Set[str] = set()
+        self.reminded_keys: Set[str] = set()
         self._last_date: str = ""
         # Clone any seeded session onto its own HttpTransport so stop() never closes caller's transport.
         seeded_sess: Optional[Dict[str, Any]] = None
@@ -283,6 +320,7 @@ class AttendanceWatcher:
         prev_same_day_classes = list(self._last_classes) if self._last_date == date_now else []
         if self._last_date and date_now != self._last_date:
             self.notified_keys.clear()
+            self.reminded_keys.clear()
             self._last_classes = []
         self._last_date = date_now
 
@@ -333,6 +371,28 @@ class AttendanceWatcher:
             )
             if self.on_open_classes is not None and not evt.is_set():
                 self.on_open_classes(newly_opened, classes)
+
+        if self.on_upcoming_class is not None and not evt.is_set():
+            open_ids = {
+                str(c.get("settingId") or f"{c.get('courseCode') or ''}:{c.get('startClassTime') or ''}")
+                for c in open_list
+            }
+            for cls_up, mins_until in select_reminder_classes(
+                classes,
+                now_hhmm,
+                today_iso=date_now,
+                lead_minutes=self.reminder_minutes,
+            ):
+                up_id = str(cls_up.get("settingId") or f"{cls_up.get('courseCode') or ''}:{cls_up.get('startClassTime') or ''}")
+                if up_id in open_ids:
+                    continue
+                rkey = f"{date_iso}:{cls_up.get('courseCode') or ''}:{cls_up.get('startClassTime') or ''}"
+                if rkey not in self.reminded_keys:
+                    self.reminded_keys.add(rkey)
+                    try:
+                        self.on_upcoming_class(cls_up, mins_until)
+                    except Exception:
+                        pass
 
         if self.on_status_update is not None and not evt.is_set():
             self.on_status_update(outcome)

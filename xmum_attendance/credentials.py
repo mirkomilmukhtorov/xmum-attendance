@@ -1447,6 +1447,7 @@ _DEFAULT_PREFS: Dict[str, Any] = {
     "sync_room_ap": True,
     "auto_checkin_ap": False,
     "auto_update": True,
+    "class_reminders": True,
 }
 
 

@@ -23,6 +23,8 @@ from .client import (
     PORTAL_ATTENDANCE_URL,
     AuthError,
     HttpTransport,
+    build_course_sessions,
+    build_week_schedule,
     classify_class_badge,
     close_session,
     fetch_academic_calendar,
@@ -69,7 +71,7 @@ from .room_ap import (
     request_macos_location_access,
     send_active_heartbeat,
 )
-from ._platform import is_campus_ssid, resource_path as _resource_path
+from ._platform import is_campus_ssid, parse_hhmm_minutes, resource_path as _resource_path
 from .updater import (
     apply_update,
     can_auto_update,
@@ -218,6 +220,7 @@ class DesktopController:
         args: Any,
         *,
         on_tray_status: Optional[Callable[[str, str], None]] = None,
+        on_tray_details: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_restore_window: Optional[Callable[[], None]] = None,
         on_quit: Optional[Callable[[], None]] = None,
         on_request_location: Optional[Callable[[], None]] = None,
@@ -264,6 +267,7 @@ class DesktopController:
     ) -> None:
         self.args = args
         self._on_tray_status = on_tray_status
+        self._on_tray_details = on_tray_details
         self._on_restore_window = on_restore_window
         self._on_quit = on_quit
         self._on_request_location = on_request_location
@@ -385,7 +389,11 @@ class DesktopController:
         self._saved_accounts_cache: List[str] = []
         self._active_req_id = 0
         self._active_offset = 0
+        self._active_week_offset = 0
         self._auto_checked_ids: set[str] = set()
+        self._reminded_class_keys: set[str] = set()
+        self._last_tray_status: str = "XMUM Attendance"
+        self._last_tray_symbol: str = "checkmark.circle"
         self._watcher: Optional[Any] = None
         self._bg_watch_cleaned = False
         self._update_raw: Optional[Dict[str, Any]] = None
@@ -440,12 +448,111 @@ class DesktopController:
         self._seq += 1
         self._cond.notify_all()
 
+    def _format_minutes_delta(self, mins: int) -> str:
+        m = max(1, int(mins))
+        h, rem = divmod(m, 60)
+        if h > 0 and rem > 0:
+            return f"{h}h {rem}m"
+        if h > 0:
+            return f"{h}h"
+        return f"{rem}m"
+
+    def _build_tray_details(
+        self,
+        *,
+        status_override: Optional[str] = None,
+        symbol_override: Optional[str] = None,
+        now_tuple: Optional[Tuple[str, str, int, int]] = None,
+    ) -> Dict[str, Any]:
+        today_iso, now_hhmm, _, _ = now_tuple or get_kl_now()
+        now_m = parse_hhmm_minutes(now_hhmm)
+        with self._cond:
+            status_txt = status_override if status_override is not None else self._last_tray_status
+            symbol_txt = symbol_override if symbol_override is not None else self._last_tray_symbol
+            last_view = self._last_today.get("view") or {}
+            if last_view.get("dateIso") == today_iso and self._last_today.get("raw_classes") is not None:
+                classes = list(self._last_today.get("raw_classes") or [])
+            else:
+                cached = self._schedule_cache.get(today_iso)
+                classes = list(cached.get("classes") or []) if isinstance(cached, dict) else []
+            stats_snap = dict(self._stats_cache) if isinstance(self._stats_cache, dict) else None
+
+        open_list = select_open_classes(classes, today_iso=today_iso, now_hhmm=now_hhmm)
+        next_line = ""
+        if open_list:
+            c0 = open_list[0]
+            code0 = str(c0.get("courseCode") or c0.get("courseName") or "Class").strip()
+            room0 = str(c0.get("roomName") or "Campus").strip() or "Campus"
+            next_line = f"OPEN now: {code0} · {room0}"
+        else:
+            upcoming_pair: Optional[Tuple[int, Dict[str, Any]]] = None
+            live_signed: Optional[Dict[str, Any]] = None
+            for c in classes:
+                s_m = parse_hhmm_minutes(c.get("startClassTime") or c.get("startTime") or "")
+                e_m = parse_hhmm_minutes(c.get("endClassTime") or c.get("endTime") or "")
+                if now_m is not None and s_m is not None and s_m > now_m and not is_signed_in(c) and get_status_code(c) != "2":
+                    diff = s_m - now_m
+                    if upcoming_pair is None or diff < upcoming_pair[0]:
+                        upcoming_pair = (diff, c)
+                elif now_m is not None and s_m is not None and e_m is not None and s_m <= now_m <= e_m and is_signed_in(c):
+                    live_signed = c
+            if upcoming_pair is not None:
+                diff_m, nxt = upcoming_pair
+                code_n = str(nxt.get("courseCode") or nxt.get("courseName") or "Class").strip()
+                room_n = str(nxt.get("roomName") or "Campus").strip() or "Campus"
+                start_n = str(nxt.get("startClassTime") or "").strip()[:5]
+                next_line = f"Next: {code_n} · {start_n} ({room_n}, in {self._format_minutes_delta(diff_m)})"
+            elif live_signed is not None:
+                code_l = str(live_signed.get("courseCode") or live_signed.get("courseName") or "Class").strip()
+                room_l = str(live_signed.get("roomName") or "Campus").strip() or "Campus"
+                next_line = f"In class: {code_l} · {room_l} (Signed in)"
+            elif classes:
+                next_line = "No more classes today"
+            else:
+                next_line = "No classes today"
+
+        stats_line = ""
+        if stats_snap is not None and stats_snap.get("overallRatePercent") is not None:
+            avg = stats_snap.get("overallRatePercent")
+            risk = int(stats_snap.get("atRiskCount") or 0)
+            tail = f"{risk} at risk" if risk > 0 else "All safe"
+            stats_line = f"Stats: {avg}% avg · {tail}"
+
+        return {
+            "status": status_txt,
+            "symbol": symbol_txt,
+            "nextClass": next_line,
+            "statsSummary": stats_line,
+            "hasOpen": bool(open_list),
+        }
+
+    def _emit_tray_details(
+        self,
+        *,
+        status_override: Optional[str] = None,
+        symbol_override: Optional[str] = None,
+    ) -> None:
+        if self._on_tray_details is None:
+            return
+        try:
+            details = self._build_tray_details(
+                status_override=status_override,
+                symbol_override=symbol_override,
+            )
+            self._on_tray_details(details)
+        except Exception:
+            pass
+
     def _set_tray(self, text: str, symbol: str) -> None:
+        with self._cond:
+            self._last_tray_status = text
+            self._last_tray_symbol = symbol
         if self._on_tray_status is not None:
             try:
                 self._on_tray_status(text, symbol)
             except Exception:
                 pass
+        self._emit_tray_details(status_override=text, symbol_override=symbol)
 
     def _refresh_account_cache(self) -> Tuple[str, str]:
         try:
@@ -638,6 +745,7 @@ class DesktopController:
                 "prefs": {
                     "refresh_wifi": bool(self._prefs.get("refresh_wifi", True)),
                     "auto_checkin_ap": bool(self._prefs.get("auto_checkin_ap", False)),
+                    "class_reminders": bool(self._prefs.get("class_reminders", True)),
                 },
                 "activeUser": self._active_user_cache,
                 "savedAccounts": list(self._saved_accounts_cache),
@@ -755,6 +863,45 @@ class DesktopController:
                 pass
         return "alert"
 
+    def _handle_upcoming_class(self, cls: Dict[str, Any], mins_until: int) -> bool:
+        """Send a pre-class reminder notification when reminders are enabled."""
+        if self._stop_event.is_set() or not bool(self._prefs.get("class_reminders", True)):
+            return False
+        today_iso = get_kl_now()[0]
+        code = str(cls.get("courseCode") or "").strip()
+        name = str(cls.get("courseName") or "").strip()
+        start_t = str(cls.get("startClassTime") or cls.get("startTime") or "").strip()[:5]
+        room = str(cls.get("roomName") or "Campus").strip() or "Campus"
+        rkey = f"{today_iso}:{code or name}:{start_t}"
+        risk_note = ""
+        with self._cond:
+            if rkey in self._reminded_class_keys:
+                return False
+            self._reminded_class_keys.add(rkey)
+            stats_snap = self._stats_cache if isinstance(self._stats_cache, dict) else None
+            if stats_snap is not None:
+                for sc in stats_snap.get("courses") or []:
+                    if not isinstance(sc, dict):
+                        continue
+                    cid_m = str(cls.get("courseId") or "").strip()
+                    if (cid_m and str(sc.get("courseId") or "").strip() == cid_m) or (
+                        code and str(sc.get("courseCode") or "").strip() == code
+                    ):
+                        if sc.get("skipTone") in ("danger", "warn") and sc.get("skipLabel"):
+                            risk_note = f" · {sc['skipLabel']}"
+                        break
+        label = " ".join(p for p in (code, name) if p) or "Class"
+        mins_lbl = max(1, int(mins_until))
+        time_part = f" at {start_t}" if start_t else ""
+        try:
+            self._notify_fn(
+                f"Class in {mins_lbl} min",
+                f"{label} ({room}) starts{time_part}{risk_note}.",
+            )
+            return True
+        except Exception:
+            return False
+
     def _start_watcher(self, *, seed_open: bool = False) -> None:
         self._stop_watcher()
         if not self._enable_bg or self._stop_event.is_set():
@@ -766,8 +913,27 @@ class DesktopController:
         def on_open(newly_opened: List[Dict[str, Any]], all_classes: List[Dict[str, Any]]) -> None:
             self._handle_watcher_open(newly_opened, all_classes)
 
+        def on_upcoming(cls: Dict[str, Any], mins_until: int) -> None:
+            self._handle_upcoming_class(cls, mins_until)
+
+        def on_status(outcome: Dict[str, Any]) -> None:
+            classes = list((outcome or {}).get("classes") or [])
+            date_iso = str((outcome or {}).get("date_iso") or get_kl_now()[0])
+            if classes:
+                with self._cond:
+                    self._schedule_cache[date_iso] = {
+                        "date_iso": date_iso,
+                        "classes": classes,
+                        "semester_id": self._semester_id,
+                        "session": self._session,
+                        "fetched_at": time.monotonic(),
+                    }
+                    if isinstance(self._last_today, dict) and (self._last_today.get("view") or {}).get("dateIso") == date_iso:
+                        self._last_today["raw_classes"] = classes
+            self._emit_tray_details()
+
         try:
-            # Controller handles notifications inside _handle_watcher_open to avoid duplicates on auto check-in.
+            # Controller handles notifications inside _handle_watcher_open / _handle_upcoming_class.
             with self._cond:
                 seed_sess = self._session
                 seed_sem = self._semester_id
@@ -776,6 +942,8 @@ class DesktopController:
                     u,
                     p,
                     on_open_classes=on_open,
+                    on_upcoming_class=on_upcoming,
+                    on_status_update=on_status,
                     notify_fn=lambda _t, _m: True,
                     initial_session=seed_sess,
                     initial_semester_id=seed_sem,
@@ -822,6 +990,47 @@ class DesktopController:
         if wk is not None:
             return f"W{wk}"
         return ""
+
+    def _collect_schedule_map_locked(self) -> Dict[str, List[Dict[str, Any]]]:
+        today_iso = get_kl_now()[0]
+        by_date: Dict[str, List[Dict[str, Any]]] = {}
+        for d, entry in self._schedule_cache.items():
+            if isinstance(entry, dict):
+                by_date[d] = list(entry.get("classes") or [])
+        last_view = self._last_today.get("view") or {}
+        if last_view.get("dateIso") == today_iso and self._last_today.get("raw_classes") is not None:
+            by_date[today_iso] = list(self._last_today.get("raw_classes") or [])
+        return by_date
+
+    def _attach_course_sessions_locked(self, courses: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Ensure every course summary carries chronological sessions (falling back to cached semester days)."""
+        if not courses:
+            return []
+        need_any = any(not isinstance(c.get("sessions"), list) or not c.get("sessions") for c in courses if isinstance(c, dict))
+        all_rows: List[Dict[str, Any]] = []
+        if need_any:
+            for d, rows in self._collect_schedule_map_locked().items():
+                for r in rows:
+                    if isinstance(r, dict):
+                        if r.get("arrangeDate"):
+                            all_rows.append(r)
+                        else:
+                            all_rows.append(dict(r, arrangeDate=d))
+        out: List[Dict[str, Any]] = []
+        for c in courses:
+            if not isinstance(c, dict):
+                continue
+            item = dict(c)
+            if (not isinstance(item.get("sessions"), list) or not item.get("sessions")) and all_rows:
+                item["sessions"] = build_course_sessions(
+                    all_rows,
+                    course_id=str(item.get("courseId") or ""),
+                    course_code=str(item.get("courseCode") or ""),
+                )
+            elif not isinstance(item.get("sessions"), list):
+                item["sessions"] = []
+            out.append(item)
+        return out
 
     def _index_semester_classes_locked(
         self,
@@ -964,18 +1173,18 @@ class DesktopController:
                                 self._view["weekLabel"] = wk_lbl
                                 changed = True
                     if isinstance(stats_res, dict):
+                        self._index_semester_classes_locked(
+                            stats_res.get("semesterClasses"),
+                            calendar=(cal if valid_cal else self._calendar_cache),
+                        )
                         payload = {
                             "semesterId": str(stats_res.get("semesterId") or self._semester_id or ""),
                             "thresholdPercent": int(stats_res.get("thresholdPercent") or 80),
                             "overallRatePercent": stats_res.get("overallRatePercent"),
                             "atRiskCount": int(stats_res.get("atRiskCount") or 0),
-                            "courses": list(stats_res.get("courses") or []),
+                            "courses": self._attach_course_sessions_locked(list(stats_res.get("courses") or [])),
                         }
                         self._stats_cache = dict(payload)
-                        self._index_semester_classes_locked(
-                            stats_res.get("semesterClasses"),
-                            calendar=(cal if valid_cal else self._calendar_cache),
-                        )
                         if self._view.get("screen") == "stats":
                             self._view = {
                                 "screen": "stats",
@@ -987,11 +1196,28 @@ class DesktopController:
                                 **payload,
                             }
                             changed = True
+                        elif self._view.get("screen") == "week":
+                            week_data = build_week_schedule(
+                                self._collect_schedule_map_locked(),
+                                week_offset=self._active_week_offset,
+                                calendar=(cal if valid_cal else self._calendar_cache),
+                            )
+                            self._view = {
+                                "screen": "week",
+                                "activeDay": "week",
+                                "dayOffset": self._active_offset,
+                                "loading": False,
+                                "offline": False,
+                                **week_data,
+                            }
+                            changed = True
                     persist_user = self._active_user_cache if (valid_cal or isinstance(stats_res, dict)) else ""
                     if changed:
                         self._emit_locked()
                 if persist_user:
                     self._persist_offline_cache(persist_user)
+                if isinstance(stats_res, dict):
+                    self._emit_tray_details()
 
         threading.Thread(target=bg, daemon=True).start()
 
@@ -1849,8 +2075,10 @@ class DesktopController:
     def _reset_account_session_locked(self) -> None:
         self._previous_view = None
         self._previous_offset = 0
+        self._active_week_offset = 0
         self._previous_user = ""
         self._auto_checked_ids.clear()
+        self._reminded_class_keys.clear()
         close_session(self._session)
         self._session = None
         self._semester_id = None
@@ -2519,7 +2747,7 @@ class DesktopController:
 
         if day_offset is not None:
             try:
-                delta = max(-14, min(14, int(day_offset)))
+                delta = max(-60, min(60, int(day_offset)))
             except (TypeError, ValueError):
                 delta = 0
         else:
@@ -2737,6 +2965,7 @@ class DesktopController:
                 self._active_req_id += 1
                 self._checkin_in_flight = False
                 cached = {k: v for k, v in self._stats_cache.items() if k != "_offline"}
+                cached["courses"] = self._attach_course_sessions_locked(list(cached.get("courses") or []))
                 self._view = {
                     "screen": "stats",
                     "activeDay": "stats",
@@ -2783,15 +3012,15 @@ class DesktopController:
                         self._session = res.get("session")
                     if res.get("semesterId"):
                         self._semester_id = str(res["semesterId"])
+                    self._index_semester_classes_locked(res.get("semesterClasses"))
                     payload = {
                         "semesterId": str(res.get("semesterId") or self._semester_id or ""),
                         "thresholdPercent": int(res.get("thresholdPercent") or 80),
                         "overallRatePercent": res.get("overallRatePercent"),
                         "atRiskCount": int(res.get("atRiskCount") or 0),
-                        "courses": list(res.get("courses") or []),
+                        "courses": self._attach_course_sessions_locked(list(res.get("courses") or [])),
                     }
                     self._stats_cache = dict(payload)
-                    self._index_semester_classes_locked(res.get("semesterClasses"))
                     self._view = {
                         "screen": "stats",
                         "activeDay": "stats",
@@ -2801,6 +3030,7 @@ class DesktopController:
                         **payload,
                     }
                     self._emit_locked()
+                self._emit_tray_details()
                 self._persist_portal_session(username, self._session, self._semester_id)
                 self._persist_offline_cache(username)
                 self._ensure_calendar_bg(self._session, self._semester_id)
@@ -2829,6 +3059,7 @@ class DesktopController:
                         return
                     if self._stats_cache is not None:
                         cached = {k: v for k, v in self._stats_cache.items() if k != "_offline"}
+                        cached["courses"] = self._attach_course_sessions_locked(list(cached.get("courses") or []))
                         self._view = {
                             "screen": "stats",
                             "activeDay": "stats",
@@ -2844,6 +3075,158 @@ class DesktopController:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def load_week(self, *, week_offset: int = 0, force_refresh: bool = False) -> None:
+        from .app import _auth_error_headline
+
+        try:
+            w_off = max(-8, min(8, int(week_offset)))
+        except (TypeError, ValueError):
+            w_off = 0
+
+        username, password = self._get_active_creds()
+        if not username or not password:
+            self.show_login()
+            return
+        self._hydrate_offline_cache(username)
+        self._hydrate_portal_session(username)
+
+        with self._cond:
+            self._startup_update_gate = False
+            self._active_week_offset = w_off
+            sched_map = self._collect_schedule_map_locked()
+            has_multi_day = len(sched_map) > 1 or (self._stats_cache is not None and not self._stats_cache.get("_offline"))
+            if not force_refresh and has_multi_day:
+                self._active_req_id += 1
+                self._checkin_in_flight = False
+                week_data = build_week_schedule(
+                    sched_map,
+                    week_offset=w_off,
+                    calendar=self._calendar_cache,
+                )
+                is_offline = bool(
+                    self._stats_cache is not None and self._stats_cache.get("_offline")
+                ) and all(
+                    bool((self._schedule_cache.get(d["dateIso"]) or {}).get("offline", True))
+                    for d in week_data["days"]
+                    if d["dateIso"] in self._schedule_cache
+                )
+                self._view = {
+                    "screen": "week",
+                    "activeDay": "week",
+                    "dayOffset": self._active_offset,
+                    "loading": False,
+                    "offline": is_offline,
+                    **week_data,
+                }
+                self._emit_locked()
+                return
+
+            self._active_req_id += 1
+            self._checkin_in_flight = False
+            req_id = self._active_req_id
+            cur_session = self._session
+            cur_sem = self._semester_id
+            preview_week = build_week_schedule(
+                sched_map,
+                week_offset=w_off,
+                calendar=self._calendar_cache,
+            )
+            self._view = {
+                "screen": "week",
+                "activeDay": "week",
+                "dayOffset": self._active_offset,
+                "loading": True,
+                "offline": False,
+                **preview_week,
+            }
+            self._emit_locked()
+
+        def worker() -> None:
+            try:
+                res = self._fetch_stats_fn(
+                    username,
+                    password,
+                    session=cur_session,
+                    semester_id=cur_sem,
+                )
+                with self._cond:
+                    if req_id != self._active_req_id or self._stop_event.is_set():
+                        return
+                    if res.get("session") is not None:
+                        self._session = res.get("session")
+                    if res.get("semesterId"):
+                        self._semester_id = str(res["semesterId"])
+                    self._index_semester_classes_locked(res.get("semesterClasses"))
+                    payload = {
+                        "semesterId": str(res.get("semesterId") or self._semester_id or ""),
+                        "thresholdPercent": int(res.get("thresholdPercent") or 80),
+                        "overallRatePercent": res.get("overallRatePercent"),
+                        "atRiskCount": int(res.get("atRiskCount") or 0),
+                        "courses": self._attach_course_sessions_locked(list(res.get("courses") or [])),
+                    }
+                    self._stats_cache = dict(payload)
+                    week_data = build_week_schedule(
+                        self._collect_schedule_map_locked(),
+                        week_offset=w_off,
+                        calendar=self._calendar_cache,
+                    )
+                    self._view = {
+                        "screen": "week",
+                        "activeDay": "week",
+                        "dayOffset": self._active_offset,
+                        "loading": False,
+                        "offline": False,
+                        **week_data,
+                    }
+                    self._emit_locked()
+                self._emit_tray_details()
+                self._persist_portal_session(username, self._session, self._semester_id)
+                self._persist_offline_cache(username)
+                self._ensure_calendar_bg(self._session, self._semester_id)
+            except AuthError as exc:
+                with self._cond:
+                    if req_id != self._active_req_id:
+                        return
+                    close_session(self._session)
+                    self._session = None
+                    self._creds_cache = ("", "")
+                try:
+                    self._clear_session_cache(username)
+                except Exception:
+                    pass
+                self._show_error(
+                    _auth_error_headline(exc),
+                    str(exc),
+                    is_auth_error=True,
+                    auth_user=username,
+                    cas_code=getattr(exc, "cas_code", ""),
+                    req_id=req_id,
+                )
+            except Exception as exc:
+                with self._cond:
+                    if req_id != self._active_req_id:
+                        return
+                    sched_fb = self._collect_schedule_map_locked()
+                    if sched_fb:
+                        week_fb = build_week_schedule(
+                            sched_fb,
+                            week_offset=w_off,
+                            calendar=self._calendar_cache,
+                        )
+                        self._view = {
+                            "screen": "week",
+                            "activeDay": "week",
+                            "dayOffset": self._active_offset,
+                            "loading": False,
+                            "offline": True,
+                            **week_fb,
+                        }
+                        self._emit_locked()
+                        return
+                self._show_error("Week schedule error", str(exc), req_id=req_id)
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def handle_action(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         action = str(payload.get("action") or "").strip()
 
@@ -2856,6 +3239,23 @@ class DesktopController:
 
         if action == "load_stats":
             self.load_attendance_stats(force_refresh=bool(payload.get("forceRefresh", False)))
+            return {"ok": True}
+
+        if action == "load_week":
+            self.load_week(
+                week_offset=payload.get("weekOffset", 0),
+                force_refresh=bool(payload.get("forceRefresh", False)),
+            )
+            return {"ok": True}
+
+        if action == "step_week":
+            try:
+                step = int(payload.get("delta") or 0)
+            except (TypeError, ValueError):
+                step = 0
+            step = -1 if step < 0 else (1 if step > 0 else 0)
+            if step != 0:
+                self.load_week(week_offset=self._active_week_offset + step)
             return {"ok": True}
 
         if action == "load_day":
@@ -2874,7 +3274,12 @@ class DesktopController:
                 step = 0
             step = -1 if step < 0 else (1 if step > 0 else 0)
             if step != 0:
-                self.load_schedule_day(day_offset=self._active_offset + step)
+                with self._cond:
+                    cur_screen = self._view.get("screen")
+                if cur_screen == "week":
+                    self.load_week(week_offset=self._active_week_offset + step)
+                else:
+                    self.load_schedule_day(day_offset=self._active_offset + step)
             return {"ok": True}
 
         if action == "open_portal":
@@ -3022,8 +3427,8 @@ class DesktopController:
 
         if action == "set_pref":
             key = str(payload.get("key") or "")
-            if key in ("refresh_wifi", "auto_checkin_ap", "auto_update"):
-                default_val = key in ("refresh_wifi", "auto_update")
+            if key in ("refresh_wifi", "auto_checkin_ap", "auto_update", "class_reminders"):
+                default_val = key in ("refresh_wifi", "auto_update", "class_reminders")
                 with self._cond:
                     self._prefs[key] = bool(payload.get("value", default_val))
                     try:
