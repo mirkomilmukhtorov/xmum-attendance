@@ -9021,6 +9021,249 @@ const mod = require({json.dumps(str(ios_script))});
         html_src = (Path(__file__).resolve().parent.parent / "xmum_attendance" / "ui_assets" / "desktop.html").read_text(encoding="utf-8")
         self.assertIn('screen === "loading" && Boolean(nextState.activeUser)', html_src)
 
+    def test_startup_update_on_open_before_checkin_and_fallbacks(self):
+        """Auto-update checks and installs on open BEFORE check-in, falling back cleanly if up-to-date/offline/failed."""
+        from xmum_attendance.desktop_bridge import DesktopController
+        from xmum_attendance.updater import check_for_update
+
+        # 0. check_for_update respects attempts=1 for fast-fail startup checks
+        fetch_calls = []
+
+        def failing_fetch(_u, _h, _t):
+            fetch_calls.append(1)
+            raise TimeoutError("timed out")
+
+        with self.assertRaises(TimeoutError):
+            check_for_update(current_version="1.9.32", fetch_fn=failing_fetch, timeout=0.5, attempts=1, raise_on_error=True)
+        self.assertEqual(len(fetch_calls), 1)
+
+        class _NoopObserver:
+            def __init__(self, _cb):
+                pass
+
+            def start(self):
+                return False
+
+            def stop(self):
+                pass
+
+        args = argparse.Namespace(
+            reset=False, no_ap_sync=True, no_wifi_refresh=True, no_wifi_switch=True, status=False, code="", ap_hud=False
+        )
+        upd_meta = {
+            "version": "2.0.0",
+            "tag": "v2.0.0",
+            "asset_url": "https://github.com/mirkomilmukhtorov/xmum-attendance/releases/download/v2.0.0/XMUM-Attendance-macOS.dmg",
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp) / "Attendance.app"
+            staged_app = Path(tmp) / "stage" / "Attendance.app"
+            app_dir.mkdir()
+            staged_app.mkdir(parents=True)
+
+            # 1. Update available on open -> downloads, stages, commits & quits immediately WITHOUT running check-in
+            checkin_calls_1 = []
+            commits_1 = []
+            quits_1 = []
+
+            ctrl1 = DesktopController(
+                args,
+                on_quit=lambda: quits_1.append(True),
+                checkin_runner=lambda *a, **kw: (checkin_calls_1.append(True), (None, {}))[1],
+                load_creds_fn=lambda: ("DSC2502221", "pw"),
+                list_accounts_fn=lambda: ["DSC2502221"],
+                load_prefs_fn=lambda: {"refresh_wifi": False, "auto_checkin_ap": False, "auto_update": True},
+                save_prefs_fn=lambda _p: None,
+                load_schedule_cache_fn=lambda _u: None,
+                save_schedule_cache_fn=lambda _u, _s: None,
+                load_session_cache_fn=lambda _u, **_kw: None,
+                save_session_cache_fn=lambda *_a, **_kw: None,
+                wifi_info_fn=lambda: {},
+                wifi_observer_cls=_NoopObserver,
+                heartbeat_fn=lambda **_kw: None,
+                update_check_fn=lambda current_version="": dict(upd_meta),
+                update_stage_fn=lambda info, **_kw: {
+                    "status": "staged",
+                    "mode": "macos_app",
+                    "version": info["version"],
+                    "app_path": str(app_dir),
+                    "staged_app": str(staged_app),
+                    "tmp_dir": str(staged_app.parent),
+                },
+                update_commit_fn=lambda staged, *, relaunch=True: (
+                    commits_1.append({"version": staged["version"], "relaunch": relaunch}),
+                    {"status": "restarting", "message": "Restarting…"},
+                )[1],
+                can_auto_update_fn=lambda: True,
+                updater_state_path=Path(tmp) / "u1.json",
+                auto_restart_delay=5.0,
+                update_poll_interval=3600.0,
+                enable_background_threads=True,
+            )
+            try:
+                ctrl1.start()
+                deadline = time.time() + 3.0
+                while time.time() < deadline and not quits_1:
+                    time.sleep(0.02)
+                self.assertEqual(len(commits_1), 1)
+                self.assertTrue(commits_1[0]["relaunch"])
+                self.assertEqual(len(quits_1), 1)
+                self.assertEqual(checkin_calls_1, [], "update-on-open must NOT run check-in before restarting")
+            finally:
+                ctrl1.shutdown()
+
+            # 2. Already up to date on open -> immediately proceeds to start_checkin()
+            checkin_evt_2 = threading.Event()
+            ctrl2 = DesktopController(
+                args,
+                checkin_runner=lambda *a, **kw: (
+                    checkin_evt_2.set(),
+                    (
+                        {
+                            "status": "none_open",
+                            "date_iso": "2026-12-24",
+                            "semester_id": "2026/09",
+                            "classes": [],
+                            "session": None,
+                        },
+                        {},
+                    ),
+                )[1],
+                load_creds_fn=lambda: ("DSC2502221", "pw"),
+                list_accounts_fn=lambda: ["DSC2502221"],
+                load_prefs_fn=lambda: {"refresh_wifi": False, "auto_checkin_ap": False, "auto_update": True},
+                save_prefs_fn=lambda _p: None,
+                load_schedule_cache_fn=lambda _u: None,
+                save_schedule_cache_fn=lambda _u, _s: None,
+                load_session_cache_fn=lambda _u, **_kw: None,
+                save_session_cache_fn=lambda *_a, **_kw: None,
+                wifi_info_fn=lambda: {},
+                wifi_observer_cls=_NoopObserver,
+                heartbeat_fn=lambda **_kw: None,
+                update_check_fn=lambda current_version="": None,
+                can_auto_update_fn=lambda: True,
+                updater_state_path=Path(tmp) / "u2.json",
+                update_poll_interval=3600.0,
+                enable_background_threads=True,
+            )
+            try:
+                ctrl2.start()
+                self.assertTrue(checkin_evt_2.wait(timeout=3.0), "up-to-date open must proceed to check-in")
+            finally:
+                ctrl2.shutdown()
+
+            # 3. Staging failure on open -> falls through cleanly to start_checkin()
+            checkin_evt_3 = threading.Event()
+            ctrl3 = DesktopController(
+                args,
+                checkin_runner=lambda *a, **kw: (
+                    checkin_evt_3.set(),
+                    (
+                        {
+                            "status": "none_open",
+                            "date_iso": "2026-12-24",
+                            "semester_id": "2026/09",
+                            "classes": [],
+                            "session": None,
+                        },
+                        {},
+                    ),
+                )[1],
+                load_creds_fn=lambda: ("DSC2502221", "pw"),
+                list_accounts_fn=lambda: ["DSC2502221"],
+                load_prefs_fn=lambda: {"refresh_wifi": False, "auto_checkin_ap": False, "auto_update": True},
+                save_prefs_fn=lambda _p: None,
+                load_schedule_cache_fn=lambda _u: None,
+                save_schedule_cache_fn=lambda _u, _s: None,
+                load_session_cache_fn=lambda _u, **_kw: None,
+                save_session_cache_fn=lambda *_a, **_kw: None,
+                wifi_info_fn=lambda: {},
+                wifi_observer_cls=_NoopObserver,
+                heartbeat_fn=lambda **_kw: None,
+                update_check_fn=lambda current_version="": dict(upd_meta),
+                update_stage_fn=lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("network down")),
+                can_auto_update_fn=lambda: True,
+                updater_state_path=Path(tmp) / "u3.json",
+                update_poll_interval=3600.0,
+                enable_background_threads=True,
+            )
+            try:
+                ctrl3.start()
+                self.assertTrue(checkin_evt_3.wait(timeout=3.0), "failed startup stage must fall through to check-in")
+            finally:
+                ctrl3.shutdown()
+
+            # 4. User clicks Stats while startup update is downloading -> clears startup gate, shows Stats,
+            #    and switches to cancellable countdown instead of instant restart
+            stage_started = threading.Event()
+            stage_release = threading.Event()
+            commits_4 = []
+
+            def slow_stage(info, **_kw):
+                stage_started.set()
+                stage_release.wait(timeout=3.0)
+                return {
+                    "status": "staged",
+                    "mode": "macos_app",
+                    "version": info["version"],
+                    "app_path": str(app_dir),
+                    "staged_app": str(staged_app),
+                    "tmp_dir": str(staged_app.parent),
+                }
+
+            ctrl4 = DesktopController(
+                args,
+                checkin_runner=lambda *a, **kw: (None, {}),
+                fetch_stats_fn=lambda *a, **kw: {
+                    "semesterId": "2026/09",
+                    "thresholdPercent": 80,
+                    "overallRatePercent": 90,
+                    "atRiskCount": 0,
+                    "courses": [],
+                },
+                load_creds_fn=lambda: ("DSC2502221", "pw"),
+                list_accounts_fn=lambda: ["DSC2502221"],
+                load_prefs_fn=lambda: {"refresh_wifi": False, "auto_checkin_ap": False, "auto_update": True},
+                save_prefs_fn=lambda _p: None,
+                load_schedule_cache_fn=lambda _u: None,
+                save_schedule_cache_fn=lambda _u, _s: None,
+                load_session_cache_fn=lambda _u, **_kw: None,
+                save_session_cache_fn=lambda *_a, **_kw: None,
+                wifi_info_fn=lambda: {},
+                wifi_observer_cls=_NoopObserver,
+                heartbeat_fn=lambda **_kw: None,
+                update_check_fn=lambda current_version="": dict(upd_meta),
+                update_stage_fn=slow_stage,
+                update_commit_fn=lambda staged, *, relaunch=True: (
+                    commits_4.append(relaunch),
+                    {"status": "restarting" if relaunch else "scheduled_on_quit"},
+                )[1],
+                can_auto_update_fn=lambda: True,
+                updater_state_path=Path(tmp) / "u4.json",
+                auto_restart_delay=5.0,
+                update_poll_interval=3600.0,
+                enable_background_threads=True,
+            )
+            try:
+                ctrl4.start()
+                self.assertTrue(stage_started.wait(timeout=3.0))
+                ctrl4.handle_action({"action": "load_stats", "forceRefresh": False})
+                deadline = time.time() + 3.0
+                while time.time() < deadline and (
+                    ctrl4.get_state()["view"].get("screen") != "stats" or ctrl4.get_state()["view"].get("loading")
+                ):
+                    time.sleep(0.02)
+                self.assertEqual(ctrl4.get_state()["view"]["screen"], "stats")
+                stage_release.set()
+                deadline = time.time() + 3.0
+                while time.time() < deadline and (ctrl4.get_state().get("update") or {}).get("state") != "countdown":
+                    time.sleep(0.02)
+                self.assertEqual((ctrl4.get_state().get("update") or {}).get("state"), "countdown")
+                self.assertEqual(commits_4, [], "must not instant-restart while user is viewing Stats")
+            finally:
+                ctrl4.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

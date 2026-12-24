@@ -275,6 +275,7 @@ def check_for_update(
     fetch_fn: Optional[Callable[[str, Dict[str, str], float], Any]] = None,
     timeout: float = 4.0,
     raise_on_error: bool = False,
+    attempts: Optional[int] = None,
 ) -> Optional[Dict[str, Any]]:
     """Query GitHub latest release and return update metadata if newer version exists."""
     plat = platform or sys.platform
@@ -283,9 +284,9 @@ def check_for_update(
         "Accept": "application/vnd.github+json",
     }
     fetcher = fetch_fn or _default_fetch_json
-    attempts = 2 if fetch_fn is None else 1
+    max_attempts = max(1, int(attempts)) if attempts is not None else (2 if fetch_fn is None else 1)
     data = None
-    for attempt in range(1, attempts + 1):
+    for attempt in range(1, max_attempts + 1):
         try:
             raw = fetcher(RELEASES_API_URL, headers, timeout)
             if isinstance(raw, tuple):
@@ -305,7 +306,7 @@ def check_for_update(
                 return None
             break
         except Exception as exc:
-            if attempt < attempts and is_transient_network_error(exc):
+            if attempt < max_attempts and is_transient_network_error(exc):
                 time.sleep(1.5)
                 continue
             if raise_on_error:

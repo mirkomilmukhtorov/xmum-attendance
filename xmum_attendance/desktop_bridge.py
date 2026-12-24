@@ -255,6 +255,7 @@ class DesktopController:
         updater_state_path: Optional[Path] = None,
         auto_restart_delay: float = 4.0,
         update_poll_interval: float = 4 * 3600.0,
+        startup_update_timeout: float = 2.0,
         heartbeat_fn: Callable[..., Any] = send_active_heartbeat,
         notify_fn: Callable[[str, str], Any] = send_notification,
         open_url_fn: Callable[[str], Any] = webbrowser.open,
@@ -339,6 +340,7 @@ class DesktopController:
         self._updater_state_path = updater_state_path
         self._auto_restart_delay = max(0.05, float(auto_restart_delay))
         self._update_poll_interval = max(1.0, float(update_poll_interval))
+        self._startup_update_timeout = max(0.2, float(startup_update_timeout))
         self._heartbeat_fn = heartbeat_fn
         self._notify_fn = notify_fn
         self._open_url_fn = open_url_fn
@@ -392,6 +394,7 @@ class DesktopController:
         self._auto_restart_canceled: bool = False
         self._auto_restart_seq: int = 0
         self._dismissed_update_ver: str = ""
+        self._startup_update_gate: bool = False
         self._checkin_in_flight: bool = False
         self._wifi_cond = threading.Condition()
         self._window_visible: bool = True
@@ -1075,6 +1078,32 @@ class DesktopController:
         except Exception:
             pass
 
+    def _enter_initial_screen(self, u: str, p: str) -> None:
+        if len(self._saved_accounts_cache) > 1 and not getattr(self.args, "status", False):
+            if self._enable_bg:
+                # Pre-warm acad.xmu.edu.my TLS while user picks an account (~1-2s free headroom)
+                tr_pre = HttpTransport()
+                with self._cond:
+                    self._prewarmed_transport = tr_pre
+                tr_pre.prewarm_async(ACAD_BASE_URL)
+            self.show_login(previous_user=u, allow_back=False, chooser_mode=True)
+        elif u and p:
+            self._hydrate_offline_cache(u)
+            self._hydrate_portal_session(u)
+            self.start_checkin()
+        else:
+            self.show_login()
+
+    def _proceed_after_startup_update(self) -> None:
+        with self._cond:
+            if self._stop_event.is_set() or not self._startup_update_gate:
+                return
+            self._startup_update_gate = False
+            u, p = self._creds_cache
+        if not u or not p:
+            u, p = self._get_active_creds()
+        self._enter_initial_screen(u, p)
+
     def start(self) -> None:
         if getattr(self.args, "reset", False):
             self._clear_creds()
@@ -1095,8 +1124,14 @@ class DesktopController:
         else:
             u, p = self._refresh_account_cache()
 
+        can_auto_startup = False
+        if self._enable_bg and not getattr(self.args, "reset", False) and bool(self._prefs.get("auto_update", True)):
+            try:
+                can_auto_startup = bool(self._can_auto_update_fn())
+            except Exception:
+                can_auto_startup = False
+
         if self._enable_bg:
-            threading.Thread(target=self._update_poll_loop, daemon=True).start()
             if self._sync_on:
                 threading.Thread(target=lambda: self._heartbeat_fn(sync_enabled=True), daemon=True).start()
             if self.hud_enabled:
@@ -1107,20 +1142,27 @@ class DesktopController:
                 req_loc = self._on_request_location or request_macos_location_access
                 threading.Timer(0.6, req_loc).start()
 
-        if len(self._saved_accounts_cache) > 1 and not getattr(self.args, "status", False):
-            if self._enable_bg:
-                # Pre-warm acad.xmu.edu.my TLS while user picks an account (~1-2s free headroom)
-                tr_pre = HttpTransport()
-                with self._cond:
-                    self._prewarmed_transport = tr_pre
-                tr_pre.prewarm_async(ACAD_BASE_URL)
-            self.show_login(previous_user=u, allow_back=False, chooser_mode=True)
-        elif u and p:
-            self._hydrate_offline_cache(u)
-            self._hydrate_portal_session(u)
-            self.start_checkin()
-        else:
-            self.show_login()
+        if can_auto_startup:
+            # Hydrate local caches now so jumping to Stats/Schedule during update check is instant.
+            if u and p and len(self._saved_accounts_cache) <= 1:
+                self._hydrate_offline_cache(u)
+                self._hydrate_portal_session(u)
+            with self._cond:
+                self._startup_update_gate = True
+                self._view = {
+                    "screen": "loading",
+                    "activeDay": "today",
+                    "dayOffset": 0,
+                    "headline": "Checking for updates…",
+                    "detail": "",
+                }
+                self._emit_locked()
+            threading.Thread(target=self._update_poll_loop, kwargs={"startup_gate": True}, daemon=True).start()
+            return
+
+        if self._enable_bg:
+            threading.Thread(target=self._update_poll_loop, kwargs={"startup_gate": False}, daemon=True).start()
+        self._enter_initial_screen(u, p)
 
     def shutdown(self) -> None:
         self._stop_event.set()
@@ -1197,15 +1239,22 @@ class DesktopController:
                     break
                 self._cond.wait(timeout=min(1.0, rem))
 
-    def _update_poll_loop(self) -> None:
-        if self._update_check_fn is check_for_update:
-            if self._stop_event.wait(0.8):
-                return
-            # Let initial Wi-Fi reconnect & check-in finish so DNS is stable before hitting GitHub
-            self._wait_until_checkin_settles(max_wait=25.0)
+    def _update_poll_loop(self, *, startup_gate: bool = False) -> None:
         retried_initial = False
+        first_pass = True
         while not self._stop_event.is_set():
-            ok = self._poll_updates_bg()
+            use_startup = bool(startup_gate and first_pass)
+            first_pass = False
+            ok = self._poll_updates_bg(startup_gate=use_startup)
+            if use_startup:
+                with self._cond:
+                    updating_now = bool(
+                        self._update_view
+                        and self._update_view.get("state") in ("updating", "restarting")
+                    )
+                    still_gated = self._startup_update_gate
+                if still_gated and not updating_now:
+                    self._proceed_after_startup_update()
             if not ok and not retried_initial and self._update_check_fn is check_for_update:
                 retried_initial = True
                 if self._stop_event.wait(30.0):
@@ -1392,7 +1441,7 @@ class DesktopController:
 
         threading.Thread(target=countdown_worker, daemon=True).start()
 
-    def _start_update_worker(self, *, auto_mode: bool) -> Dict[str, Any]:
+    def _start_update_worker(self, *, auto_mode: bool, startup_gate: bool = False) -> Dict[str, Any]:
         with self._cond:
             upd_info = dict(self._update_raw) if self._update_raw else None
             if not upd_info or not self._update_view:
@@ -1406,7 +1455,8 @@ class DesktopController:
 
             # If already staged for this version, commit immediately on manual trigger or arm countdown on auto
             if self._staged_update is not None and not self._staged_committed:
-                if not auto_mode:
+                if not auto_mode or (startup_gate and self._startup_update_gate and not self._auto_restart_canceled):
+                    self._startup_update_gate = False
                     try:
                         res = self._commit_staged_locked(relaunch=True)
                     except Exception as exc:
@@ -1448,6 +1498,9 @@ class DesktopController:
                     "error": "",
                 }
             )
+            if startup_gate and self._startup_update_gate and self._view.get("screen") == "loading":
+                self._view["headline"] = f"Updating to v{ver}…" if ver else "Updating…"
+                self._view["detail"] = "Login stays saved · restarting when ready"
             self._emit_locked()
 
         def run_upd() -> None:
@@ -1543,7 +1596,15 @@ class DesktopController:
                                 return
                             self._staged_update = dict(res)
                             self._staged_committed = False
-                            if not auto_mode:
+                            commit_now = (not auto_mode) or (
+                                startup_gate and self._startup_update_gate and not self._auto_restart_canceled
+                            )
+                            if commit_now:
+                                was_startup = bool(startup_gate and self._startup_update_gate)
+                                self._startup_update_gate = False
+                                if was_startup and self._view.get("screen") == "loading":
+                                    self._view["headline"] = f"Updated to v{ver}" if ver else "Update ready"
+                                    self._view["detail"] = "Restarting Attendance…"
                                 commit_res = self._commit_staged_locked(relaunch=True)
                                 should_quit = str(commit_res.get("status") or "") == "restarting"
                             else:
@@ -1569,6 +1630,8 @@ class DesktopController:
                                     }
                                 )
                                 self._emit_locked()
+                        if startup_gate:
+                            self._proceed_after_startup_update()
                         return
 
                 if _supports_kwarg(self._update_apply_fn, "on_detail"):
@@ -1618,6 +1681,8 @@ class DesktopController:
                                 }
                             )
                             self._emit_locked()
+                    if startup_gate:
+                        self._proceed_after_startup_update()
                 else:
                     with self._cond:
                         if self._update_view is not None:
@@ -1633,10 +1698,15 @@ class DesktopController:
         threading.Thread(target=run_upd, daemon=True).start()
         return {"ok": True}
 
-    def _poll_updates_bg(self) -> bool:
+    def _poll_updates_bg(self, *, startup_gate: bool = False) -> bool:
         try:
             if self._update_check_fn is check_for_update:
-                info = self._update_check_fn(current_version=__version__, raise_on_error=True)
+                info = self._update_check_fn(
+                    current_version=__version__,
+                    timeout=(self._startup_update_timeout if startup_gate else 4.0),
+                    attempts=(1 if startup_gate else None),
+                    raise_on_error=True,
+                )
             else:
                 info = self._update_check_fn(current_version=__version__)
         except Exception:
@@ -1694,7 +1764,7 @@ class DesktopController:
             self._emit_locked()
 
         if should_auto_stage:
-            self._start_update_worker(auto_mode=True)
+            self._start_update_worker(auto_mode=True, startup_gate=startup_gate)
         return True
 
     def _wifi_chip_loop(self) -> None:
@@ -1881,6 +1951,7 @@ class DesktopController:
         if priority and priority in saved:
             saved = [priority] + [a for a in saved if a != priority]
         with self._cond:
+            self._startup_update_gate = False
             self._active_req_id += 1
             self._checkin_in_flight = False
             self._pause_auto_restart_countdown_locked("Will update after sign-in · or on quit")
@@ -2131,6 +2202,7 @@ class DesktopController:
         today_iso_now = get_kl_now()[0]
         ssid_hint = self._campus_ssid_hint()
         with self._cond:
+            self._startup_update_gate = False
             self._active_req_id += 1
             self._active_offset = 0
             self._checkin_in_flight = True
@@ -2477,6 +2549,7 @@ class DesktopController:
         date_label = _format_compact_date(target_iso, today_iso)
 
         with self._cond:
+            self._startup_update_gate = False
             self._active_offset = delta
             cached = self._schedule_cache.get(target_iso)
             stale_today_cache = delta == 0 and isinstance(cached, dict) and bool(cached.get("prewarmed"))
@@ -2659,6 +2732,7 @@ class DesktopController:
         self._hydrate_portal_session(username)
 
         with self._cond:
+            self._startup_update_gate = False
             if not force_refresh and self._stats_cache is not None and not self._stats_cache.get("_offline"):
                 self._active_req_id += 1
                 self._checkin_in_flight = False
@@ -2964,7 +3038,9 @@ class DesktopController:
             return self._start_update_worker(auto_mode=False)
 
         if action == "cancel_auto_restart":
+            resume_startup = False
             with self._cond:
+                resume_startup = self._startup_update_gate
                 self._auto_restart_canceled = True
                 self._auto_restart_seq += 1
                 if self._update_view is not None and self._staged_update is not None:
@@ -2982,10 +3058,14 @@ class DesktopController:
                         }
                     )
                     self._emit_locked()
+            if resume_startup:
+                self._proceed_after_startup_update()
             return {"ok": True}
 
         if action == "dismiss_update":
+            resume_startup = False
             with self._cond:
+                resume_startup = self._startup_update_gate
                 if self._update_view is not None:
                     ver = str(self._update_view.get("version") or "").lstrip("vV")
                     if ver:
@@ -2994,6 +3074,8 @@ class DesktopController:
                 self._auto_restart_seq += 1
                 self._update_view = None
                 self._emit_locked()
+            if resume_startup:
+                self._proceed_after_startup_update()
             return {"ok": True}
 
         if action == "install_to_apps":
