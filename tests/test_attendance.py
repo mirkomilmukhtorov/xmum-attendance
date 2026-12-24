@@ -9781,6 +9781,205 @@ const mod = require({json.dumps(str(ios_script))});
         self.assertEqual(out4["status"], "signed_in")
         self.assertEqual(len([c for c in wifi_calls_4 if c.get("forget_and_reauth")]), 1)
 
+    def test_multi_open_classes_pick_stronger_ap_signal(self):
+        from xmum_attendance import app as app_mod
+        from xmum_attendance.wifi import rank_rooms_by_ap_signal
+
+        # 1. Pure unit tests for rank_rooms_by_ap_signal (macOS dBm, Windows signal_pct, none_visible, redacted)
+        res_dbm = rank_rooms_by_ap_signal(
+            {"A1#110": ["aa:aa:aa:aa:aa:01"], "A2#205": ["bb:bb:bb:bb:bb:02"]},
+            visible_aps=[
+                {"ssid": "Student-5G", "bssid": "aa:aa:aa:aa:aa:01", "rssi_dbm": -78},
+                {"ssid": "Student-5G", "bssid": "bb:bb:bb:bb:bb:02", "rssi_dbm": -48},
+            ],
+        )
+        self.assertEqual(res_dbm["status"], "ranked")
+        self.assertEqual(res_dbm["best_room"], "A2#205")
+        self.assertEqual(res_dbm["best_dbm"], -48.0)
+        self.assertEqual(res_dbm["ranked_rooms"], ["A2#205", "A1#110"])
+
+        res_win = rank_rooms_by_ap_signal(
+            {"A1#110": ["aa:aa:aa:aa:aa:01"], "A2#205": ["bb:bb:bb:bb:bb:02"]},
+            visible_aps=[
+                {"ssid": "Student", "bssid": "aa:aa:aa:aa:aa:01", "signal_pct": 88},
+                {"ssid": "Student", "bssid": "bb:bb:bb:bb:bb:02", "signal_pct": 42},
+            ],
+        )
+        self.assertEqual(res_win["status"], "ranked")
+        self.assertEqual(res_win["best_room"], "A1#110")
+
+        res_none = rank_rooms_by_ap_signal(
+            {"A1#110": ["aa:aa:aa:aa:aa:01"], "A2#205": ["bb:bb:bb:bb:bb:02"]},
+            visible_aps=[{"ssid": "Student-5G", "bssid": "99:88:77:66:55:44", "rssi_dbm": -52}],
+        )
+        self.assertEqual(res_none["status"], "none_visible")
+
+        res_redacted = rank_rooms_by_ap_signal(
+            {"A1#110": ["aa:aa:aa:aa:aa:01"], "A2#205": ["bb:bb:bb:bb:bb:02"]},
+            visible_aps=[{"ssid": "Student-5G", "bssid": "", "rssi_dbm": -52}],
+        )
+        self.assertEqual(res_redacted["status"], "unknown")
+
+        # 2. End-to-end _run_checkin_with_ap_refresh:
+        #    14:00-15:00 class (A1#110) and 15:00-16:00 class (A2#205) are BOTH open at 14:54.
+        #    Laptop is still stuck on weak A1#110 AP (-78 dBm) while student is in A2#205 (-48 dBm).
+        #    App must rank A2#205 higher, lock Wi-Fi onto A2#205's BSSID, and submit target_setting_id='sid_B'.
+        cls_a = {
+            "courseCode": "MAT203",
+            "courseName": "Stats",
+            "roomName": "A1#110",
+            "arrangeDate": "2026-12-24",
+            "startClassTime": "14:00",
+            "endClassTime": "15:00",
+            "settingId": "sid_A",
+            "attendanceStatus": "0",
+            "studentCourseSign": "1",
+        }
+        cls_b = {
+            "courseCode": "AIT103",
+            "courseName": "Intro AI",
+            "roomName": "A2#205",
+            "arrangeDate": "2026-12-24",
+            "startClassTime": "15:00",
+            "endClassTime": "16:00",
+            "settingId": "sid_B",
+            "attendanceStatus": "0",
+            "studentCourseSign": "1",
+        }
+        bssids_by_room = {
+            "A1#110": ["aa:aa:aa:aa:aa:01"],
+            "A2#205": ["bb:bb:bb:bb:bb:02"],
+        }
+        wifi_calls = []
+        checkin_targets = []
+        details = []
+
+        def fake_wifi(**kw):
+            wifi_calls.append(dict(kw))
+            return {
+                "ssid": "Student-5G",
+                "on_campus": True,
+                "already_on_campus": not kw.get("force_refresh"),
+                "switched": bool(kw.get("force_refresh")),
+                "refreshed": bool(kw.get("force_refresh")),
+                "targeted_bssid": (kw.get("target_bssids") or [""])[0],
+            }
+
+        def fake_checkin(**kw):
+            if kw.get("status_only"):
+                return {"status": "status_only", "classes": [cls_a, cls_b], "session": {"s": 1}, "semester_id": "2026/09"}
+            checkin_targets.append(kw.get("target_setting_id"))
+            return {"status": "signed_in", "course": cls_b, "classes": [cls_a, cls_b], "session": {"s": 1}, "semester_id": "2026/09"}
+
+        def fake_ap_match(room, sync_enabled=True):
+            # Initially stuck on A1#110 AP -> A2#205 reports different_ap until refresh locks onto B
+            if any(c.get("force_refresh") for c in wifi_calls) and room == "A2#205":
+                return {"status": "matched", "bssid": "bb:bb:bb:bb:bb:02", "known_bssids": bssids_by_room[room]}
+            return {"status": "different_ap", "bssid": "aa:aa:aa:aa:aa:01", "known_bssids": bssids_by_room.get(room, [])}
+
+        with (
+            mock.patch("xmum_attendance.client.get_kl_now", return_value=("2026-12-24", "14:54", 2026, 12)),
+            mock.patch.object(app_mod, "ensure_campus_wifi", side_effect=fake_wifi),
+            mock.patch.object(app_mod, "run_attendance_checkin", side_effect=fake_checkin),
+            mock.patch.object(app_mod, "check_room_ap_match", side_effect=fake_ap_match),
+            mock.patch.object(app_mod, "get_known_room_bssids", side_effect=lambda r, **_kw: list(bssids_by_room.get(r, []))),
+            mock.patch.object(
+                app_mod,
+                "rank_rooms_by_ap_signal",
+                return_value={"status": "ranked", "best_room": "A2#205", "best_dbm": -48.0, "best_bssid": "bb:bb:bb:bb:bb:02", "ranked_rooms": ["A2#205", "A1#110"], "scores": {"A2#205": -48.0, "A1#110": -78.0}},
+            ),
+            mock.patch.object(app_mod, "load_last_wifi_user", return_value="CST2309001"),
+            mock.patch.object(app_mod, "save_last_wifi_user"),
+        ):
+            out, _ = app_mod._run_checkin_with_ap_refresh(
+                "CST2309001",
+                "pw",
+                no_wifi_switch=False,
+                do_refresh=True,
+                max_refresh_attempts=3,
+                retry_pause_sec=0.0,
+                on_detail=details.append,
+                sleep_fn=lambda _s: None,
+            )
+        self.assertEqual(out["status"], "signed_in")
+        self.assertEqual(checkin_targets, ["sid_B"])
+        refresh_calls = [c for c in wifi_calls if c.get("force_refresh")]
+        self.assertEqual(len(refresh_calls), 1)
+        self.assertEqual(refresh_calls[0]["target_bssids"], ["bb:bb:bb:bb:bb:02"])
+        self.assertTrue(any("A2#205" in d and "-48 dBm" in d for d in details))
+
+        # 3. Both open rooms mapped, neither visible (dorm) -> skips all 3 Wi-Fi power-cycles and fails fast
+        wifi_calls_dorm = []
+
+        def fake_wifi_dorm(**kw):
+            wifi_calls_dorm.append(dict(kw))
+            return {"ssid": "Student-5G", "on_campus": True, "already_on_campus": True, "switched": False, "refreshed": False}
+
+        def fake_checkin_fail(**kw):
+            if kw.get("status_only"):
+                return {"status": "status_only", "classes": [cls_a, cls_b], "session": {"s": 1}, "semester_id": "2026/09"}
+            return {"status": "failed", "message": "Not in class", "classes": [cls_a, cls_b], "session": {"s": 1}, "semester_id": "2026/09"}
+
+        with (
+            mock.patch("xmum_attendance.client.get_kl_now", return_value=("2026-12-24", "14:54", 2026, 12)),
+            mock.patch.object(app_mod, "ensure_campus_wifi", side_effect=fake_wifi_dorm),
+            mock.patch.object(app_mod, "run_attendance_checkin", side_effect=fake_checkin_fail),
+            mock.patch.object(app_mod, "check_room_ap_match", return_value={"status": "different_ap", "bssid": "99:88:77:66:55:44", "known_bssids": []}),
+            mock.patch.object(app_mod, "get_known_room_bssids", side_effect=lambda r, **_kw: list(bssids_by_room.get(r, []))),
+            mock.patch.object(
+                app_mod,
+                "rank_rooms_by_ap_signal",
+                return_value={"status": "none_visible", "best_room": "", "best_dbm": None, "best_bssid": "", "ranked_rooms": [], "scores": {}},
+            ),
+            mock.patch.object(app_mod, "load_last_wifi_user", return_value="CST2309001"),
+            mock.patch.object(app_mod, "save_last_wifi_user"),
+        ):
+            out_dorm, _ = app_mod._run_checkin_with_ap_refresh(
+                "CST2309001",
+                "pw",
+                no_wifi_switch=False,
+                do_refresh=True,
+                max_refresh_attempts=3,
+                retry_pause_sec=0.0,
+                sleep_fn=lambda _s: None,
+            )
+        self.assertEqual(out_dorm["status"], "failed")
+        self.assertIn("not in Wi-Fi range", out_dorm["message"])
+        self.assertEqual([c for c in wifi_calls_dorm if c.get("force_refresh")], [])
+
+        # 4. Explicit manual target_setting_id='sid_A' overrides signal ranking (never calls rank_rooms_by_ap_signal)
+        rank_spy = mock.Mock()
+        manual_targets = []
+
+        def fake_checkin_manual(**kw):
+            if kw.get("status_only"):
+                return {"status": "status_only", "classes": [cls_a, cls_b], "session": {"s": 1}, "semester_id": "2026/09"}
+            manual_targets.append(kw.get("target_setting_id"))
+            return {"status": "signed_in", "course": cls_a, "classes": [cls_a, cls_b], "session": {"s": 1}, "semester_id": "2026/09"}
+
+        with (
+            mock.patch("xmum_attendance.client.get_kl_now", return_value=("2026-12-24", "14:54", 2026, 12)),
+            mock.patch.object(app_mod, "ensure_campus_wifi", side_effect=fake_wifi_dorm),
+            mock.patch.object(app_mod, "run_attendance_checkin", side_effect=fake_checkin_manual),
+            mock.patch.object(app_mod, "check_room_ap_match", return_value={"status": "matched", "bssid": "aa:aa:aa:aa:aa:01", "known_bssids": ["aa:aa:aa:aa:aa:01"]}),
+            mock.patch.object(app_mod, "rank_rooms_by_ap_signal", rank_spy),
+            mock.patch.object(app_mod, "load_last_wifi_user", return_value="CST2309001"),
+            mock.patch.object(app_mod, "save_last_wifi_user"),
+        ):
+            out_man, _ = app_mod._run_checkin_with_ap_refresh(
+                "CST2309001",
+                "pw",
+                no_wifi_switch=False,
+                do_refresh=True,
+                target_setting_id="sid_A",
+                max_refresh_attempts=3,
+                retry_pause_sec=0.0,
+                sleep_fn=lambda _s: None,
+            )
+        self.assertEqual(out_man["status"], "signed_in")
+        self.assertEqual(manual_targets, ["sid_A"])
+        rank_spy.assert_not_called()
+
     def test_desktop_html_v2_features_present(self):
         root = Path(__file__).resolve().parent.parent
         html_src = (root / "xmum_attendance" / "ui_assets" / "desktop.html").read_text(encoding="utf-8")

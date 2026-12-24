@@ -160,6 +160,8 @@ def select_best_visible_room_ap(
             continue
 
         rssi_raw = item.get("rssi_dbm")
+        if rssi_raw is None:
+            rssi_raw = item.get("rssi")
         sig_raw = item.get("signal_pct")
         eff_dbm: float
         if isinstance(rssi_raw, (int, float)) and -120 <= float(rssi_raw) < 0:
@@ -206,6 +208,8 @@ def select_best_visible_campus_aps(
             continue
 
         rssi_raw = item.get("rssi_dbm")
+        if rssi_raw is None:
+            rssi_raw = item.get("rssi")
         sig_raw = item.get("signal_pct")
         if isinstance(rssi_raw, (int, float)) and -120 <= float(rssi_raw) < 0:
             if float(rssi_raw) < float(min_rssi_dbm):
@@ -1538,6 +1542,80 @@ def _connect_macos_enterprise(
         return {"connected": False, "on_campus": False, "reason": "exception", "error": str(exc)}
 
 
+def _ap_effective_dbm(item: Dict[str, Any]) -> float:
+    """Convert a scanned AP record's RSSI (macOS) or signal % (Windows) into dBm."""
+    rssi_raw = item.get("rssi_dbm")
+    if rssi_raw is None:
+        rssi_raw = item.get("rssi")
+    sig_raw = item.get("signal_pct")
+    if isinstance(rssi_raw, (int, float)) and -120 <= float(rssi_raw) < 0:
+        return float(rssi_raw)
+    if isinstance(sig_raw, (int, float)) and 0 <= float(sig_raw) <= 100:
+        return -100.0 + (float(sig_raw) / 2.0)
+    return -90.0
+
+
+def _scan_visible_campus_aps(
+    *,
+    candidates: Sequence[str] = DEFAULT_STUDENT_SSIDS,
+    platform: Optional[str] = None,
+    run_fn: Callable[[List[str]], tuple[int, str, str]] = _default_run,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    wlan_scan_fn: Optional[Callable[..., bool]] = None,
+    visible_aps: Optional[Sequence[Dict[str, Any]]] = None,
+    trigger_windows_scan: bool = False,
+) -> Optional[List[Dict[str, Any]]]:
+    """Return unredacted scanned campus APs with signal metrics, or ``None`` if redacted/unavailable."""
+    if visible_aps is not None:
+        aps = list(visible_aps)
+        return aps if any(normalize_bssid_str(ap.get("bssid")) for ap in aps) else None
+
+    plat = platform or sys.platform
+    if plat == "darwin":
+        if run_fn is not _default_run:
+            return None
+        try:
+            with _CoreWlanBridge() as bridge:
+                iface, _ = bridge.get_interface()
+                if not iface or not bridge.msg_bool(iface, bridge.sel(b"powerOn")):
+                    return None
+                scanned = bridge.scan_networks(iface)
+                if not scanned or not any(ap.get("bssid") for ap in scanned):
+                    return None
+                # Strip CoreWLAN object pointers before draining autorelease pool.
+                return [
+                    {
+                        "ssid": ap.get("ssid", ""),
+                        "bssid": ap.get("bssid", ""),
+                        "rssi_dbm": ap.get("rssi_dbm"),
+                    }
+                    for ap in scanned
+                ]
+        except Exception:
+            return None
+
+    if plat == "win32":
+        try:
+            scanner = wlan_scan_fn
+            if scanner is None and sys.platform == "win32" and run_fn is _default_run:
+                scanner = _wlanapi_trigger_scan
+            if trigger_windows_scan and scanner is not None:
+                scanner(sleep_fn=sleep_fn)
+            rc, scan_out, _ = run_fn(["netsh", "wlan", "show", "networks", "mode=bssid"])
+            parsed = parse_windows_bssid_scan(scan_out, candidates=candidates) if (rc == 0 and scan_out) else []
+            if not any(ap.get("bssid") for ap in parsed) and not trigger_windows_scan and scanner is not None:
+                if scanner(sleep_fn=sleep_fn):
+                    rc2, scan_out2, _ = run_fn(["netsh", "wlan", "show", "networks", "mode=bssid"])
+                    parsed2 = parse_windows_bssid_scan(scan_out2, candidates=candidates) if (rc2 == 0 and scan_out2) else []
+                    if parsed2:
+                        parsed = parsed2
+            return parsed if any(ap.get("bssid") for ap in parsed) else None
+        except Exception:
+            return None
+
+    return None
+
+
 def scan_room_ap_visibility(
     target_bssids: Sequence[str],
     *,
@@ -1559,51 +1637,107 @@ def scan_room_ap_visibility(
     if not norm_targets:
         return "unknown"
 
-    if visible_aps is not None:
-        aps = list(visible_aps)
-        if not any(normalize_bssid_str(ap.get("bssid")) for ap in aps):
-            return "unknown"
-        return "visible" if select_best_visible_room_ap(aps, norm_targets, candidates=candidates) else "not_visible"
+    aps = _scan_visible_campus_aps(
+        candidates=candidates,
+        platform=platform,
+        run_fn=run_fn,
+        sleep_fn=sleep_fn,
+        wlan_scan_fn=wlan_scan_fn,
+        visible_aps=visible_aps,
+        trigger_windows_scan=False,
+    )
+    if aps is None:
+        return "unknown"
+    if select_best_visible_room_ap(aps, norm_targets, candidates=candidates):
+        return "visible"
 
+    # On Windows, if cached netsh scan didn't see the room AP yet, trigger one fresh WLAN scan before saying not_visible.
     plat = platform or sys.platform
-    if plat == "darwin":
-        if run_fn is not _default_run:
-            return "unknown"
-        try:
-            with _CoreWlanBridge() as bridge:
-                iface, _ = bridge.get_interface()
-                if not iface or not bridge.msg_bool(iface, bridge.sel(b"powerOn")):
-                    return "unknown"
-                scanned = bridge.scan_networks(iface)
-                if not scanned or not any(ap.get("bssid") for ap in scanned):
-                    return "unknown"
-                return "visible" if select_best_visible_room_ap(scanned, norm_targets, candidates=candidates) else "not_visible"
-        except Exception:
-            return "unknown"
+    if visible_aps is None and plat == "win32":
+        fresh_aps = _scan_visible_campus_aps(
+            candidates=candidates,
+            platform=plat,
+            run_fn=run_fn,
+            sleep_fn=sleep_fn,
+            wlan_scan_fn=wlan_scan_fn,
+            trigger_windows_scan=True,
+        )
+        if fresh_aps is not None and select_best_visible_room_ap(fresh_aps, norm_targets, candidates=candidates):
+            return "visible"
+    return "not_visible"
 
-    if plat == "win32":
-        try:
-            rc, scan_out, _ = run_fn(["netsh", "wlan", "show", "networks", "mode=bssid"])
-            parsed = parse_windows_bssid_scan(scan_out, candidates=candidates) if (rc == 0 and scan_out) else []
-            if parsed and select_best_visible_room_ap(parsed, norm_targets, candidates=candidates):
-                return "visible"
-            scanner = wlan_scan_fn
-            if scanner is None and sys.platform == "win32" and run_fn is _default_run:
-                scanner = _wlanapi_trigger_scan
-            if scanner is not None and scanner(sleep_fn=sleep_fn):
-                rc2, scan_out2, _ = run_fn(["netsh", "wlan", "show", "networks", "mode=bssid"])
-                parsed2 = parse_windows_bssid_scan(scan_out2, candidates=candidates) if (rc2 == 0 and scan_out2) else []
-                if parsed2:
-                    parsed = parsed2
-                    if select_best_visible_room_ap(parsed, norm_targets, candidates=candidates):
-                        return "visible"
-            if not any(ap.get("bssid") for ap in parsed):
-                return "unknown"
-            return "not_visible"
-        except Exception:
-            return "unknown"
 
-    return "unknown"
+def rank_rooms_by_ap_signal(
+    room_bssids: Dict[str, Sequence[str]],
+    *,
+    candidates: Sequence[str] = DEFAULT_STUDENT_SSIDS,
+    platform: Optional[str] = None,
+    run_fn: Callable[[List[str]], tuple[int, str, str]] = _default_run,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    wlan_scan_fn: Optional[Callable[..., bool]] = None,
+    visible_aps: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Compare Wi-Fi AP signal strength across multiple candidate classrooms in a single scan.
+
+    Returns a dict with:
+      - ``status``: ``"ranked"`` (at least one room AP visible), ``"none_visible"`` (unredacted scan saw none),
+        or ``"unknown"`` (BSSIDs redacted, no mapped targets, or scan unavailable).
+      - ``best_room``: room name with strongest visible matching AP (or ``""``).
+      - ``best_dbm``: effective signal in dBm for ``best_room`` (or ``None``).
+      - ``best_bssid``: strongest matching BSSID for ``best_room`` (or ``""``).
+      - ``ranked_rooms``: visible room names sorted strongest-first (tie-broken by input order).
+      - ``scores``: ``{room_name: effective_dbm}`` for every visible room.
+    """
+    clean_map: Dict[str, List[str]] = {}
+    for room, raw_bssids in (room_bssids or {}).items():
+        rname = str(room or "").strip()
+        if not rname:
+            continue
+        norm = [m for m in (normalize_bssid_str(b) for b in (raw_bssids or [])) if m]
+        if norm:
+            clean_map[rname] = norm
+
+    if not clean_map:
+        return {"status": "unknown", "best_room": "", "best_dbm": None, "best_bssid": "", "ranked_rooms": [], "scores": {}}
+
+    aps = _scan_visible_campus_aps(
+        candidates=candidates,
+        platform=platform,
+        run_fn=run_fn,
+        sleep_fn=sleep_fn,
+        wlan_scan_fn=wlan_scan_fn,
+        visible_aps=visible_aps,
+        trigger_windows_scan=True,
+    )
+    if aps is None:
+        return {"status": "unknown", "best_room": "", "best_dbm": None, "best_bssid": "", "ranked_rooms": [], "scores": {}}
+
+    scored_rooms: List[tuple[float, float, int, str, str]] = []
+    scores: Dict[str, float] = {}
+    for idx, (room, targets) in enumerate(clean_map.items()):
+        matches = select_best_visible_room_ap(aps, targets, candidates=candidates)
+        if not matches:
+            continue
+        top = matches[0]
+        eff_dbm = _ap_effective_dbm(top)
+        ssid_low = str(top.get("ssid") or "").strip().lower()
+        rank_score = eff_dbm + (3.0 if "5g" in ssid_low else 0.0)
+        scores[room] = round(eff_dbm, 1)
+        scored_rooms.append((rank_score, eff_dbm, idx, room, str(top.get("bssid") or "")))
+
+    if not scored_rooms:
+        return {"status": "none_visible", "best_room": "", "best_dbm": None, "best_bssid": "", "ranked_rooms": [], "scores": {}}
+
+    scored_rooms.sort(key=lambda t: (-t[0], -t[1], t[2]))
+    best_rank = scored_rooms[0]
+    return {
+        "status": "ranked",
+        "best_room": best_rank[3],
+        "best_dbm": round(best_rank[1], 1),
+        "best_bssid": best_rank[4],
+        "ranked_rooms": [item[3] for item in scored_rooms],
+        "scores": scores,
+    }
 
 
 def detect_current_campus_ssid(

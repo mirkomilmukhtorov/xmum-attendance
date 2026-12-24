@@ -70,6 +70,7 @@ from .updater import apply_update, check_for_update, format_update_error
 from .wifi import (
     ensure_campus_wifi,
     load_last_wifi_user,
+    rank_rooms_by_ap_signal,
     save_last_wifi_user,
     scan_room_ap_visibility,
     should_skip_wifi_refresh,
@@ -78,6 +79,7 @@ from .wifi import (
 _REAL_ENSURE_CAMPUS_WIFI = ensure_campus_wifi
 _REAL_SHOULD_SKIP_WIFI_REFRESH = should_skip_wifi_refresh
 _REAL_SCAN_ROOM_AP_VISIBILITY = scan_room_ap_visibility
+_REAL_RANK_ROOMS_BY_AP_SIGNAL = rank_rooms_by_ap_signal
 _REAL_RUN_ATTENDANCE_CHECKIN = run_attendance_checkin
 _REAL_CHECK_ROOM_AP_MATCH = check_room_ap_match
 _REAL_GET_KNOWN_ROOM_BSSIDS = get_known_room_bssids
@@ -492,6 +494,77 @@ def _run_checkin_with_ap_refresh(
     room_ap_hints: Dict[str, Dict[str, Any]] = {}
     rejected_bssids: set[str] = set()
     reauth_attempted = False
+    effective_target_sid: Optional[str] = target_setting_id
+    preferred_signal_room = ""
+    signal_rank_checked = False
+    signal_none_visible_all_mapped = False
+
+    def _active_target_kw() -> Dict[str, Any]:
+        return {"target_setting_id": effective_target_sid} if effective_target_sid else {}
+
+    def _ordered_open_rooms(classes_list: Optional[List[Dict[str, Any]]]) -> List[str]:
+        rooms = _open_room_names(classes_list, target_setting_id=effective_target_sid)
+        if preferred_signal_room and preferred_signal_room in rooms and rooms[0] != preferred_signal_room:
+            rooms.remove(preferred_signal_room)
+            rooms.insert(0, preferred_signal_room)
+        return rooms
+
+    def _maybe_rank_multi_open_rooms(classes_list: Optional[List[Dict[str, Any]]]) -> None:
+        """When 2+ classes in different rooms are open simultaneously, pick the room with stronger AP signal."""
+        nonlocal effective_target_sid, preferred_signal_room, signal_rank_checked, signal_none_visible_all_mapped
+        if signal_rank_checked or effective_target_sid:
+            return
+        open_cls = select_open_classes(classes_list)
+        open_rooms = _open_room_names(classes_list)
+        if len(open_rooms) < 2:
+            return
+        if (
+            rank_rooms_by_ap_signal is _REAL_RANK_ROOMS_BY_AP_SIGNAL
+            and ensure_campus_wifi is not _REAL_ENSURE_CAMPUS_WIFI
+        ):
+            return
+        room_bssids = {
+            r: _resolve_target_room_bssids(r, sync_on=sync_on, ap_hint=room_ap_hints.get(r), excluded=set())
+            for r in open_rooms
+        }
+        mapped_rooms = [r for r in open_rooms if room_bssids.get(r)]
+        unmapped_rooms = [r for r in open_rooms if not room_bssids.get(r)]
+        if not mapped_rooms:
+            signal_rank_checked = True
+            return
+        rank_res = rank_rooms_by_ap_signal(room_bssids)
+        signal_rank_checked = True
+        status = str((rank_res or {}).get("status") or "")
+        if status == "ranked":
+            best_room = str(rank_res.get("best_room") or "").strip()
+            if not best_room:
+                return
+            preferred_signal_room = best_room
+            best_cls = next(
+                (c for c in open_cls if str(c.get("roomName") or "").strip() == best_room),
+                None,
+            )
+            if best_cls is not None and (len(mapped_rooms) >= 2 or not unmapped_rooms):
+                sid_val = str(best_cls.get("settingId") or "").strip()
+                if sid_val:
+                    effective_target_sid = sid_val
+                if on_detail:
+                    dbm = rank_res.get("best_dbm")
+                    dbm_txt = f" ({int(round(float(dbm)))} dBm)" if isinstance(dbm, (int, float)) else ""
+                    cls_lbl = str(best_cls.get("courseCode") or best_cls.get("courseName") or best_room).strip()
+                    on_detail(f"Strongest AP signal: {best_room}{dbm_txt} — targeting {cls_lbl}...")
+        elif status == "none_visible":
+            if not unmapped_rooms:
+                signal_none_visible_all_mapped = True
+            else:
+                fallback_room = unmapped_rooms[0]
+                preferred_signal_room = fallback_room
+                fb_cls = next(
+                    (c for c in open_cls if str(c.get("roomName") or "").strip() == fallback_room),
+                    None,
+                )
+                if fb_cls is not None and fb_cls.get("settingId"):
+                    effective_target_sid = str(fb_cls["settingId"]).strip()
 
     def _check_room_ap_tracked(room: str, sync_enabled: bool = True) -> Dict[str, Any]:
         res = check_room_ap_match(room, sync_enabled=sync_enabled)
@@ -505,7 +578,7 @@ def _run_checkin_with_ap_refresh(
         if is_cancelled and is_cancelled():
             return None, wifi
 
-        open_rooms_re = _open_room_names(known_classes, target_setting_id=target_setting_id)
+        open_rooms_re = _ordered_open_rooms(known_classes)
         active_room_re = open_rooms_re[0] if open_rooms_re else ""
         reauth_targets = (
             _resolve_target_room_bssids(
@@ -557,7 +630,7 @@ def _run_checkin_with_ap_refresh(
             semester_id=cur_sem,
             prefetched=None,
             **verify_kw,
-            **target_kw,
+            **_active_target_kw(),
         )
         cur_session = outcome_re.get("session") or cur_session
         cur_sem = outcome_re.get("semester_id") or cur_sem
@@ -569,6 +642,8 @@ def _run_checkin_with_ap_refresh(
     just_connected = bool(wifi.get("switched") and wifi.get("on_campus") and not wifi.get("already_on_campus"))
 
     if on_campus_now and not do_refresh:
+        if known_classes:
+            _maybe_rank_multi_open_rooms(known_classes)
         if on_detail and not wifi.get("provisioned"):
             on_detail("Connected to campus network")
         if on_status:
@@ -587,7 +662,7 @@ def _run_checkin_with_ap_refresh(
                 semester_id=cur_sem,
                 **extra_pf_nr,
                 **verify_kw,
-                **target_kw,
+                **_active_target_kw(),
             )
         except PortalError as exc:
             if (
@@ -654,7 +729,7 @@ def _run_checkin_with_ap_refresh(
         if _is_pin_error(fail_msg):
             return outcome, wifi
 
-        open_rooms_nr = _open_room_names(known_classes, target_setting_id=target_setting_id)
+        open_rooms_nr = _ordered_open_rooms(known_classes)
         still_open_nr = bool(open_rooms_nr) or not known_classes
         if still_open_nr and (not wifi.get("provisioned")) and (not reauth_attempted):
             is_mismatch = _is_wifi_account_mismatch_error(fail_msg)
@@ -694,12 +769,15 @@ def _run_checkin_with_ap_refresh(
             cur_session = prefetched_now.get("session") or cur_session
             cur_sem = prefetched_now.get("semester_id") or cur_sem
             known_classes = list(prefetched_now.get("classes") or [])
+            _maybe_rank_multi_open_rooms(known_classes)
             skip_classes = (
-                select_open_classes(known_classes, target_setting_id=target_setting_id)
-                if target_setting_id
+                select_open_classes(known_classes, target_setting_id=effective_target_sid)
+                if effective_target_sid
                 else known_classes
             )
-            if should_skip_wifi_refresh is _REAL_SHOULD_SKIP_WIFI_REFRESH:
+            if signal_none_visible_all_mapped:
+                skip, reason = False, ""
+            elif should_skip_wifi_refresh is _REAL_SHOULD_SKIP_WIFI_REFRESH:
                 skip, reason = should_skip_wifi_refresh(
                     skip_classes,
                     sync_enabled=sync_on,
@@ -713,9 +791,9 @@ def _run_checkin_with_ap_refresh(
                     sync_enabled=sync_on,
                     check_ap_fn=_check_room_ap_tracked,
                 )
-            open_rooms_pre = _open_room_names(known_classes, target_setting_id=target_setting_id)
+            open_rooms_pre = _ordered_open_rooms(known_classes)
             pre_ap_status = str((room_ap_hints.get(open_rooms_pre[0]) or {}).get("status") or "") if open_rooms_pre else ""
-            if skip or (just_connected and pre_ap_status != "different_ap"):
+            if skip or (just_connected and pre_ap_status != "different_ap" and not signal_none_visible_all_mapped):
                 if on_detail and reason:
                     on_detail(reason)
                 if is_cancelled and is_cancelled():
@@ -734,7 +812,7 @@ def _run_checkin_with_ap_refresh(
                     semester_id=cur_sem,
                     prefetched=prefetched_now,
                     **verify_kw,
-                    **target_kw,
+                    **_active_target_kw(),
                 )
                 cur_session = outcome.get("session") or cur_session
                 cur_sem = outcome.get("semester_id") or cur_sem
@@ -743,7 +821,7 @@ def _run_checkin_with_ap_refresh(
                 if outcome["status"] in ("signed_in", "already_signed_in"):
                     _record_last_wifi_user(clean_user)
                     return outcome, wifi
-                still_open = bool(_open_room_names(known_classes, target_setting_id=target_setting_id))
+                still_open = bool(_ordered_open_rooms(known_classes))
                 fail_msg_pre = str(outcome.get("message") or "")
                 if outcome["status"] != "failed" or _is_pin_error(fail_msg_pre) or not still_open:
                     return outcome, wifi
@@ -765,16 +843,17 @@ def _run_checkin_with_ap_refresh(
                             outcome = dict(outcome, message=f"{base_msg} ({re_wifi['error']})")
                         return outcome, re_wifi
 
-                for rname in _open_room_names(known_classes, target_setting_id=target_setting_id):
+                for rname in _ordered_open_rooms(known_classes):
                     hint_bssid = str((room_ap_hints.get(rname) or {}).get("bssid") or "").strip().lower()
                     if hint_bssid:
                         rejected_bssids.add(hint_bssid)
 
                 # Visibility fast-fail: if known classroom APs aren't even in Wi-Fi range (e.g. in dorm),
                 # skip all 3 Wi-Fi power-cycles and return immediately.
-                open_rooms_vis = _open_room_names(known_classes, target_setting_id=target_setting_id)
+                open_rooms_vis = _ordered_open_rooms(known_classes)
                 active_vis_room = open_rooms_vis[0] if open_rooms_vis else ""
-                if active_vis_room and (
+                already_confirmed_visible = bool(preferred_signal_room and preferred_signal_room == active_vis_room and not signal_none_visible_all_mapped)
+                if active_vis_room and not already_confirmed_visible and (
                     scan_room_ap_visibility is not _REAL_SCAN_ROOM_AP_VISIBILITY
                     or ensure_campus_wifi is _REAL_ENSURE_CAMPUS_WIFI
                 ):
@@ -827,7 +906,7 @@ def _run_checkin_with_ap_refresh(
                             semester_id=cur_sem,
                             prefetched=None,
                             **verify_kw,
-                            **target_kw,
+                            **_active_target_kw(),
                         )
                         cur_session = srun_out.get("session") or cur_session
                         cur_sem = srun_out.get("semester_id") or cur_sem
@@ -835,7 +914,7 @@ def _run_checkin_with_ap_refresh(
                             known_classes = list(srun_out["classes"])
                         if srun_out["status"] in ("signed_in", "already_signed_in"):
                             return srun_out, wifi
-                        still_open_sr = bool(_open_room_names(known_classes, target_setting_id=target_setting_id))
+                        still_open_sr = bool(_ordered_open_rooms(known_classes))
                         if srun_out["status"] != "failed" or _is_pin_error(str(srun_out.get("message") or "")) or not still_open_sr:
                             return srun_out, wifi
                 except AuthError:
@@ -849,7 +928,9 @@ def _run_checkin_with_ap_refresh(
         if is_cancelled and is_cancelled():
             return None, wifi
 
-        open_rooms = _open_room_names(known_classes, target_setting_id=target_setting_id)
+        if known_classes:
+            _maybe_rank_multi_open_rooms(known_classes)
+        open_rooms = _ordered_open_rooms(known_classes)
         active_room = open_rooms[0] if open_rooms else ""
         target_bssids = (
             _resolve_target_room_bssids(
@@ -865,19 +946,20 @@ def _run_checkin_with_ap_refresh(
         # Visibility fast-fail before power-cycling Wi-Fi on pass 1 (when optimistic path was skipped,
         # e.g. already detected different_ap from dorm/another building): try 1 quick check-in in case
         # the room got a new unmapped AP, then fail fast without cycling Wi-Fi 3 times.
-        if (
-            refresh_idx == 1
-            and do_refresh
-            and target_bssids
-            and wifi.get("on_campus")
+        already_visible_pass1 = bool(preferred_signal_room and preferred_signal_room == active_room and not signal_none_visible_all_mapped)
+        not_visible_pass1 = signal_none_visible_all_mapped or (
+            bool(target_bssids)
+            and not already_visible_pass1
             and (
                 scan_room_ap_visibility is not _REAL_SCAN_ROOM_AP_VISIBILITY
                 or ensure_campus_wifi is _REAL_ENSURE_CAMPUS_WIFI
             )
             and scan_room_ap_visibility(target_bssids) == "not_visible"
-        ):
+        )
+        if refresh_idx == 1 and do_refresh and wifi.get("on_campus") and active_room and not_visible_pass1:
+            rooms_lbl = ", ".join(open_rooms) if signal_none_visible_all_mapped and len(open_rooms) > 1 else active_room
             if on_detail:
-                on_detail(f"{active_room} AP not in Wi-Fi range — skipped Wi-Fi refresh")
+                on_detail(f"{rooms_lbl} AP not in Wi-Fi range — skipped Wi-Fi refresh")
             if on_status:
                 on_status(f"Signing in as {username}...")
             quick_out = _checkin_with_retry(
@@ -892,17 +974,17 @@ def _run_checkin_with_ap_refresh(
                 semester_id=cur_sem,
                 prefetched=prefetched_now,
                 **verify_kw,
-                **target_kw,
+                **_active_target_kw(),
             )
             if quick_out["status"] in ("signed_in", "already_signed_in"):
                 _record_last_wifi_user(clean_user)
                 return quick_out, wifi
             if quick_out["status"] != "failed" or _is_pin_error(str(quick_out.get("message") or "")):
                 return quick_out, wifi
-            base_q = str(quick_out.get("message") or "") or f"Not near {active_room} classroom Wi-Fi AP."
+            base_q = str(quick_out.get("message") or "") or f"Not near {rooms_lbl} classroom Wi-Fi AP."
             return dict(
                 quick_out,
-                message=f"{base_q} ({active_room} classroom AP not in Wi-Fi range — try again inside {active_room}.)",
+                message=f"{base_q} ({rooms_lbl} classroom AP not in Wi-Fi range — try again inside {rooms_lbl}.)",
             ), wifi
 
         # Do not spam 802.1X retries when first-time enterprise authentication was already rejected
@@ -954,7 +1036,7 @@ def _run_checkin_with_ap_refresh(
         is_last_pass = (refresh_idx >= max_passes) or hard_off_campus
 
         if do_refresh and wifi.get("on_campus") and not is_last_pass:
-            open_rooms = _open_room_names(known_classes, target_setting_id=target_setting_id)
+            open_rooms = _ordered_open_rooms(known_classes)
             if open_rooms:
                 try:
                     ap_res = _check_room_ap_tracked(open_rooms[0], sync_enabled=sync_on)
@@ -989,7 +1071,7 @@ def _run_checkin_with_ap_refresh(
                 semester_id=cur_sem,
                 prefetched=None,
                 **verify_kw,
-                **target_kw,
+                **_active_target_kw(),
             )
         except PortalError as exc:
             if (
@@ -1025,7 +1107,7 @@ def _run_checkin_with_ap_refresh(
             return outcome, wifi
 
         still_open = bool(
-            _open_room_names(outcome.get("classes") or known_classes, target_setting_id=target_setting_id)
+            _ordered_open_rooms(outcome.get("classes") or known_classes)
         ) or not (outcome.get("classes") or known_classes)
 
         # Immediate recovery when portal indicates Wi-Fi belongs to another student (or account switched)
@@ -1047,7 +1129,7 @@ def _run_checkin_with_ap_refresh(
                 if outcome["status"] != "failed" or _is_pin_error(fail_msg):
                     return outcome, re_wifi
                 still_open = bool(
-                    _open_room_names(outcome.get("classes") or known_classes, target_setting_id=target_setting_id)
+                    _ordered_open_rooms(outcome.get("classes") or known_classes)
                 ) or not (outcome.get("classes") or known_classes)
             elif not re_wifi.get("on_campus"):
                 if re_wifi.get("error"):
@@ -1065,7 +1147,7 @@ def _run_checkin_with_ap_refresh(
                 sleep_fn(retry_pause_sec)
             continue
 
-        open_rooms = _open_room_names(outcome.get("classes") or known_classes, target_setting_id=target_setting_id)
+        open_rooms = _ordered_open_rooms(outcome.get("classes") or known_classes)
         ap_res_final: Dict[str, Any] = {}
         if open_rooms:
             try:
