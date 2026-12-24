@@ -8814,6 +8814,213 @@ const mod = require({json.dumps(str(ios_script))});
                     cf_release(search_list)
                     cf_release(kc_ref)
 
+    def test_desktop_stats_and_restart_after_failed_checkin_with_open_class(self):
+        """Regression test: open_class in session.json must not NameError in stats, day switch, or restart."""
+        from xmum_attendance.client import HttpTransport, get_kl_now
+        from xmum_attendance.credentials import load_portal_session, save_portal_session
+        from xmum_attendance.desktop_bridge import DesktopController
+
+        today_iso, _, _, _ = get_kl_now()
+        open_cls = {
+            "arrangeDate": today_iso,
+            "courseCode": "AIT201",
+            "courseName": "Applied Machine Learning",
+            "roomName": "A1#110",
+            "roomNumber": "123",
+            "startClassTime": "00:00",
+            "endClassTime": "23:59",
+            "settingId": "s_open_home_1",
+            "attendanceStatus": "0",
+            "signInStatus": "",
+            "studentCourseSign": "1",
+            "isEnd": False,
+            "teacherMarkedAbsentLocked": False,
+        }
+        stats_payload = {
+            "semesterId": "2026/09",
+            "thresholdPercent": 80,
+            "overallRatePercent": 86,
+            "atRiskCount": 1,
+            "courses": [
+                {
+                    "courseCode": "AIT201",
+                    "courseName": "Applied Machine Learning",
+                    "title": "AIT201 Applied Machine Learning",
+                    "ratePercent": 86,
+                    "rateLabel": "86%",
+                    "rateTone": "success",
+                    "skipLabel": "2 skips left",
+                    "skipTone": "success",
+                    "meta": "31h/36h · 3 absent · 3 left",
+                }
+            ],
+            "session": {"auth_token": "tok-live", "transport": HttpTransport(), "extra_headers": {}},
+        }
+        args = argparse.Namespace(
+            reset=False, no_ap_sync=True, no_wifi_refresh=True, no_wifi_switch=True, status=False, code="", ap_hud=False
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sess_path = Path(tmp) / "session.json"
+
+            def load_sess(user, *, today_iso=None):
+                return load_portal_session(user, cache_path=sess_path, platform="darwin", today_iso=today_iso)
+
+            def save_sess(user, payload, *, semester_id="", open_class=None, clear_open_class=False):
+                return save_portal_session(
+                    user,
+                    payload,
+                    semester_id=semester_id,
+                    open_class=open_class,
+                    clear_open_class=clear_open_class,
+                    cache_path=sess_path,
+                    platform="darwin",
+                )
+
+            live_sess = {"auth_token": "tok-open-1", "transport": HttpTransport(), "extra_headers": {}}
+            ctrl1_stats_saved_evt = threading.Event()
+            try:
+                def save_sess_1(user, payload, *, semester_id="", open_class=None, clear_open_class=False):
+                    try:
+                        return save_sess(
+                            user,
+                            payload,
+                            semester_id=semester_id,
+                            open_class=open_class,
+                            clear_open_class=clear_open_class,
+                        )
+                    finally:
+                        if str((payload or {}).get("auth_token") or "") == "tok-live":
+                            ctrl1_stats_saved_evt.set()
+
+                # 1. Failed check-in at home persists open_class; clicking Stats or Today must work immediately
+                ctrl1 = DesktopController(
+                    args,
+                    checkin_runner=lambda *a, **kw: (
+                        {
+                            "status": "failed",
+                            "date_iso": today_iso,
+                            "semester_id": "2026/09",
+                            "classes": [open_cls],
+                            "session": live_sess,
+                            "message": "Not in classroom A1#110",
+                        },
+                        {"on_campus": True},
+                    ),
+                    fetch_stats_fn=lambda *a, **kw: dict(stats_payload),
+                    fetch_date_fn=lambda *a, **kw: {
+                        "status": "status_only",
+                        "date_iso": today_iso,
+                        "semester_id": "2026/09",
+                        "classes": [open_cls],
+                        "session": live_sess,
+                    },
+                    load_creds_fn=lambda: ("DSC2502221", "pw"),
+                    list_accounts_fn=lambda: ["DSC2502221"],
+                    load_prefs_fn=lambda: {"refresh_wifi": True, "auto_checkin_ap": False},
+                    save_prefs_fn=lambda _p: None,
+                    load_session_cache_fn=load_sess,
+                    save_session_cache_fn=save_sess_1,
+                    enable_background_threads=False,
+                )
+                ctrl1.start()
+                deadline = time.time() + 3.0
+                while time.time() < deadline and ctrl1.get_state()["view"].get("screen") != "error":
+                    time.sleep(0.02)
+                self.assertEqual(ctrl1.get_state()["view"]["screen"], "error")
+                cached_after_fail = load_sess("DSC2502221", today_iso=today_iso)
+                self.assertIsNotNone(cached_after_fail)
+                self.assertEqual((cached_after_fail.get("open_class") or {}).get("settingId"), "s_open_home_1")
+
+                # Clicking Stats must NOT raise NameError and must render stats
+                res_stats = ctrl1.handle_action({"action": "load_stats", "forceRefresh": False})
+                self.assertTrue(res_stats.get("ok"))
+                deadline = time.time() + 3.0
+                while time.time() < deadline and (
+                    ctrl1.get_state()["view"].get("screen") != "stats" or ctrl1.get_state()["view"].get("loading")
+                ):
+                    time.sleep(0.02)
+                st_view = ctrl1.get_state()["view"]
+                self.assertEqual(st_view["screen"], "stats")
+                self.assertEqual(st_view["overallRatePercent"], 86)
+                self.assertEqual(len(st_view["courses"]), 1)
+                self.assertTrue(ctrl1_stats_saved_evt.wait(timeout=3.0))
+
+                # Switching back to Today must also not raise NameError
+                res_day = ctrl1.handle_action({"action": "load_day", "dayKey": "today", "forceRefresh": False})
+                self.assertTrue(res_day.get("ok"))
+                self.assertEqual(ctrl1.get_state()["view"]["screen"], "today")
+                ctrl1.shutdown()
+
+                # 2. Cold relaunch within 3-min open_class TTL must hydrate without NameError,
+                #    pass speculative prefetched open_class, and allow Stats to interrupt in-flight check-in
+                started_evt = threading.Event()
+                release_evt = threading.Event()
+                checkin_done_evt = threading.Event()
+                stats_saved_evt = threading.Event()
+                seen_prefetched = []
+
+                def slow_checkin(*_a, **kw):
+                    try:
+                        seen_prefetched.append(kw.get("prefetched"))
+                        started_evt.set()
+                        release_evt.wait(timeout=3.0)
+                        return None, {}
+                    finally:
+                        checkin_done_evt.set()
+
+                def save_sess_2(user, payload, *, semester_id="", open_class=None, clear_open_class=False):
+                    try:
+                        return save_sess(
+                            user,
+                            payload,
+                            semester_id=semester_id,
+                            open_class=open_class,
+                            clear_open_class=clear_open_class,
+                        )
+                    finally:
+                        stats_saved_evt.set()
+
+                ctrl2 = DesktopController(
+                    args,
+                    checkin_runner=slow_checkin,
+                    fetch_stats_fn=lambda *a, **kw: dict(stats_payload),
+                    load_creds_fn=lambda: ("DSC2502221", "pw"),
+                    list_accounts_fn=lambda: ["DSC2502221"],
+                    load_prefs_fn=lambda: {"refresh_wifi": True, "auto_checkin_ap": False},
+                    save_prefs_fn=lambda _p: None,
+                    load_session_cache_fn=load_sess,
+                    save_session_cache_fn=save_sess_2,
+                    enable_background_threads=False,
+                )
+                ctrl2.start()
+                self.assertTrue(started_evt.wait(timeout=3.0), "relaunch start_checkin did not start")
+                self.assertTrue(seen_prefetched and isinstance(seen_prefetched[0], dict))
+                self.assertTrue(seen_prefetched[0].get("speculative"))
+                self.assertEqual(seen_prefetched[0]["classes"][0]["settingId"], "s_open_home_1")
+
+                # Clicking Stats while check-in is still in-flight cancels check-in and loads stats
+                res_interrupt = ctrl2.handle_action({"action": "load_stats", "forceRefresh": False})
+                self.assertTrue(res_interrupt.get("ok"))
+                release_evt.set()
+                deadline = time.time() + 3.0
+                while time.time() < deadline and (
+                    ctrl2.get_state()["view"].get("screen") != "stats" or ctrl2.get_state()["view"].get("loading")
+                ):
+                    time.sleep(0.02)
+                self.assertEqual(ctrl2.get_state()["view"]["screen"], "stats")
+                self.assertEqual(ctrl2.get_state()["view"]["overallRatePercent"], 86)
+                self.assertTrue(checkin_done_evt.wait(timeout=3.0))
+                self.assertTrue(stats_saved_evt.wait(timeout=3.0))
+                ctrl2.shutdown()
+            finally:
+                live_sess["transport"].close()
+                stats_payload["session"]["transport"].close()
+
+        # 3. Desktop UI exposes tab bar during check-in loading when signed in and reverts tab pill on action error
+        html_src = (Path(__file__).resolve().parent.parent / "xmum_attendance" / "ui_assets" / "desktop.html").read_text(encoding="utf-8")
+        self.assertIn('screen === "loading" && Boolean(nextState.activeUser)', html_src)
+
 
 if __name__ == "__main__":
     unittest.main()

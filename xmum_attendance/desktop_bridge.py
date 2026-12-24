@@ -33,6 +33,7 @@ from .client import (
     get_date_calendar_info,
     get_kl_now,
     get_status_code,
+    is_open_for_student,
     is_signed_in,
     offset_date_iso,
     restore_portal_session,
@@ -2346,6 +2347,7 @@ class DesktopController:
                         target_setting_id=target_setting_id,
                         req_id=req_id,
                     )
+                    self._ensure_calendar_bg(sess_to_save, sem_to_save)
                     if auto_triggered:
                         with self._cond:
                             still_active = req_id == self._active_req_id and not self._stop_event.is_set()
