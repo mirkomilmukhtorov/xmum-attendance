@@ -105,6 +105,41 @@ def is_signed_in(row: Optional[Dict[str, Any]]) -> bool:
     return get_status_code(row) == "1"
 
 
+_OTHER_STATUS_NA = frozenset({"1", "2", "4", "5", "6"})
+_PIN_ERROR_TOKENS = ("code", "pin", "验证码", "签到码", "口令")
+_CLOSED_ERROR_TOKENS = (
+    "has ended",
+    "already ended",
+    "attendance ended",
+    "ended",
+    "closed",
+    "expired",
+    "not started",
+    "not start",
+    "not open",
+    "not begun",
+    "can no longer sign in",
+    "no longer sign in",
+    "cannot sign in",
+    "not applicable",
+    "marked this attendance as absent",
+    "已结束",
+    "考勤已结束",
+    "签到已结束",
+    "已关闭",
+    "已过期",
+    "已超时",
+    "未开始",
+    "未发起",
+    "尚未开始",
+    "不能再签到",
+    "不可签到",
+    "标记为缺勤",
+    "已停止",
+)
+_EXPLICIT_CLOSED_TOKENS = ("ended", "closed", "expired", "已结束", "已关闭", "已过期", "已停止")
+
+
 def _is_truthy_flag(val: Any) -> bool:
     if isinstance(val, bool):
         return val
@@ -113,19 +148,44 @@ def _is_truthy_flag(val: Any) -> bool:
     return str(val or "").strip().lower() in ("1", "true", "yes", "y")
 
 
-def is_class_ended(
+def is_not_applicable(row: Optional[Dict[str, Any]]) -> bool:
+    """Return True if the portal marks this class N/A, not enrolled, suspended, or withdrawn."""
+    if not row:
+        return False
+    if get_status_code(row) == "2":
+        return True
+    if _is_truthy_flag(row.get("notEnrolled")):
+        return True
+    return str(row.get("studentOtherStatus") or "").strip() in _OTHER_STATUS_NA
+
+
+def is_on_leave(row: Optional[Dict[str, Any]]) -> bool:
+    """Return True if the student is marked On Leave (studentOtherStatus == '3') and not signed in."""
+    if not row or is_signed_in(row):
+        return False
+    return str(row.get("studentOtherStatus") or "").strip() == "3"
+
+
+def is_attendance_closed(row: Optional[Dict[str, Any]]) -> bool:
+    """Return True if the portal explicitly closed/ended the attendance session (studentCourseSign == '2' or isEnd)."""
+    if not row:
+        return False
+    if str(row.get("studentCourseSign") or "").strip() == "2":
+        return True
+    return _is_truthy_flag(row.get("isEnd"))
+
+
+def is_class_time_ended(
     row: Optional[Dict[str, Any]],
     *,
     now: Optional[_dt.datetime] = None,
     today_iso: Optional[str] = None,
     now_hhmm: Optional[str] = None,
 ) -> bool:
-    """Return True if the portal marked the class ended or its scheduled window has passed."""
+    """Return True if the class session itself has ended (portal backGroundColor == '2' or now > endClassTime)."""
     if not row:
         return False
-    if str(row.get("studentCourseSign") or "").strip() == "2":
-        return True
-    if _is_truthy_flag(row.get("isEnd")):
+    if str(row.get("backGroundColor") or "").strip() == "2":
         return True
 
     arrange_date = str(row.get("arrangeDate") or "").strip()[:10]
@@ -145,9 +205,34 @@ def is_class_ended(
 
     end_m = _to_minutes(row.get("endClassTime") or row.get("endTime") or "")
     now_m = _to_minutes(ref_hhmm)
-    if end_m >= 0 and now_m >= 0 and now_m > (end_m + 5):
+    if end_m >= 0 and now_m >= 0 and now_m > end_m:
         return True
     return False
+
+
+def is_class_ended(
+    row: Optional[Dict[str, Any]],
+    *,
+    now: Optional[_dt.datetime] = None,
+    today_iso: Optional[str] = None,
+    now_hhmm: Optional[str] = None,
+) -> bool:
+    """Return True if attendance was closed by the portal or the class session has ended."""
+    if not row:
+        return False
+    if is_attendance_closed(row):
+        return True
+    return is_class_time_ended(row, now=now, today_iso=today_iso, now_hhmm=now_hhmm)
+
+
+def is_closed_or_ended_error(msg: str) -> bool:
+    """Return True if a submit rejection message indicates attendance is closed, ended, not started, or locked."""
+    low = str(msg or "").strip().lower()
+    if not low:
+        return False
+    if any(k in low for k in _PIN_ERROR_TOKENS) and not any(k in low for k in _EXPLICIT_CLOSED_TOKENS):
+        return False
+    return any(k in low for k in _CLOSED_ERROR_TOKENS)
 
 
 def is_open_for_student(
@@ -162,9 +247,18 @@ def is_open_for_student(
     st = get_status_code(row)
     if st in ("1", "2"):
         return False
+    if is_not_applicable(row) or is_on_leave(row):
+        return False
     if _is_truthy_flag(row.get("teacherMarkedAbsentLocked")):
         return False
     if is_class_ended(row, now=now, today_iso=today_iso, now_hhmm=now_hhmm):
+        return False
+    # Official portal blocks sign-in ("Attendance has not started yet") when attendanceStatus is empty/null.
+    if st == "" and (
+        str(row.get("backGroundColor") or "").strip() != ""
+        or str(row.get("studentCourseSign") or "").strip() != ""
+        or str(row.get("attendanceStatusName") or "").strip() != ""
+    ):
         return False
     arrange_date = str(row.get("arrangeDate") or "").strip()[:10]
     if arrange_date:
@@ -253,23 +347,104 @@ def classify_class_badge(
     signed = is_signed_in(cls)
     open_now = (day_offset == 0) and is_open_for_student(cls, today_iso=today_iso, now_hhmm=now_hhmm)
     code_st = get_status_code(cls)
-    ended = is_class_ended(cls, today_iso=today_iso, now_hhmm=now_hhmm)
+    closed_att = is_attendance_closed(cls)
+    time_ended = is_class_time_ended(cls, today_iso=today_iso, now_hhmm=now_hhmm)
+    has_recorded_slot = bool(cls.get("settingId")) and (
+        code_st != "" or (
+            str(cls.get("backGroundColor") or "").strip() == ""
+            and str(cls.get("studentCourseSign") or "").strip() == ""
+            and str(cls.get("attendanceStatusName") or "").strip() == ""
+        )
+    )
 
     if signed:
         return "Signed In", "success", False
     if open_now:
         return "Open", "warn", True
+    if is_on_leave(cls):
+        return "On Leave", "info", False
+    if is_not_applicable(cls):
+        return "N/A", "neutral", False
     if _is_truthy_flag(cls.get("teacherMarkedAbsentLocked")):
         return "Absent", "danger", False
-    if code_st == "2":
-        return "N/A", "neutral", False
     if day_offset > 0:
         return "Upcoming", "info", False
     if day_offset < 0:
-        return ("Absent", "danger", False) if cls.get("settingId") else ("Past", "neutral", False)
-    if ended:
-        return ("Absent", "danger", False) if cls.get("settingId") else ("Ended", "neutral", False)
+        return ("Absent", "danger", False) if has_recorded_slot else ("Past", "neutral", False)
+    if closed_att and not time_ended:
+        return ("Closed", "danger", False) if has_recorded_slot else ("Closed", "neutral", False)
+    if time_ended or closed_att:
+        return ("Absent", "danger", False) if has_recorded_slot else ("Ended", "neutral", False)
     return "Not Open", "neutral", False
+
+
+def summarize_today_status(
+    classes: Optional[List[Dict[str, Any]]],
+    *,
+    now: Optional[_dt.datetime] = None,
+    today_iso: Optional[str] = None,
+    now_hhmm: Optional[str] = None,
+) -> str:
+    """Return a concise, accurate Today status headline derived from the live API fields."""
+    rows = list(classes or [])
+    cur_date, cur_hhmm, _, _ = get_kl_now(now)
+    ref_date = str(today_iso or cur_date).strip()[:10]
+    ref_hhmm = str(now_hhmm or cur_hhmm).strip()
+
+    open_cls = select_open_classes(rows, today_iso=ref_date, now_hhmm=ref_hhmm)
+    if open_cls:
+        return f"{len(open_cls)} open"
+    if not rows:
+        return "No open attendance"
+
+    relevant = [c for c in rows if not is_not_applicable(c) and not is_on_leave(c)]
+    if relevant and all(is_signed_in(c) for c in relevant):
+        return "All signed in"
+
+    now_m = _to_minutes(ref_hhmm)
+
+    def _is_ongoing_class(c: Dict[str, Any]) -> bool:
+        if is_class_time_ended(c, today_iso=ref_date, now_hhmm=ref_hhmm):
+            return False
+        bg = str(c.get("backGroundColor") or "").strip()
+        if bg == "1":
+            return True
+        if bg == "0":
+            return False
+        s_m = _to_minutes(c.get("startClassTime") or c.get("startTime") or "")
+        e_m = _to_minutes(c.get("endClassTime") or c.get("endTime") or "")
+        return now_m >= 0 and s_m >= 0 and e_m >= 0 and s_m <= now_m <= e_m
+
+    # Ongoing class whose attendance was closed or locked absent
+    for c in relevant:
+        if is_signed_in(c):
+            continue
+        if (is_attendance_closed(c) or _is_truthy_flag(c.get("teacherMarkedAbsentLocked"))) and _is_ongoing_class(c):
+            return "Attendance closed"
+
+    # All classes for today have finished (or are already signed in / locked / closed)
+    if relevant and all(
+        is_signed_in(c)
+        or is_class_ended(c, today_iso=ref_date, now_hhmm=ref_hhmm)
+        or _is_truthy_flag(c.get("teacherMarkedAbsentLocked"))
+        for c in relevant
+    ):
+        any_closed_missed = any(
+            not is_signed_in(c)
+            and (
+                bool(c.get("settingId"))
+                or is_attendance_closed(c)
+                or _is_truthy_flag(c.get("teacherMarkedAbsentLocked"))
+            )
+            for c in relevant
+        )
+        return "Attendance ended" if any_closed_missed else "All classes ended"
+
+    # Currently in a class where attendance hasn't been opened yet
+    if any(not is_signed_in(c) and _is_ongoing_class(c) for c in relevant):
+        return "Attendance not open yet"
+
+    return "No open attendance"
 
 
 def select_hud_target_room(
@@ -888,6 +1063,11 @@ def _normalize_class_record(raw: Dict[str, Any], default_date: str = "") -> Dict
         "attendanceStatus": str(raw.get("attendanceStatus") or "").strip(),
         "signInStatus": str(raw.get("signInStatus") or "").strip(),
         "studentCourseSign": str(raw.get("studentCourseSign") or "").strip(),
+        "backGroundColor": str(raw.get("backGroundColor") or "").strip(),
+        "studentOtherStatus": str(raw.get("studentOtherStatus") or "").strip(),
+        "notEnrolled": _is_truthy_flag(raw.get("notEnrolled")),
+        "attendanceMethod": str(raw.get("attendanceMethod") or "").strip(),
+        "attendanceStatusName": str(raw.get("attendanceStatusName") or "").strip(),
         "isEnd": _is_truthy_flag(raw.get("isEnd")),
         "teacherMarkedAbsentLocked": _is_truthy_flag(raw.get("teacherMarkedAbsentLocked")),
     }
@@ -1145,6 +1325,8 @@ def build_course_sessions(
         ended = is_class_ended(cls, today_iso=ref_date, now_hhmm=ref_hhmm)
         upcoming = bool(
             st not in ("0", "1", "2")
+            and not is_not_applicable(cls)
+            and not is_on_leave(cls)
             and str(cls.get("studentCourseSign") or "").strip() != "2"
             and not ended
             and (not arr_date or arr_date >= ref_date)
@@ -1344,6 +1526,8 @@ def compute_attendance_summary(
         arr_date = str(cls.get("arrangeDate") or "").strip()[:10]
         is_future_or_active = (
             st not in ("0", "1", "2")
+            and not is_not_applicable(cls)
+            and not is_on_leave(cls)
             and str(cls.get("studentCourseSign") or "").strip() != "2"
             and not ended
             and (not arr_date or arr_date >= ref_date)
@@ -1938,7 +2122,8 @@ def run_attendance_checkin(
                 not _is_same_day(cls)
                 or is_signed_in(cls)
                 or is_class_ended(cls, today_iso=today_iso, now_hhmm=time_hhmm)
-                or get_status_code(cls) == "2"
+                or is_not_applicable(cls)
+                or is_on_leave(cls)
                 or _is_truthy_flag(cls.get("teacherMarkedAbsentLocked"))
             ):
                 return False
@@ -2003,13 +2188,13 @@ def run_attendance_checkin(
         meta = (submit_res or {}).get("meta") if isinstance((submit_res or {}).get("meta"), dict) else {}
         results.append(
             {
-                "courseCode": cls["courseCode"],
-                "courseName": cls["courseName"],
-                "roomName": cls["roomName"],
-                "roomNumber": cls["roomNumber"],
+                "courseCode": cls.get("courseCode") or "",
+                "courseName": cls.get("courseName") or "",
+                "roomName": cls.get("roomName") or "",
+                "roomNumber": cls.get("roomNumber") or "",
                 "settingId": cls["settingId"],
-                "startClassTime": cls["startClassTime"],
-                "endClassTime": cls["endClassTime"],
+                "startClassTime": cls.get("startClassTime") or "",
+                "endClassTime": cls.get("endClassTime") or "",
                 "submitted": is_submit_success(submit_res),
                 "verified": False,
                 "message": str(meta.get("message") or err_msg or ""),
@@ -2087,12 +2272,44 @@ def run_attendance_checkin(
     any_ok = bool(succeeded)
     ordered_results = succeeded + failed
     first_fail = failed[0] if failed else None
+    fail_msg = first_fail["message"] if first_fail else ""
+    if not any_ok:
+        low_fail = str(fail_msg or "").lower()
+        is_pin_fail = any(k in low_fail for k in _PIN_ERROR_TOKENS) and not any(k in low_fail for k in _EXPLICIT_CLOSED_TOKENS)
+        if refreshed and not is_pin_fail:
+            still_open_refreshed = select_open_classes(
+                refreshed,
+                today_iso=today_iso,
+                now_hhmm=time_hhmm,
+                target_setting_id=target_setting_id,
+            )
+            if not still_open_refreshed:
+                return {
+                    "status": "none_open",
+                    "date_iso": target_date,
+                    "semester_id": sem,
+                    "classes": refreshed,
+                    "session": sess,
+                    "reason": "closed",
+                    "message": fail_msg,
+                }
+        closed_err = is_closed_or_ended_error(fail_msg)
+        return {
+            "status": "failed",
+            "date_iso": target_date,
+            "semester_id": sem,
+            "results": ordered_results,
+            "classes": refreshed or classes,
+            "session": sess,
+            "message": fail_msg,
+            "closed": closed_err,
+        }
     return {
-        "status": "signed_in" if any_ok else "failed",
+        "status": "signed_in",
         "date_iso": target_date,
         "semester_id": sem,
         "results": ordered_results,
         "classes": refreshed or classes,
         "session": sess,
-        "message": "" if any_ok else (first_fail["message"] if first_fail else ""),
+        "message": "",
     }

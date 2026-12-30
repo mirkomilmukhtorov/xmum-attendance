@@ -30,6 +30,9 @@ const REFRESH_WIFI_TOKEN = "REFRESH_WIFI";
 const CAMPUS_SSIDS = new Set(["student", "student-5g", "student 5g"]);
 const ROOM_RE = /^[A-Z0-9#._/\- ]{2,40}$/;
 const PIN_ERROR_RE = /code|pin|验证码|签到码|口令/i;
+const EXPLICIT_CLOSED_RE = /ended|closed|expired|已结束|已关闭|已过期|已停止/i;
+const CLOSED_ERROR_RE = /has ended|already ended|attendance ended|ended|closed|expired|not started|not start|not open|not begun|can no longer sign in|no longer sign in|cannot sign in|not applicable|marked this attendance as absent|已结束|考勤已结束|签到已结束|已关闭|已过期|已超时|未开始|未发起|尚未开始|不能再签到|不可签到|标记为缺勤|已停止/i;
+const OTHER_STATUS_NA = new Set(["1", "2", "4", "5", "6"]);
 const KEY_USER = "xmum_att_user";
 const KEY_PASS = "xmum_att_pass";
 const KEY_ACCOUNTS = "xmum_att_accounts_v1";
@@ -483,10 +486,27 @@ function isTruthyFlag(val) {
   return s === "1" || s === "true" || s === "yes" || s === "y";
 }
 
-function isClassEnded(row, nowParts = null) {
+function isNotApplicable(row) {
+  if (!row) return false;
+  if (getStatusCode(row) === "2") return true;
+  if (isTruthyFlag(row.notEnrolled)) return true;
+  return OTHER_STATUS_NA.has(String(row.studentOtherStatus == null ? "" : row.studentOtherStatus).trim());
+}
+
+function isOnLeave(row) {
+  if (!row || isSignedIn(row)) return false;
+  return String(row.studentOtherStatus == null ? "" : row.studentOtherStatus).trim() === "3";
+}
+
+function isAttendanceClosed(row) {
   if (!row) return false;
   if (String(row.studentCourseSign == null ? "" : row.studentCourseSign).trim() === "2") return true;
-  if (isTruthyFlag(row.isEnd)) return true;
+  return isTruthyFlag(row.isEnd);
+}
+
+function isClassTimeEnded(row, nowParts = null) {
+  if (!row) return false;
+  if (String(row.backGroundColor == null ? "" : row.backGroundColor).trim() === "2") return true;
 
   const arrangeDate = String(row.arrangeDate || "").trim().slice(0, 10);
   if (!nowParts && !arrangeDate) return false;
@@ -502,16 +522,38 @@ function isClassEnded(row, nowParts = null) {
 
   const endM = toMinutes(row.endClassTime || row.endTime);
   const nowM = toMinutes(refHHMM);
-  if (endM >= 0 && nowM >= 0 && nowM > endM + 5) return true;
+  if (endM >= 0 && nowM >= 0 && nowM > endM) return true;
   return false;
+}
+
+function isClassEnded(row, nowParts = null) {
+  if (!row) return false;
+  if (isAttendanceClosed(row)) return true;
+  return isClassTimeEnded(row, nowParts);
+}
+
+function isClosedOrEndedError(msg) {
+  const s = String(msg || "").trim();
+  if (!s) return false;
+  if (PIN_ERROR_RE.test(s) && !EXPLICIT_CLOSED_RE.test(s)) return false;
+  return CLOSED_ERROR_RE.test(s);
 }
 
 function isOpenForStudent(row, nowParts = null) {
   if (!row || !row.settingId) return false;
   const st = getStatusCode(row);
   if (st === "1" || st === "2") return false;
+  if (isNotApplicable(row) || isOnLeave(row)) return false;
   if (isTruthyFlag(row.teacherMarkedAbsentLocked)) return false;
   if (isClassEnded(row, nowParts)) return false;
+  if (
+    st === "" &&
+    (String(row.backGroundColor == null ? "" : row.backGroundColor).trim() !== "" ||
+      String(row.studentCourseSign == null ? "" : row.studentCourseSign).trim() !== "" ||
+      String(row.attendanceStatusName == null ? "" : row.attendanceStatusName).trim() !== "")
+  ) {
+    return false;
+  }
   const arrangeDate = String(row.arrangeDate || "").trim().slice(0, 10);
   if (arrangeDate) {
     const parts = nowParts || getMytParts();
@@ -1600,8 +1642,14 @@ function createSessionCacheStore(kc = typeof Keychain !== "undefined" ? Keychain
           arrangeDate: String(oc.arrangeDate || "").trim().slice(0, 10),
           startClassTime: String(oc.startClassTime || oc.startTime || "").trim().slice(0, 5),
           endClassTime: String(oc.endClassTime || oc.endTime || "").trim().slice(0, 5),
-          attendanceStatus: "0",
-          signInStatus: "0",
+          attendanceStatus: String(oc.attendanceStatus != null ? oc.attendanceStatus : "0").trim() || "0",
+          signInStatus: String(oc.signInStatus != null ? oc.signInStatus : "0").trim() || "0",
+          studentCourseSign: String(oc.studentCourseSign || "").trim(),
+          backGroundColor: String(oc.backGroundColor || "").trim(),
+          studentOtherStatus: String(oc.studentOtherStatus || "").trim(),
+          notEnrolled: Boolean(oc.notEnrolled),
+          attendanceMethod: String(oc.attendanceMethod || "").trim(),
+          attendanceStatusName: String(oc.attendanceStatusName || "").trim(),
         };
         payload.openClassSavedAtMs = nowMs;
       }
@@ -1936,14 +1984,73 @@ function classifyClassBadge(cls, dayOffset = 0, nowParts = null) {
   const parts = nowParts || getMytParts();
   const signed = isSignedIn(cls);
   const open = dayOffset === 0 && isOpenForStudent(cls, parts);
+  const codeSt = getStatusCode(cls);
+  const closedAtt = isAttendanceClosed(cls);
+  const timeEnded = isClassTimeEnded(cls, parts);
+  const hasRecordedSlot = Boolean(cls && cls.settingId) && (
+    codeSt !== "" ||
+    (String((cls && cls.backGroundColor) || "").trim() === "" &&
+      String((cls && cls.studentCourseSign) || "").trim() === "" &&
+      String((cls && cls.attendanceStatusName) || "").trim() === "")
+  );
+
   if (signed) return { label: "Signed In", tone: "accent" };
   if (open) return { label: "Open", tone: "warn" };
+  if (isOnLeave(cls)) return { label: "On Leave", tone: "info" };
+  if (isNotApplicable(cls)) return { label: "N/A", tone: "muted" };
   if (isTruthyFlag(cls && cls.teacherMarkedAbsentLocked)) return { label: "Absent", tone: "danger" };
-  if (getStatusCode(cls) === "2") return { label: "N/A", tone: "muted" };
   if (dayOffset > 0) return { label: "Upcoming", tone: "info" };
-  if (dayOffset < 0) return (cls && cls.settingId) ? { label: "Absent", tone: "danger" } : { label: "Past", tone: "muted" };
-  if (isClassEnded(cls, parts)) return (cls && cls.settingId) ? { label: "Absent", tone: "danger" } : { label: "Ended", tone: "muted" };
+  if (dayOffset < 0) return hasRecordedSlot ? { label: "Absent", tone: "danger" } : { label: "Past", tone: "muted" };
+  if (closedAtt && !timeEnded) return hasRecordedSlot ? { label: "Closed", tone: "danger" } : { label: "Closed", tone: "muted" };
+  if (timeEnded || closedAtt) return hasRecordedSlot ? { label: "Absent", tone: "danger" } : { label: "Ended", tone: "muted" };
   return { label: "Not Open", tone: "muted" };
+}
+
+function summarizeTodayStatus(classes, nowParts = null) {
+  const rows = Array.isArray(classes) ? classes : [];
+  const parts = nowParts || getMytParts();
+  const openCls = rows.filter((c) => isOpenForStudent(c, parts));
+  if (openCls.length > 0) return `${openCls.length} open`;
+  if (rows.length === 0) return "No open attendance";
+  const relevant = rows.filter((c) => !isNotApplicable(c) && !isOnLeave(c));
+  if (relevant.length > 0 && relevant.every((c) => isSignedIn(c))) return "All signed in";
+
+  const nowM = toMinutes(parts.timeHHMM);
+  const isOngoing = (c) => {
+    if (isClassTimeEnded(c, parts)) return false;
+    const bg = String((c && c.backGroundColor) || "").trim();
+    if (bg === "1") return true;
+    if (bg === "0") return false;
+    const sM = toMinutes(c && (c.startClassTime || c.startTime));
+    const eM = toMinutes(c && (c.endClassTime || c.endTime));
+    return nowM >= 0 && sM >= 0 && eM >= 0 && sM <= nowM && nowM <= eM;
+  };
+
+  if (
+    relevant.some(
+      (c) =>
+        !isSignedIn(c) &&
+        (isAttendanceClosed(c) || isTruthyFlag(c && c.teacherMarkedAbsentLocked)) &&
+        isOngoing(c)
+    )
+  ) {
+    return "Attendance closed";
+  }
+
+  if (
+    relevant.length > 0 &&
+    relevant.every((c) => isSignedIn(c) || isClassEnded(c, parts) || isTruthyFlag(c && c.teacherMarkedAbsentLocked))
+  ) {
+    const anyMissed = relevant.some(
+      (c) => !isSignedIn(c) && (Boolean(c && c.settingId) || isAttendanceClosed(c) || isTruthyFlag(c && c.teacherMarkedAbsentLocked))
+    );
+    return anyMissed ? "Attendance ended" : "All classes ended";
+  }
+
+  if (relevant.some((c) => !isSignedIn(c) && isOngoing(c))) {
+    return "Attendance not open yet";
+  }
+  return "No open attendance";
 }
 
 function assertAcadMetaOk(json, label, { allowListData = false } = {}) {
@@ -2215,6 +2322,8 @@ function computeAttendanceSummary(
       st !== "0" &&
       st !== "1" &&
       st !== "2" &&
+      !isNotApplicable(cls) &&
+      !isOnLeave(cls) &&
       String(cls.studentCourseSign || "").trim() !== "2" &&
       !ended &&
       (!arrDate || arrDate >= refDate);
@@ -3243,7 +3352,7 @@ async function executeAttendanceFlow(opts, deps) {
         return !arr || arr === todayISO;
       };
       const hasUnsignedNow = classes.some((c) => {
-        if (!isSameDay(c) || isSignedIn(c) || isClassEnded(c, nowParts) || getStatusCode(c) === "2" || isTruthyFlag(c.teacherMarkedAbsentLocked)) {
+        if (!isSameDay(c) || isSignedIn(c) || isClassEnded(c, nowParts) || isNotApplicable(c) || isOnLeave(c) || isTruthyFlag(c.teacherMarkedAbsentLocked)) {
           return false;
         }
         const sM = toMinutes(c.startClassTime || c.startTime || "");
@@ -3267,7 +3376,9 @@ async function executeAttendanceFlow(opts, deps) {
       const nextCls = classes.find((c) => String(c.endClassTime || "") >= timeHHMM) || classes[0] || null;
       const nextRoom = (nextCls && nextCls.roomName) || "";
       const hudMatch = hudEnabled && hasWifiInfo ? await checkRoomApMatch(nextRoom, wifi, apDeps).catch(() => null) : null;
-      const body = withHudLine("No open attendance slot right now.", hudMatch, nextRoom);
+      const idleSummary = summarizeTodayStatus(classes, nowParts);
+      const idleLine = idleSummary === "No open attendance" ? "No open attendance slot right now." : `${idleSummary}.`;
+      const body = withHudLine(idleLine, hudMatch, nextRoom);
       const sheetMeta = await getSheetMeta();
       await notify("XMUM Attendance", body, interactive, { classes, ...sheetMeta });
       return { outcome: "no_open_class", classes, output: `XMUM Attendance: ${body}` };
@@ -3441,10 +3552,34 @@ async function executeAttendanceFlow(opts, deps) {
     const msg = primaryMsg;
     const refreshed = primaryRefreshed;
     const refreshedList = primaryRefreshedList;
+    const isPinFail = PIN_ERROR_RE.test(msg) && !EXPLICIT_CLOSED_RE.test(msg);
+    const closedByPortal =
+      Array.isArray(refreshed) &&
+      refreshed.length > 0 &&
+      !isPinFail &&
+      !refreshedList.some((r) => isOpenForStudent(r, nowParts));
+    const closedByMsg = isClosedOrEndedError(msg);
+
+    if (closedByPortal) {
+      if (saveSession) {
+        try {
+          saveSession(creds.username, session, semesterId, { clearOpenClass: true });
+        } catch {}
+      }
+      const idleSummary = summarizeTodayStatus(refreshedList, nowParts);
+      const body = withHudLine(
+        idleSummary === "No open attendance" ? (msg || "Attendance closed.") : `${idleSummary}.`,
+        apMatch,
+        roomLabel
+      );
+      const sheetMeta = await getSheetMeta();
+      await notify("XMUM Attendance", body, interactive, { classes: refreshedList, ...sheetMeta });
+      return { outcome: "no_open_class", reason: "closed", classes: refreshedList, output: `XMUM Attendance: ${body}` };
+    }
 
     // In smart mode before the final attempt, if check-in still failed while the slot remains open
-    // (and not a PIN error), return REFRESH_WIFI so Shortcuts cycles Wi-Fi and rechecks on a fresh AP.
-    if (isSmart && !isFinalAttempt && !PIN_ERROR_RE.test(msg)) {
+    // (and not a PIN or closed/ended error), return REFRESH_WIFI so Shortcuts cycles Wi-Fi and rechecks on a fresh AP.
+    if (isSmart && !isFinalAttempt && !isPinFail && !closedByMsg) {
       const stillOpen =
         refreshed === null ||
         refreshedList.some((r) => String(r.settingId || "") === String(cls.settingId) && isOpenForStudent(r, nowParts));
@@ -3460,8 +3595,14 @@ async function executeAttendanceFlow(opts, deps) {
       }
     }
 
+    if (closedByMsg && saveSession) {
+      try {
+        saveSession(creds.username, session, semesterId, { clearOpenClass: true });
+      } catch {}
+    }
+
     let errDetail = msg || "Check that your iPhone is connected to Student / Student-5G Wi-Fi inside the classroom.";
-    if (!PIN_ERROR_RE.test(msg) && apMatch && apMatch.status === "different_ap") {
+    if (!isPinFail && !closedByMsg && apMatch && apMatch.status === "different_ap") {
       errDetail = msg
         ? `${msg} (Still on different Wi-Fi AP ${apMatch.bssid} instead of ${roomLabel}.)`
         : `Still on different Wi-Fi AP (${apMatch.bssid}) instead of ${roomLabel} — move closer or retry.`;
@@ -3469,7 +3610,7 @@ async function executeAttendanceFlow(opts, deps) {
     errDetail = withHudLine(errDetail, apMatch, roomLabel);
     const sheetMeta = await getSheetMeta();
     await notify("XMUM Attendance ❌", errDetail, interactive, {
-      offerWifiSettings: !PIN_ERROR_RE.test(msg),
+      offerWifiSettings: !isPinFail && !closedByMsg,
       classes: refreshedList.length > 0 ? refreshedList : classes,
       ...sheetMeta,
     });
@@ -3672,9 +3813,15 @@ if (typeof module !== "undefined" && module.exports) {
     encryptCasPassword,
     toFormBody,
     getStatusCode,
+    isNotApplicable,
+    isOnLeave,
+    isAttendanceClosed,
+    isClassTimeEnded,
     isClassEnded,
+    isClosedOrEndedError,
     isOpenForStudent,
     classifyClassBadge,
+    summarizeTodayStatus,
     assertAcadMetaOk,
     prioritizeOpenClasses,
     isSignedIn,

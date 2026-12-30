@@ -30,6 +30,7 @@ from .client import (
     get_kl_now,
     get_status_code,
     is_class_ended,
+    is_closed_or_ended_error,
     is_open_for_student,
     is_signed_in,
     offset_date_iso,
@@ -38,6 +39,7 @@ from .client import (
     select_hud_target_room,
     select_open_classes,
     serialize_portal_session,
+    summarize_today_status,
 )
 from .credentials import (
     clear_credentials,
@@ -452,7 +454,11 @@ def _run_checkin_with_ap_refresh(
 
     if status_only or no_wifi_switch:
         if on_status:
-            on_status(f"Signing in as {username}...")
+            on_status(
+                "Checking attendance..."
+                if (status_only or (incoming_prefetched is None and not target_setting_id and not code))
+                else f"Signing in as {username}..."
+            )
         extra_pf = {"prefetched": incoming_prefetched} if incoming_prefetched is not None else {}
         outcome = _checkin_with_retry(
             attempts=1,
@@ -647,7 +653,12 @@ def _run_checkin_with_ap_refresh(
         if on_detail and not wifi.get("provisioned"):
             on_detail("Connected to campus network")
         if on_status:
-            on_status(f"Signing in as {username}...")
+            has_known_open = bool(known_classes and select_open_classes(known_classes, target_setting_id=effective_target_sid))
+            on_status(
+                f"Signing in as {username}..."
+                if (has_known_open or target_setting_id or code)
+                else "Checking attendance..."
+            )
         try:
             extra_pf_nr = {"prefetched": incoming_prefetched} if incoming_prefetched is not None else {}
             outcome = _checkin_with_retry(
@@ -726,7 +737,7 @@ def _run_checkin_with_ap_refresh(
             return outcome, wifi
 
         fail_msg = str(outcome.get("message") or "")
-        if _is_pin_error(fail_msg):
+        if _is_pin_error(fail_msg) or outcome.get("closed") or is_closed_or_ended_error(fail_msg):
             return outcome, wifi
 
         open_rooms_nr = _ordered_open_rooms(known_classes)
@@ -769,6 +780,26 @@ def _run_checkin_with_ap_refresh(
             cur_session = prefetched_now.get("session") or cur_session
             cur_sem = prefetched_now.get("semester_id") or cur_sem
             known_classes = list(prefetched_now.get("classes") or [])
+            is_spec_prefetched = bool(isinstance(prefetched_now, dict) and prefetched_now.get("speculative"))
+            if not is_spec_prefetched and not select_open_classes(known_classes, target_setting_id=effective_target_sid):
+                # Portal already confirmed 0 open classes — return exact live status without signing in or cycling Wi-Fi.
+                outcome_idle = _checkin_with_retry(
+                    attempts=1,
+                    on_retry=on_retry,
+                    username=username,
+                    password=password,
+                    code=code,
+                    status_only=False,
+                    date_iso=date_iso,
+                    session=cur_session,
+                    semester_id=cur_sem,
+                    prefetched=prefetched_now,
+                    **verify_kw,
+                    **_active_target_kw(),
+                )
+                if outcome_idle["status"] in ("signed_in", "already_signed_in"):
+                    _record_last_wifi_user(clean_user)
+                return outcome_idle, wifi
             _maybe_rank_multi_open_rooms(known_classes)
             skip_classes = (
                 select_open_classes(known_classes, target_setting_id=effective_target_sid)
@@ -823,7 +854,13 @@ def _run_checkin_with_ap_refresh(
                     return outcome, wifi
                 still_open = bool(_ordered_open_rooms(known_classes))
                 fail_msg_pre = str(outcome.get("message") or "")
-                if outcome["status"] != "failed" or _is_pin_error(fail_msg_pre) or not still_open:
+                if (
+                    outcome["status"] != "failed"
+                    or _is_pin_error(fail_msg_pre)
+                    or outcome.get("closed")
+                    or is_closed_or_ended_error(fail_msg_pre)
+                    or not still_open
+                ):
                     return outcome, wifi
 
                 # If portal indicates another student's Wi-Fi (or we know account switched), forget & re-sign in immediately
@@ -1057,7 +1094,12 @@ def _run_checkin_with_ap_refresh(
                     on_detail(f"Classroom AP matched ({open_rooms[0]})")
 
         if on_status:
-            on_status(f"Signing in as {username}...")
+            has_known_open_loop = bool(known_classes and select_open_classes(known_classes, target_setting_id=effective_target_sid))
+            on_status(
+                f"Signing in as {username}..."
+                if (has_known_open_loop or target_setting_id or code)
+                else "Checking attendance..."
+            )
         try:
             outcome = _checkin_with_retry(
                 attempts=3,
@@ -1103,7 +1145,7 @@ def _run_checkin_with_ap_refresh(
             return outcome, wifi
 
         fail_msg = str(outcome.get("message") or "")
-        if _is_pin_error(fail_msg):
+        if _is_pin_error(fail_msg) or outcome.get("closed") or is_closed_or_ended_error(fail_msg):
             return outcome, wifi
 
         still_open = bool(
@@ -1364,12 +1406,15 @@ def run_cli(args: argparse.Namespace) -> int:
 
     if isinstance(outcome, dict) and outcome.get("session") is not None:
         st_out = str(outcome.get("status") or "")
+        closed_cli = st_out == "failed" and (
+            bool(outcome.get("closed")) or is_closed_or_ended_error(str(outcome.get("message") or ""))
+        )
         _save_cached_session_for(
             username,
             outcome.get("session"),
             outcome.get("semester_id"),
             classes=outcome.get("classes"),
-            clear_open=(st_out in ("signed_in", "already_signed_in", "none_open")),
+            clear_open=(st_out in ("signed_in", "already_signed_in", "none_open") or closed_cli),
         )
 
     if wifi.get("switched") and not wifi.get("on_campus"):
@@ -1402,7 +1447,11 @@ def run_cli(args: argparse.Namespace) -> int:
             pass
         return 0
     if st == "none_open":
-        _safe_print(f"No open attendance slot right now ({outcome['date_iso']}).")
+        summary_txt = summarize_today_status(outcome["classes"])
+        if summary_txt == "No open attendance":
+            _safe_print(f"No open attendance slot right now ({outcome['date_iso']}).")
+        else:
+            _safe_print(f"{summary_txt} ({outcome['date_iso']}).")
         _safe_print(_format_classes_lines(outcome["classes"], day_offset=day_offset))
         return 0
     if st == "signed_in":
@@ -2737,15 +2786,16 @@ def run_gui(args: argparse.Namespace) -> int:
             return
 
         date_iso = outcome_data.get("date_iso") or get_kl_now()[0]
+        today_classes = outcome_data.get("classes") or []
+        idle_lbl_tk = summarize_today_status(today_classes)
         tk.Label(
-            card, text=outcome_data.get("headline", "No Open Attendance Right Now"),
+            card, text=outcome_data.get("headline", "No Open Attendance Right Now" if idle_lbl_tk == "No open attendance" else idle_lbl_tk),
             font=(FONT, fs(13, 15), "bold"), fg=C["TEXT"], bg=C["SURFACE"], anchor="w",
         ).pack(fill="x")
         tk.Label(
             card, text=f"Today's schedule ({date_iso}) · {username}",
             font=(FONT, fs(9, 11)), fg=C["MUTED"], bg=C["SURFACE"], anchor="w",
         ).pack(fill="x", pady=(sc(2), sc(8)))
-        today_classes = outcome_data.get("classes") or []
         render_classes_list(today_classes, day_key="today", max_rows=4)
         if tray_ref[0] is not None:
             open_cls = next(iter(select_open_classes(today_classes)), None)
@@ -2756,10 +2806,10 @@ def run_gui(args: argparse.Namespace) -> int:
             else:
                 _, now_hhmm, _, _ = get_kl_now()
                 nxt = next((c for c in today_classes if (c.get("startClassTime") or "") >= now_hhmm and not is_signed_in(c)), None)
-                if nxt:
+                if nxt and idle_lbl_tk in ("No open attendance", "Attendance not open yet"):
                     tray_txt = f"Next: {nxt.get('courseCode') or 'Class'} at {nxt.get('startClassTime')}"
                 else:
-                    tray_txt = "No open attendance"
+                    tray_txt = idle_lbl_tk
                 tray_ref[0].set_status(tray_txt, symbol="checkmark.circle")
         build_controls_and_footer()
 

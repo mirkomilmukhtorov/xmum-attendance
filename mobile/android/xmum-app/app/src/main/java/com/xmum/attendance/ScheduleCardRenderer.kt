@@ -69,8 +69,7 @@ internal object ScheduleCardRenderer {
         container.removeAllViews()
 
         val idleStatus = if (outcome.status != "signed_in" && outcome.status != "already_signed_in" && outcome.status != "failed") {
-            val relevant = outcome.classes.filter { it.statusCode != "2" }
-            if (relevant.isNotEmpty() && relevant.all { it.isSignedIn }) "All signed in" else "No open attendance"
+            AttendanceClient.summarizeTodayStatus(outcome.classes)
         } else {
             ""
         }
@@ -151,8 +150,9 @@ internal object ScheduleCardRenderer {
             }
             "failed" -> {
                 val room = outcome.primaryClass?.roomName.orEmpty().ifBlank { "Classroom" }
+                val isClosed = AttendanceClient.isClosedOrEndedError(outcome.message)
                 val detail = when {
-                    outcome.needsPin -> outcome.message
+                    outcome.needsPin || isClosed -> outcome.message
                     apMatch?.status == "different_ap" ->
                         "Connected to ${apMatch.bssid} instead of $room. Toggle Wi-Fi once seated."
                     apMatch?.status == "off_campus" ->
@@ -169,7 +169,11 @@ internal object ScheduleCardRenderer {
                     ).apply { bottomMargin = ui.dp(12) }
                 }
                 banner.addView(TextView(context).apply {
-                    text = if (outcome.needsPin) "PIN required" else "Sign-in failed"
+                    text = when {
+                        outcome.needsPin -> "PIN required"
+                        isClosed -> "Attendance closed"
+                        else -> "Sign-in failed"
+                    }
                     setTextColor(p.dangerFg)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
                     setTypeface(null, Typeface.BOLD)
@@ -178,13 +182,13 @@ internal object ScheduleCardRenderer {
                     text = detail
                     setTextColor(p.text)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                    setPadding(0, ui.dp(4), 0, ui.dp(10))
+                    setPadding(0, ui.dp(4), 0, if (isClosed) 0 else ui.dp(10))
                 })
                 if (outcome.needsPin) {
                     banner.addView(ui.makeButton("Enter PIN", primary = true) {
                         actions.onPromptPin(outcome.primaryClass?.title ?: "Class", outcome.primaryClass?.settingId)
                     })
-                } else {
+                } else if (!isClosed) {
                     banner.addView(ui.makeButton("Wi-Fi Settings", primary = false) {
                         actions.onOpenWifiSettings()
                     })
@@ -447,15 +451,8 @@ internal object ScheduleCardRenderer {
                     layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ui.dp(40))
                 })
             } else {
-                val (badgeTxt, bBg, bFg) = when {
-                    cls.isSignedIn -> Triple("Signed In", p.successBg, p.successFg)
-                    cls.teacherMarkedAbsentLocked -> Triple("Absent", p.dangerBg, p.dangerFg)
-                    cls.statusCode == "2" -> Triple("N/A", p.neutralBg, p.neutralFg)
-                    dayOffset > 0L -> Triple("Upcoming", p.infoBg, p.infoFg)
-                    dayOffset < 0L -> if (!cls.settingId.isNullOrBlank()) Triple("Absent", p.dangerBg, p.dangerFg) else Triple("Past", p.neutralBg, p.neutralFg)
-                    cls.isEnded() -> if (!cls.settingId.isNullOrBlank()) Triple("Absent", p.dangerBg, p.dangerFg) else Triple("Ended", p.neutralBg, p.neutralFg)
-                    else -> Triple("Not Open", p.neutralBg, p.neutralFg)
-                }
+                val (badgeTxt, badgeTone) = AttendanceClient.classifyClassBadge(cls, dayOffset)
+                val (bBg, bFg) = p.toneColors(badgeTone)
                 row.addView(ui.makePill(badgeTxt, bBg, bFg))
             }
             container.addView(row)

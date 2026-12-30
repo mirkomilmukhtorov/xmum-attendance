@@ -1397,6 +1397,11 @@
       font-weight: 600;
     }
 
+    .date-status[data-tone="danger"] {
+      color: var(--danger-fg);
+      font-weight: 600;
+    }
+
     .week-badge {
       display: inline-flex;
       align-items: center;
@@ -4448,7 +4453,12 @@
           const isOk = v.kind === "signed_in" || v.kind === "already_signed_in";
           const c = v.course || {};
           const statusTxt = isOk ? "" : (v.headline != null ? v.headline : "No open attendance");
-          const statusTone = statusTxt === "All signed in" ? "success" : (v.offline || /\bopen$/i.test(statusTxt) ? "warn" : "neutral");
+          const statusTone =
+            statusTxt === "All signed in"
+              ? "success"
+              : (statusTxt === "Attendance closed" || statusTxt === "Attendance ended")
+                ? "danger"
+                : (v.offline || /\bopen$/i.test(statusTxt) ? "warn" : "neutral");
           let body = `<div class="${stageCls}"${stageDirAttr}>`;
           body += renderDateStrip(v.dateLabel || v.dateIso || "", statusTxt, statusTone, v.weekLabel || "", v.holiday || "");
           if (isOk) {

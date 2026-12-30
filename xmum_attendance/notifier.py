@@ -20,6 +20,8 @@ from .client import (
     get_kl_now,
     get_status_code,
     is_class_ended,
+    is_not_applicable,
+    is_on_leave,
     is_open_for_student,
     is_signed_in,
     login_cas_http,
@@ -146,7 +148,8 @@ def compute_next_poll_delay(
     unsigned = [
         c for c in (classes or [])
         if not is_signed_in(c)
-        and get_status_code(c) != "2"
+        and not is_not_applicable(c)
+        and not is_on_leave(c)
         and not _is_truthy_flag(c.get("teacherMarkedAbsentLocked"))
         and not is_class_ended(c, today_iso=today_iso, now_hhmm=now_hhmm)
     ]
@@ -198,7 +201,8 @@ def select_reminder_classes(
         if (
             is_signed_in(c)
             or is_open_for_student(c, today_iso=today_iso, now_hhmm=now_hhmm)
-            or get_status_code(c) == "2"
+            or is_not_applicable(c)
+            or is_on_leave(c)
             or _is_truthy_flag(c.get("teacherMarkedAbsentLocked"))
             or is_class_ended(c, today_iso=today_iso, now_hhmm=now_hhmm)
         ):

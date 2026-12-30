@@ -1065,7 +1065,7 @@ class MainActivity : AppCompatActivity() {
         activeDayOffset = 0L
         segContainer.visibility = View.VISIBLE
         updateSegmentedSelection("today", animate = true)
-        showLoading("Checking in…", "")
+        showLoading(if (targetSettingId != null || pinCode.isNotEmpty()) "Checking in…" else "Checking attendance…", "")
 
         val sessSnapshot = currentSession
         val semSnapshot = currentSemester
@@ -1136,18 +1136,24 @@ class MainActivity : AppCompatActivity() {
 
                 var apMatch: ApMatchResult? = null
                 val roomName = outcome.primaryClass?.roomName.orEmpty()
-                if (outcome.status == "failed" && !outcome.needsPin && roomName.isNotEmpty()) {
+                val isClosedFail = outcome.status == "failed" && AttendanceClient.isClosedOrEndedError(outcome.message)
+                if (outcome.status == "failed" && !outcome.needsPin && !isClosedFail && roomName.isNotEmpty()) {
                     apMatch = RoomApManager.checkRoomApMatch(roomName, wifi, apCacheFile)
                 }
                 if (reqId != activeReqId || epoch != sessionEpoch) return@runBg
 
                 // Persist encrypted session + 3-min openClass cache + report verified AP off the critical UI path
-                val cacheOpenCls = if (outcome.status == "failed" && !outcome.primaryClass?.settingId.isNullOrBlank()) {
+                val cacheOpenCls = if (
+                    outcome.status == "failed" &&
+                    !isClosedFail &&
+                    outcome.primaryClass?.isOpenForStudent == true &&
+                    !outcome.primaryClass.settingId.isNullOrBlank()
+                ) {
                     outcome.primaryClass
                 } else {
                     null
                 }
-                val clearOpen = outcome.status == "signed_in" || outcome.status == "already_signed_in" || outcome.status == "none_open"
+                val clearOpen = outcome.status == "signed_in" || outcome.status == "already_signed_in" || outcome.status == "none_open" || isClosedFail
                 runBg {
                     credStore.saveSessionCache(
                         username = user,

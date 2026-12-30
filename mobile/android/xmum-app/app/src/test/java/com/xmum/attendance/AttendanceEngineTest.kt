@@ -614,4 +614,60 @@ class AttendanceEngineTest {
         assertNotNull(expiredOpen!!.session)
         assertNull(expiredOpen.openClass)
     }
+
+    @Test
+    fun exactApiAttendanceStatusClosedEndedLeaveAndNotApplicable() {
+        val parsed = AttendanceClient.parseQueryClassesResponse(
+            JSONObject(
+                """{"meta":{"success":true,"statusCode":200},"data":{"records":[""" +
+                    """{"arrangeDate":"2026-12-30","courseCode":"MAT203","courseName":"Stats","roomName":"A4#G10","startClassTime":"14:00","endClassTime":"16:00","settingId":"s1","attendanceStatus":"0","studentCourseSign":"2","backGroundColor":"1","attendanceMethod":"1","attendanceStatusName":"Absent"},""" +
+                    """{"arrangeDate":"2026-12-30","courseCode":"CSC101","courseName":"Algo","roomName":"A1#101","startClassTime":"13:00","endClassTime":"15:00","settingId":"s2","attendanceStatus":"0","studentCourseSign":"1","backGroundColor":"2"},""" +
+                    """{"arrangeDate":"2026-12-30","courseCode":"AIT103","courseName":"AI","roomName":"A2#205","startClassTime":"14:00","endClassTime":"16:00","settingId":"s3","attendanceStatus":"0","studentCourseSign":"1","backGroundColor":"1","studentOtherStatus":"3"},""" +
+                    """{"arrangeDate":"2026-12-30","courseCode":"SWE301","courseName":"SE","roomName":"A2#206","startClassTime":"14:00","endClassTime":"16:00","settingId":"s4","attendanceStatus":"0","studentCourseSign":"1","backGroundColor":"1","notEnrolled":true},""" +
+                    """{"arrangeDate":"2026-12-30","courseCode":"PHY101","courseName":"Physics","roomName":"B1#101","startClassTime":"14:00","endClassTime":"16:00","settingId":"s5","attendanceStatus":"","studentCourseSign":"1","backGroundColor":"1"}""" +
+                    """]}}"""
+            )
+        )
+        val byCode = parsed.associateBy { it.courseCode }
+        val closedMid = byCode["MAT203"]!!
+        val endedBg = byCode["CSC101"]!!
+        val onLeave = byCode["AIT103"]!!
+        val notEnrolled = byCode["SWE301"]!!
+        val notStarted = byCode["PHY101"]!!
+
+        assertTrue(closedMid.isAttendanceClosed)
+        assertFalse(closedMid.isClassTimeEnded("2026-12-30", "14:20"))
+        assertFalse(closedMid.isOpenForStudentAt("2026-12-30", "14:20"))
+        assertEquals(Pair("Closed", "danger"), AttendanceClient.classifyClassBadge(closedMid, 0L, "2026-12-30", "14:20"))
+
+        assertTrue(endedBg.isClassTimeEnded("2026-12-30", "14:20"))
+        assertFalse(endedBg.isOpenForStudentAt("2026-12-30", "14:20"))
+        assertEquals(Pair("Absent", "danger"), AttendanceClient.classifyClassBadge(endedBg, 0L, "2026-12-30", "14:20"))
+
+        // 0-minute grace past endClassTime (15:01 > 15:00)
+        val endedByClock = endedBg.copy(backGroundColor = "1")
+        assertTrue(endedByClock.isClassTimeEnded("2026-12-30", "15:01"))
+        assertFalse(endedByClock.isOpenForStudentAt("2026-12-30", "15:01"))
+
+        assertTrue(onLeave.isOnLeave)
+        assertFalse(onLeave.isOpenForStudentAt("2026-12-30", "14:20"))
+        assertEquals(Pair("On Leave", "info"), AttendanceClient.classifyClassBadge(onLeave, 0L, "2026-12-30", "14:20"))
+
+        assertTrue(notEnrolled.isNotApplicable)
+        assertFalse(notEnrolled.isOpenForStudentAt("2026-12-30", "14:20"))
+        assertEquals(Pair("N/A", "neutral"), AttendanceClient.classifyClassBadge(notEnrolled, 0L, "2026-12-30", "14:20"))
+
+        assertFalse(notStarted.isOpenForStudentAt("2026-12-30", "14:20"))
+        assertEquals(Pair("Not Open", "neutral"), AttendanceClient.classifyClassBadge(notStarted, 0L, "2026-12-30", "14:20"))
+
+        assertEquals("Attendance closed", AttendanceClient.summarizeTodayStatus(listOf(closedMid), "2026-12-30", "14:20"))
+        assertEquals("Attendance ended", AttendanceClient.summarizeTodayStatus(listOf(endedBg), "2026-12-30", "15:01"))
+        assertEquals("Attendance not open yet", AttendanceClient.summarizeTodayStatus(listOf(notStarted), "2026-12-30", "14:20"))
+
+        assertTrue(AttendanceClient.isClosedOrEndedError("Attendance has ended"))
+        assertTrue(AttendanceClient.isClosedOrEndedError("考勤已结束"))
+        assertFalse(AttendanceClient.isClosedOrEndedError("Invalid PIN code"))
+        assertTrue(AttendanceClient.isPinError("Invalid PIN code"))
+        assertFalse(AttendanceClient.isPinError("Attendance code ended"))
+    }
 }

@@ -35,6 +35,7 @@ from .client import (
     get_date_calendar_info,
     get_kl_now,
     get_status_code,
+    is_closed_or_ended_error,
     is_open_for_student,
     is_signed_in,
     offset_date_iso,
@@ -42,6 +43,7 @@ from .client import (
     select_hud_target_room,
     select_open_classes,
     serialize_portal_session,
+    summarize_today_status,
 )
 from .credentials import (
     clear_credentials,
@@ -155,13 +157,7 @@ def _format_compact_date(date_iso: str, today_iso: Optional[str] = None) -> str:
 
 
 def _today_idle_status(classes: List[Dict[str, Any]]) -> str:
-    open_cls = select_open_classes(classes or [])
-    if open_cls:
-        return f"{len(open_cls)} open"
-    relevant = [c for c in (classes or []) if get_status_code(c) != "2"]
-    if relevant and all(is_signed_in(c) for c in relevant):
-        return "All signed in"
-    return "No open attendance"
+    return summarize_today_status(classes or [])
 
 
 def _serialize_class(cls: Dict[str, Any], day_key: str, *, day_offset: Optional[int] = None) -> Dict[str, Any]:
@@ -186,6 +182,8 @@ def _serialize_class(cls: Dict[str, Any], day_key: str, *, day_offset: Optional[
         "endClassTime": end_t,
         "timeRange": f"{start_t} – {end_t}",
         "settingId": str(cls.get("settingId") or ""),
+        "attendanceMethod": str(cls.get("attendanceMethod") or ""),
+        "requiresPin": str(cls.get("attendanceMethod") or "") == "2",
         "canCheckin": open_now,
         "badge": badge,
         "badgeTone": tone,
@@ -2421,9 +2419,9 @@ class DesktopController:
             "Auto checking in…"
             if auto_triggered
             else (
-                "Refreshing Wi-Fi…"
-                if (do_refresh and not no_wifi_switch and not status_only)
-                else "Checking in…"
+                "Checking in…"
+                if (target_setting_id or pin_code)
+                else "Checking attendance…"
             )
         )
 
@@ -2528,12 +2526,15 @@ class DesktopController:
                 st = outcome["status"]
                 date_label = _format_compact_date(date_iso, date_iso)
                 cal_meta = self._date_cal_meta(date_iso, classes)
+                closed_fail = st == "failed" and (
+                    bool(outcome.get("closed")) or is_closed_or_ended_error(str(outcome.get("message") or ""))
+                )
                 self._persist_portal_session(
                     username,
                     sess_to_save,
                     sem_to_save,
                     classes=classes,
-                    clear_open=(st in ("signed_in", "already_signed_in", "none_open")),
+                    clear_open=(st in ("signed_in", "already_signed_in", "none_open") or closed_fail),
                 )
                 self._persist_offline_cache(username)
                 if st == "signed_in":
@@ -2629,10 +2630,11 @@ class DesktopController:
                     else:
                         _, now_hhmm, _, _ = get_kl_now()
                         nxt = next((c for c in classes if (c.get("startClassTime") or "") >= now_hhmm and not is_signed_in(c)), None)
+                        idle_lbl = _today_idle_status(classes)
                         tray_txt = (
                             f"Next: {nxt.get('courseCode') or 'Class'} at {nxt.get('startClassTime')}"
-                            if nxt
-                            else "No open attendance"
+                            if nxt and idle_lbl in ("No open attendance", "Attendance not open yet")
+                            else idle_lbl
                         )
                         self._set_tray(tray_txt, "checkmark.circle")
                     self._start_watcher()
@@ -2640,8 +2642,9 @@ class DesktopController:
                 else:
                     msg = outcome.get("message") or "Connect to Student or Student-5G Wi-Fi in class."
                     ask_pin = _is_pin_error(msg)
+                    is_closed = bool(outcome.get("closed")) or is_closed_or_ended_error(msg)
                     self._show_error(
-                        "PIN required" if ask_pin else "Sign-in failed",
+                        "PIN required" if ask_pin else ("Attendance closed" if is_closed else "Sign-in failed"),
                         msg,
                         ask_pin=ask_pin,
                         target_setting_id=target_setting_id,

@@ -1497,6 +1497,11 @@ _CACHED_CLASS_FIELDS = (
     "attendanceStatus",
     "signInStatus",
     "studentCourseSign",
+    "backGroundColor",
+    "studentOtherStatus",
+    "notEnrolled",
+    "attendanceMethod",
+    "attendanceStatusName",
     "isEnd",
     "teacherMarkedAbsentLocked",
 )
@@ -1792,8 +1797,14 @@ def save_portal_session(
                 "arrangeDate": str(open_class.get("arrangeDate") or open_class.get("dateIso") or "").strip()[:10],
                 "startClassTime": str(open_class.get("startClassTime") or open_class.get("startTime") or "").strip()[:5],
                 "endClassTime": str(open_class.get("endClassTime") or open_class.get("endTime") or "").strip()[:5],
-                "attendanceStatus": "0",
-                "signInStatus": "0",
+                "attendanceStatus": str(open_class.get("attendanceStatus") if open_class.get("attendanceStatus") is not None else "0").strip() or "0",
+                "signInStatus": str(open_class.get("signInStatus") if open_class.get("signInStatus") is not None else "0").strip() or "0",
+                "studentCourseSign": str(open_class.get("studentCourseSign") or "").strip(),
+                "backGroundColor": str(open_class.get("backGroundColor") or "").strip(),
+                "studentOtherStatus": str(open_class.get("studentOtherStatus") or "").strip(),
+                "notEnrolled": bool(open_class.get("notEnrolled", False)),
+                "attendanceMethod": str(open_class.get("attendanceMethod") or "").strip(),
+                "attendanceStatusName": str(open_class.get("attendanceStatusName") or "").strip(),
             }
             entry["openClassSavedAt"] = ref_now
         accounts[user] = entry

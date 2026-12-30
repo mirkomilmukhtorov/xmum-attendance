@@ -9999,6 +9999,336 @@ const mod = require({json.dumps(str(ios_script))});
         ):
             self.assertIn(token, html_src)
 
+    def test_exact_api_attendance_status_closed_ended_and_no_false_signin(self):
+        import argparse
+        import datetime as _dt
+        import importlib.util
+        import shutil
+        import subprocess
+        import tempfile
+        import time as _time
+        from xmum_attendance import app as app_mod
+        from xmum_attendance import autorunner as ar_mod
+        from xmum_attendance import client as client_mod
+        from xmum_attendance import credentials as creds_mod
+        from xmum_attendance import desktop_bridge as bridge_mod
+        from xmum_attendance import notifier as notif_mod
+
+        # 1. _normalize_class_record preserves exact XMUM API status fields
+        norm = client_mod._normalize_class_record(
+            {
+                "arrangeDate": "2026-12-30",
+                "courseCode": "MAT203",
+                "courseName": "Statistics",
+                "roomName": "A4#G10",
+                "startClassTime": "14:00",
+                "endClassTime": "16:00",
+                "settingId": "sid_1",
+                "attendanceStatus": "0",
+                "studentCourseSign": "2",
+                "backGroundColor": "1",
+                "studentOtherStatus": "3",
+                "notEnrolled": True,
+                "attendanceMethod": "2",
+                "attendanceStatusName": "Absent",
+            }
+        )
+        self.assertEqual(norm["backGroundColor"], "1")
+        self.assertEqual(norm["studentOtherStatus"], "3")
+        self.assertTrue(norm["notEnrolled"])
+        self.assertEqual(norm["attendanceMethod"], "2")
+        self.assertEqual(norm["attendanceStatusName"], "Absent")
+
+        # 2. Exact API open/closed/ended/leave/N/A detection (0-min grace + backGroundColor + empty status guard)
+        now_1420 = _dt.datetime(2026, 12, 30, 14, 20, tzinfo=_dt.timezone(_dt.timedelta(hours=8)))
+        now_1501 = _dt.datetime(2026, 12, 30, 15, 1, tzinfo=_dt.timezone(_dt.timedelta(hours=8)))
+
+        base_ongoing = {
+            "arrangeDate": "2026-12-30",
+            "courseCode": "MAT203",
+            "courseName": "Statistics",
+            "roomName": "A4#G10",
+            "roomNumber": "140",
+            "startClassTime": "14:00",
+            "endClassTime": "16:00",
+            "settingId": "sid_1",
+            "attendanceStatus": "0",
+            "studentCourseSign": "1",
+            "backGroundColor": "1",
+        }
+        closed_midclass = dict(base_ongoing, studentCourseSign="2")
+        ended_by_bg = dict(base_ongoing, backGroundColor="2")
+        ended_by_1m_past = dict(base_ongoing, startClassTime="13:00", endClassTime="15:00", backGroundColor="1")
+        not_started_with_sid = dict(base_ongoing, attendanceStatus="", signInStatus="")
+        on_leave_cls = dict(base_ongoing, studentOtherStatus="3")
+        not_enrolled_cls = dict(base_ongoing, notEnrolled=True)
+        suspended_cls = dict(base_ongoing, studentOtherStatus="5")
+        ended_no_att = dict(base_ongoing, settingId=None, attendanceStatus="", studentCourseSign="0", backGroundColor="2")
+
+        self.assertTrue(client_mod.is_open_for_student(base_ongoing, now=now_1420))
+        self.assertFalse(client_mod.is_open_for_student(closed_midclass, now=now_1420))
+        self.assertTrue(client_mod.is_attendance_closed(closed_midclass))
+        self.assertFalse(client_mod.is_class_time_ended(closed_midclass, now=now_1420))
+
+        # backGroundColor == "2" ends class even before clock passes endClassTime
+        self.assertTrue(client_mod.is_class_time_ended(ended_by_bg, now=now_1420))
+        self.assertTrue(client_mod.is_class_ended(ended_by_bg, now=now_1420))
+        self.assertFalse(client_mod.is_open_for_student(ended_by_bg, now=now_1420))
+
+        # 15:01 is past 15:00 endClassTime (0-min grace, matching XMUM official portal)
+        self.assertTrue(client_mod.is_class_time_ended(ended_by_1m_past, now=now_1501))
+        self.assertFalse(client_mod.is_open_for_student(ended_by_1m_past, now=now_1501))
+
+        # Empty attendanceStatus with portal metadata means "not started yet"
+        self.assertFalse(client_mod.is_open_for_student(not_started_with_sid, now=now_1420))
+
+        # On Leave / notEnrolled / suspended are never open
+        self.assertTrue(client_mod.is_on_leave(on_leave_cls))
+        self.assertFalse(client_mod.is_open_for_student(on_leave_cls, now=now_1420))
+        self.assertTrue(client_mod.is_not_applicable(not_enrolled_cls))
+        self.assertFalse(client_mod.is_open_for_student(not_enrolled_cls, now=now_1420))
+        self.assertTrue(client_mod.is_not_applicable(suspended_cls))
+        self.assertFalse(client_mod.is_open_for_student(suspended_cls, now=now_1420))
+
+        # Exact user-facing badges & Today status summaries
+        self.assertEqual(
+            client_mod.classify_class_badge(closed_midclass, 0, today_iso="2026-12-30", now_hhmm="14:20"),
+            ("Closed", "danger", False),
+        )
+        self.assertEqual(
+            client_mod.classify_class_badge(ended_by_bg, 0, today_iso="2026-12-30", now_hhmm="14:20"),
+            ("Absent", "danger", False),
+        )
+        self.assertEqual(
+            client_mod.classify_class_badge(ended_no_att, 0, today_iso="2026-12-30", now_hhmm="14:20"),
+            ("Ended", "neutral", False),
+        )
+        self.assertEqual(
+            client_mod.classify_class_badge(on_leave_cls, 0, today_iso="2026-12-30", now_hhmm="14:20"),
+            ("On Leave", "info", False),
+        )
+        self.assertEqual(
+            client_mod.classify_class_badge(not_enrolled_cls, 0, today_iso="2026-12-30", now_hhmm="14:20"),
+            ("N/A", "neutral", False),
+        )
+        self.assertEqual(
+            client_mod.classify_class_badge(not_started_with_sid, 0, today_iso="2026-12-30", now_hhmm="14:20"),
+            ("Not Open", "neutral", False),
+        )
+        self.assertEqual(
+            client_mod.summarize_today_status([closed_midclass], now=now_1420),
+            "Attendance closed",
+        )
+        self.assertEqual(
+            client_mod.summarize_today_status([ended_by_1m_past], now=now_1501),
+            "Attendance ended",
+        )
+        self.assertEqual(
+            client_mod.summarize_today_status([ended_no_att], now=now_1501),
+            "All classes ended",
+        )
+        self.assertEqual(
+            client_mod.summarize_today_status([not_started_with_sid], now=now_1420),
+            "Attendance not open yet",
+        )
+
+        # 3. Closed/ended submit error classifier (never confuses PIN errors)
+        self.assertTrue(client_mod.is_closed_or_ended_error("Attendance has ended"))
+        self.assertTrue(client_mod.is_closed_or_ended_error("考勤已结束，无法签到"))
+        self.assertTrue(client_mod.is_closed_or_ended_error("Attendance has not started yet."))
+        self.assertFalse(client_mod.is_closed_or_ended_error("Invalid PIN code"))
+        self.assertFalse(client_mod.is_closed_or_ended_error("签到码错误"))
+
+        # 4. run_attendance_checkin: if class closes between prefetch and submit, returns none_open (not failed)
+        sess_fake = {"transport": object(), "auth_token": "tok", "extra_headers": {}}
+        with mock.patch.object(
+            client_mod,
+            "acad_request",
+            side_effect=lambda _s, path, method="POST", body=None: (
+                {"meta": {"success": False, "message": "考勤已结束"}, "data": False}
+                if "updateStuAttendance" in path
+                else {"meta": {"success": True, "statusCode": 200}, "data": {"records": [closed_midclass]}}
+            ),
+        ):
+            res_closed = client_mod.run_attendance_checkin(
+                "CST2309001",
+                "pw",
+                date_iso="2026-12-30",
+                session=sess_fake,
+                semester_id="2026/09",
+                prefetched={"date_iso": "2026-12-30", "semester_id": "2026/09", "classes": [base_ongoing], "session": sess_fake},
+                now=now_1420,
+            )
+        self.assertEqual(res_closed["status"], "none_open")
+        self.assertEqual(res_closed["classes"][0]["studentCourseSign"], "2")
+
+        # 5. _run_checkin_with_ap_refresh: 0 open classes skips "Signing in..." and Wi-Fi refresh; closed error aborts retries
+        statuses_seen = []
+        wifi_calls = []
+        with (
+            mock.patch("xmum_attendance.client.get_kl_now", return_value=("2026-12-30", "14:20", 2026, 12)),
+            mock.patch.object(app_mod, "ensure_campus_wifi", side_effect=lambda **kw: (wifi_calls.append(kw) or {"already_on_campus": True, "on_campus": True, "ssid": "Student-5G"})),
+            mock.patch.object(
+                app_mod,
+                "_checkin_with_retry",
+                side_effect=lambda **kw: (
+                    {"status": "status_only", "date_iso": "2026-12-30", "semester_id": "2026/09", "classes": [closed_midclass], "session": sess_fake}
+                    if kw.get("status_only")
+                    else {"status": "none_open", "date_iso": "2026-12-30", "semester_id": "2026/09", "classes": [closed_midclass], "session": sess_fake}
+                ),
+            ),
+            mock.patch.object(app_mod, "check_room_ap_match", side_effect=AssertionError("AP check must not run when 0 classes open")),
+        ):
+            out_idle, _ = app_mod._run_checkin_with_ap_refresh(
+                "CST2309001",
+                "pw",
+                do_refresh=True,
+                on_status=lambda m: statuses_seen.append(m),
+                retry_pause_sec=0.0,
+            )
+        self.assertEqual(out_idle["status"], "none_open")
+        self.assertFalse(any("Signing in" in s for s in statuses_seen), f"Unexpected signing-in status: {statuses_seen}")
+        self.assertEqual(len([w for w in wifi_calls if w.get("force_refresh")]), 0)
+
+        wifi_closed_calls = []
+        with (
+            mock.patch("xmum_attendance.client.get_kl_now", return_value=("2026-12-30", "14:20", 2026, 12)),
+            mock.patch.object(app_mod, "ensure_campus_wifi", side_effect=lambda **kw: (wifi_closed_calls.append(kw) or {"already_on_campus": True, "on_campus": True, "ssid": "Student-5G"})),
+            mock.patch.object(
+                app_mod,
+                "_checkin_with_retry",
+                side_effect=lambda **kw: (
+                    {"status": "status_only", "date_iso": "2026-12-30", "semester_id": "2026/09", "classes": [base_ongoing], "session": sess_fake}
+                    if kw.get("status_only")
+                    else {"status": "failed", "message": "Attendance has ended", "closed": True, "classes": [base_ongoing], "session": sess_fake}
+                ),
+            ),
+            mock.patch.object(app_mod, "should_skip_wifi_refresh", return_value=(True, "ok")),
+        ):
+            out_closed_err, _ = app_mod._run_checkin_with_ap_refresh(
+                "CST2309001",
+                "pw",
+                do_refresh=True,
+                max_refresh_attempts=3,
+                retry_pause_sec=0.0,
+                sleep_fn=lambda _s: None,
+            )
+        self.assertEqual(out_closed_err["status"], "failed")
+        self.assertEqual(len([w for w in wifi_closed_calls if w.get("force_refresh")]), 0)
+
+        # 6. credentials, autorunner, notifier & DesktopController respect new status fields
+        san = creds_mod._sanitize_cached_class(norm)
+        for k in ("backGroundColor", "studentOtherStatus", "notEnrolled", "attendanceMethod", "attendanceStatusName"):
+            self.assertIn(k, san)
+        self.assertEqual(ar_mod.pending_classes([on_leave_cls, not_enrolled_cls, closed_midclass], 14 * 60 + 20, today_iso="2026-12-30", now_hhmm="14:20"), [])
+        delay_lv, nxt_lv = notif_mod.compute_next_poll_delay([on_leave_cls, not_enrolled_cls], "14:20", today_iso="2026-12-30", active_interval=8.0, day_done_interval=10800.0)
+        self.assertGreater(delay_lv, 8.0)
+        self.assertIsNone(nxt_lv)
+
+        args = argparse.Namespace(reset=False, no_ap_sync=True, no_wifi_refresh=True, no_wifi_switch=True, status=False, code="", ap_hud=False)
+        with mock.patch("xmum_attendance.client.get_kl_now", return_value=("2026-12-30", "14:20", 2026, 12)):
+            ctrl = bridge_mod.DesktopController(
+                args,
+                checkin_runner=lambda *a, **kw: ({"status": "none_open", "date_iso": "2026-12-30", "semester_id": "2026/09", "classes": [closed_midclass], "session": sess_fake}, {}),
+                load_creds_fn=lambda: ("CST2309001", "pw"),
+                list_accounts_fn=lambda: ["CST2309001"],
+                load_prefs_fn=lambda: {"refresh_wifi": True, "auto_checkin_ap": False},
+                save_prefs_fn=lambda _p: None,
+                enable_background_threads=False,
+            )
+            ctrl.start()
+            deadline = _time.time() + 3.0
+            while _time.time() < deadline and ctrl.get_state()["view"].get("screen") != "today":
+                _time.sleep(0.02)
+            v = ctrl.get_state()["view"]
+            self.assertEqual(v["screen"], "today")
+            self.assertEqual(v["headline"], "Attendance closed")
+            self.assertEqual(v["classes"][0]["badge"], "Closed")
+            self.assertFalse(v["classes"][0]["canCheckin"])
+            ctrl.shutdown()
+
+        # 7. Android Termux parity
+        root = Path(__file__).resolve().parent.parent
+        t_spec = importlib.util.spec_from_file_location("xmum_termux_status", root / "mobile" / "android" / "android_checkin.py")
+        t_mod = importlib.util.module_from_spec(t_spec)
+        t_spec.loader.exec_module(t_mod)
+        self.assertTrue(t_mod._is_class_ended(ended_by_bg, today_iso="2026-12-30", now_hhmm="14:20"))
+        self.assertTrue(t_mod._is_class_ended(ended_by_1m_past, today_iso="2026-12-30", now_hhmm="15:01"))
+        self.assertFalse(t_mod._is_open_for_student(closed_midclass, today_iso="2026-12-30", now_hhmm="14:20"))
+        self.assertFalse(t_mod._is_open_for_student(on_leave_cls, today_iso="2026-12-30", now_hhmm="14:20"))
+        self.assertFalse(t_mod._is_open_for_student(not_enrolled_cls, today_iso="2026-12-30", now_hhmm="14:20"))
+        self.assertFalse(t_mod._is_open_for_student(not_started_with_sid, today_iso="2026-12-30", now_hhmm="14:20"))
+        self.assertTrue(t_mod._is_closed_or_ended_error("考勤已结束"))
+        self.assertFalse(t_mod._is_closed_or_ended_error("Invalid PIN code"))
+        self.assertEqual(t_mod._summarize_today_status([closed_midclass], today_iso="2026-12-30", now_hhmm="14:20"), "Attendance closed")
+        self.assertEqual(t_mod._summarize_today_status([ended_by_1m_past], today_iso="2026-12-30", now_hhmm="15:01"), "Attendance ended")
+
+        # 8. iOS Scriptable parity (exact status + zero REFRESH_WIFI when closed)
+        if shutil.which("node"):
+            ios_script = root / "mobile" / "ios" / "XMUM-Attendance-Scriptable.js"
+            node_status = f"""
+const assert = require("assert");
+const mod = require({json.dumps(str(ios_script))});
+(async () => {{
+  const now1420 = {{ dateISO: "2026-12-30", timeHHMM: "14:20" }};
+  const now1501 = {{ dateISO: "2026-12-30", timeHHMM: "15:01" }};
+  const base = {{
+    arrangeDate: "2026-12-30", courseCode: "MAT203", courseName: "Stats", roomName: "A4#G10",
+    startClassTime: "14:00", endClassTime: "16:00", settingId: "sid_1",
+    attendanceStatus: "0", studentCourseSign: "1", backGroundColor: "1",
+  }};
+  const closedMid = {{ ...base, studentCourseSign: "2" }};
+  const endedBg = {{ ...base, backGroundColor: "2" }};
+  const ended1m = {{ ...base, startClassTime: "13:00", endClassTime: "15:00" }};
+  const notStarted = {{ ...base, attendanceStatus: "", signInStatus: "" }};
+  const onLeave = {{ ...base, studentOtherStatus: "3" }};
+  const notEnrolled = {{ ...base, notEnrolled: true }};
+
+  assert.strictEqual(mod.isOpenForStudent(base, now1420), true);
+  assert.strictEqual(mod.isOpenForStudent(closedMid, now1420), false);
+  assert.strictEqual(mod.isOpenForStudent(endedBg, now1420), false);
+  assert.strictEqual(mod.isOpenForStudent(ended1m, now1501), false);
+  assert.strictEqual(mod.isOpenForStudent(notStarted, now1420), false);
+  assert.strictEqual(mod.isOpenForStudent(onLeave, now1420), false);
+  assert.strictEqual(mod.isOpenForStudent(notEnrolled, now1420), false);
+
+  assert.strictEqual(mod.classifyClassBadge(closedMid, 0, now1420).label, "Closed");
+  assert.strictEqual(mod.classifyClassBadge(endedBg, 0, now1420).label, "Absent");
+  assert.strictEqual(mod.classifyClassBadge(onLeave, 0, now1420).label, "On Leave");
+  assert.strictEqual(mod.classifyClassBadge(notEnrolled, 0, now1420).label, "N/A");
+  assert.strictEqual(mod.summarizeTodayStatus([closedMid], now1420), "Attendance closed");
+  assert.strictEqual(mod.summarizeTodayStatus([ended1m], now1501), "Attendance ended");
+  assert.strictEqual(mod.isClosedOrEndedError("考勤已结束"), true);
+  assert.strictEqual(mod.isClosedOrEndedError("Invalid PIN code"), false);
+
+  // Smart mode: when class closes between fetch and submit, must return no_open_class (NOT REFRESH_WIFI!)
+  let calls = 0;
+  const rClosed = await mod.executeAttendanceFlow(
+    mod.parseShortcutParam({{ mode: "smart", attempt: 1, maxAttempts: 3, ssid: "Student-5G", bssid: "aa:bb:cc:dd:ee:02", rssi: -55 }}),
+    {{
+      creds: {{ username: "CST2309001", password: "pw" }},
+      interactive: false,
+      loginCas: async () => ({{ authToken: "t", cookieMap: new Map(), extraHeaders: {{}} }}),
+      fetchSemester: async () => "2026/09",
+      fetchClasses: async () => (++calls === 1 ? [base] : [closedMid]),
+      submitAttendance: async () => ({{ meta: {{ success: false, message: "Attendance has ended" }}, data: false }}),
+      notify: async () => {{}},
+      setShortcutOutput: () => {{}},
+      loadCache: () => ({{ "A4#G10": [{{ bssid: "aa:bb:cc:dd:ee:02" }}] }}),
+      saveCache: () => {{}},
+      fetchRoomAps: async () => [],
+      postRoomAp: async () => ({{ ok: true }}),
+      nowDate: () => new Date("2026-12-30T06:20:00Z"),
+      sleepFn: async () => {{}},
+    }}
+  );
+  assert.strictEqual(rClosed.outcome, "no_open_class");
+  assert.ok(rClosed.output.includes("Attendance closed"), rClosed.output);
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+            proc_s = subprocess.run(["node", "-e", node_status], capture_output=True, text=True, check=False)
+            self.assertEqual(proc_s.returncode, 0, f"iOS status node test failed:\n{proc_s.stderr}\n{proc_s.stdout}")
+
 
 if __name__ == "__main__":
     unittest.main()

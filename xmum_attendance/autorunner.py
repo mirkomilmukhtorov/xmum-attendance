@@ -22,6 +22,8 @@ from .client import (
     get_kl_now,
     get_status_code,
     is_class_ended,
+    is_not_applicable,
+    is_on_leave,
     is_open_for_student,
     is_signed_in,
     select_open_classes,
@@ -43,7 +45,8 @@ def pending_classes(
     for c in classes or []:
         if (
             is_signed_in(c)
-            or get_status_code(c) == "2"
+            or is_not_applicable(c)
+            or is_on_leave(c)
             or _is_truthy_flag(c.get("teacherMarkedAbsentLocked"))
             or is_class_ended(c, today_iso=today_iso, now_hhmm=now_hhmm)
         ):

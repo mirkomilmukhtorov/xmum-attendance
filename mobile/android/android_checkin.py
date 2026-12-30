@@ -51,6 +51,15 @@ _HEX_MAC_RE = re.compile(r"^[0-9a-f]{12}$")
 # 02:00:00:00:00:00 is Android's redacted placeholder MAC when Location permission isn't granted
 _FORBIDDEN_MACS = {"00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff", "02:00:00:00:00:00"}
 _PIN_KEYWORDS = ("code", "pin", "验证码", "签到码", "口令")
+_EXPLICIT_CLOSED_KEYWORDS = ("ended", "closed", "expired", "已结束", "已关闭", "已过期", "已停止")
+_CLOSED_KEYWORDS = (
+    "has ended", "already ended", "attendance ended", "ended", "closed", "expired",
+    "not started", "not start", "not open", "not begun", "can no longer sign in",
+    "no longer sign in", "cannot sign in", "not applicable", "marked this attendance as absent",
+    "已结束", "考勤已结束", "签到已结束", "已关闭", "已过期", "已超时",
+    "未开始", "未发起", "尚未开始", "不能再签到", "不可签到", "标记为缺勤", "已停止",
+)
+_OTHER_STATUS_NA = frozenset({"1", "2", "4", "5", "6"})
 
 PUBLIC_EXPONENT = 0x010001
 MODULUS = int(
@@ -548,8 +557,14 @@ def save_session_cache(
             "arrangeDate": str(open_class.get("arrangeDate") or "").strip()[:10],
             "startClassTime": str(open_class.get("startClassTime") or open_class.get("startTime") or "").strip()[:5],
             "endClassTime": str(open_class.get("endClassTime") or open_class.get("endTime") or "").strip()[:5],
-            "attendanceStatus": "0",
-            "signInStatus": "0",
+            "attendanceStatus": str(open_class.get("attendanceStatus") if open_class.get("attendanceStatus") is not None else "0").strip() or "0",
+            "signInStatus": str(open_class.get("signInStatus") if open_class.get("signInStatus") is not None else "0").strip() or "0",
+            "studentCourseSign": str(open_class.get("studentCourseSign") or "").strip(),
+            "backGroundColor": str(open_class.get("backGroundColor") or "").strip(),
+            "studentOtherStatus": str(open_class.get("studentOtherStatus") or "").strip(),
+            "notEnrolled": bool(open_class.get("notEnrolled", False)),
+            "attendanceMethod": str(open_class.get("attendanceMethod") or "").strip(),
+            "attendanceStatusName": str(open_class.get("attendanceStatusName") or "").strip(),
         }
         entry["openClassSavedAt"] = ref_now
     accounts[user] = entry
@@ -633,10 +648,32 @@ def _is_truthy_flag(val: Any) -> bool:
     return str(val or "").strip().lower() in ("1", "true", "yes", "y")
 
 
-def _is_class_ended(row: dict, today_iso: Optional[str] = None, now_hhmm: Optional[str] = None) -> bool:
+def _is_not_applicable(row: dict) -> bool:
     if not row:
         return False
-    if str(row.get("studentCourseSign") or "").strip() == "2" or _is_truthy_flag(row.get("isEnd")):
+    if _status_code(row) == "2":
+        return True
+    if _is_truthy_flag(row.get("notEnrolled")):
+        return True
+    return str(row.get("studentOtherStatus") or "").strip() in _OTHER_STATUS_NA
+
+
+def _is_on_leave(row: dict) -> bool:
+    if not row or _status_code(row) == "1":
+        return False
+    return str(row.get("studentOtherStatus") or "").strip() == "3"
+
+
+def _is_attendance_closed(row: dict) -> bool:
+    if not row:
+        return False
+    return str(row.get("studentCourseSign") or "").strip() == "2" or _is_truthy_flag(row.get("isEnd"))
+
+
+def _is_class_time_ended(row: dict, today_iso: Optional[str] = None, now_hhmm: Optional[str] = None) -> bool:
+    if not row:
+        return False
+    if str(row.get("backGroundColor") or "").strip() == "2":
         return True
     arrange_date = str(row.get("arrangeDate") or "").strip()[:10]
     if today_iso is None and now_hhmm is None and not arrange_date:
@@ -651,17 +688,43 @@ def _is_class_ended(row: dict, today_iso: Optional[str] = None, now_hhmm: Option
             return False
     end_m = _to_minutes(row.get("endClassTime") or row.get("endTime") or "")
     now_m = _to_minutes(ref_hhmm)
-    return end_m >= 0 and now_m >= 0 and now_m > (end_m + 5)
+    return end_m >= 0 and now_m >= 0 and now_m > end_m
+
+
+def _is_class_ended(row: dict, today_iso: Optional[str] = None, now_hhmm: Optional[str] = None) -> bool:
+    if not row:
+        return False
+    if _is_attendance_closed(row):
+        return True
+    return _is_class_time_ended(row, today_iso=today_iso, now_hhmm=now_hhmm)
+
+
+def _is_closed_or_ended_error(msg: str) -> bool:
+    low = str(msg or "").strip().lower()
+    if not low:
+        return False
+    if any(k in low for k in _PIN_KEYWORDS) and not any(k in low for k in _EXPLICIT_CLOSED_KEYWORDS):
+        return False
+    return any(k in low for k in _CLOSED_KEYWORDS)
 
 
 def _is_open_for_student(row: dict, today_iso: Optional[str] = None, now_hhmm: Optional[str] = None) -> bool:
     if not row or not row.get("settingId"):
         return False
-    if _status_code(row) in ("1", "2"):
+    st = _status_code(row)
+    if st in ("1", "2"):
+        return False
+    if _is_not_applicable(row) or _is_on_leave(row):
         return False
     if _is_truthy_flag(row.get("teacherMarkedAbsentLocked")):
         return False
     if _is_class_ended(row, today_iso=today_iso, now_hhmm=now_hhmm):
+        return False
+    if st == "" and (
+        str(row.get("backGroundColor") or "").strip() != ""
+        or str(row.get("studentCourseSign") or "").strip() != ""
+        or str(row.get("attendanceStatusName") or "").strip() != ""
+    ):
         return False
     arrange_date = str(row.get("arrangeDate") or "").strip()[:10]
     if arrange_date:
@@ -669,6 +732,52 @@ def _is_open_for_student(row: dict, today_iso: Optional[str] = None, now_hhmm: O
         if ref_date and arrange_date > ref_date:
             return False
     return True
+
+
+def _summarize_today_status(classes: List[dict], today_iso: Optional[str] = None, now_hhmm: Optional[str] = None) -> str:
+    rows = list(classes or [])
+    now_kl = _dt.datetime.now(MYT_TZ)
+    ref_date = str(today_iso or now_kl.strftime("%Y-%m-%d")).strip()[:10]
+    ref_hhmm = str(now_hhmm or now_kl.strftime("%H:%M")).strip()
+    open_cls = [c for c in rows if _is_open_for_student(c, today_iso=ref_date, now_hhmm=ref_hhmm)]
+    if open_cls:
+        return f"{len(open_cls)} open"
+    if not rows:
+        return "No open attendance"
+    relevant = [c for c in rows if not _is_not_applicable(c) and not _is_on_leave(c)]
+    if relevant and all(_status_code(c) == "1" for c in relevant):
+        return "All signed in"
+    now_m = _to_minutes(ref_hhmm)
+
+    def _is_ongoing(c: dict) -> bool:
+        if _is_class_time_ended(c, today_iso=ref_date, now_hhmm=ref_hhmm):
+            return False
+        bg = str(c.get("backGroundColor") or "").strip()
+        if bg == "1":
+            return True
+        if bg == "0":
+            return False
+        s_m = _to_minutes(c.get("startClassTime") or c.get("startTime") or "")
+        e_m = _to_minutes(c.get("endClassTime") or c.get("endTime") or "")
+        return now_m >= 0 and s_m >= 0 and e_m >= 0 and s_m <= now_m <= e_m
+
+    if any(
+        _status_code(c) != "1" and (_is_attendance_closed(c) or _is_truthy_flag(c.get("teacherMarkedAbsentLocked"))) and _is_ongoing(c)
+        for c in relevant
+    ):
+        return "Attendance closed"
+    if relevant and all(
+        _status_code(c) == "1" or _is_class_ended(c, today_iso=ref_date, now_hhmm=ref_hhmm) or _is_truthy_flag(c.get("teacherMarkedAbsentLocked"))
+        for c in relevant
+    ):
+        any_missed = any(
+            _status_code(c) != "1" and (bool(c.get("settingId")) or _is_attendance_closed(c) or _is_truthy_flag(c.get("teacherMarkedAbsentLocked")))
+            for c in relevant
+        )
+        return "Attendance ended" if any_missed else "All classes ended"
+    if any(_status_code(c) != "1" and _is_ongoing(c) for c in relevant):
+        return "Attendance not open yet"
+    return "No open attendance"
 
 
 def _prioritize_open_classes(open_cls: List[dict], now_hhmm: str) -> List[dict]:
@@ -1575,7 +1684,20 @@ def main() -> int:
             now_hhmm,
         )
         if not open_cls:
-            active_signed = [c for c in classes if _is_class_active_now(c, now_hhmm) and _status_code(c) == "1"]
+            now_m = _to_minutes(now_hhmm)
+            has_unsigned_now = any(
+                (not str(c.get("arrangeDate") or "").strip()[:10] or str(c.get("arrangeDate") or "").strip()[:10] == date_iso)
+                and _status_code(c) != "1"
+                and not _is_class_ended(c, today_iso=date_iso, now_hhmm=now_hhmm)
+                and not _is_not_applicable(c)
+                and not _is_on_leave(c)
+                and not _is_truthy_flag(c.get("teacherMarkedAbsentLocked"))
+                and now_m >= 0
+                and _to_minutes(c.get("startClassTime") or c.get("startTime") or "") >= 0
+                and _to_minutes(c.get("startClassTime") or c.get("startTime") or "") <= now_m <= _to_minutes(c.get("endClassTime") or c.get("endTime") or "")
+                for c in classes
+            )
+            active_signed = [] if has_unsigned_now else [c for c in classes if _is_class_active_now(c, now_hhmm) and _status_code(c) == "1"]
             if active_signed:
                 c = active_signed[0]
                 msg = f"Already signed in: {c.get('courseCode') or ''} {c.get('courseName') or ''}".strip()
@@ -1583,7 +1705,8 @@ def main() -> int:
                 termux_notify("XMUM Attendance", msg)
                 report_verified_room_ap(c.get("roomName") or "", _get_wifi_now(wait_sec=1.5), sync_enabled=not no_ap_sync)
             else:
-                msg = "No open attendance slot right now."
+                idle_lbl = _summarize_today_status(classes, today_iso=date_iso, now_hhmm=now_hhmm)
+                msg = "No open attendance slot right now." if idle_lbl == "No open attendance" else f"{idle_lbl}."
                 print(msg)
                 termux_notify("XMUM Attendance", msg)
             maybe_bg_update()
@@ -1603,6 +1726,7 @@ def main() -> int:
 
         primary_err = ""
         primary_is_pin_err = False
+        primary_refreshed: List[dict] = []
         primary_room_label = open_cls[0].get("roomName") or open_cls[0].get("roomNumber") or "Campus"
 
         for idx, cls in enumerate(open_cls):
@@ -1657,7 +1781,7 @@ def main() -> int:
                 submit_err = str(sub_exc)
             meta = sub_json.get("meta") if isinstance(sub_json.get("meta"), dict) else {}
             err_msg = str(meta.get("message") or submit_err or "")
-            is_pin_err = any(k in err_msg.lower() for k in _PIN_KEYWORDS)
+            is_pin_err = any(k in err_msg.lower() for k in _PIN_KEYWORDS) and not any(k in err_msg.lower() for k in _EXPLICIT_CLOSED_KEYWORDS)
             if (
                 (meta.get("success") is False or sub_json.get("data") is False)
                 and not pin
@@ -1689,6 +1813,7 @@ def main() -> int:
                 )
             )
             verified = False
+            refreshed: List[dict] = []
             if not submitted_ok:
                 try:
                     refreshed = query_classes()
@@ -1707,6 +1832,7 @@ def main() -> int:
             if idx == 0 or is_pin_err:
                 primary_err = err_msg
                 primary_is_pin_err = is_pin_err
+                primary_refreshed = refreshed
                 primary_room_label = room_label
             if is_pin_err:
                 break
@@ -1714,6 +1840,20 @@ def main() -> int:
         err_msg = primary_err
         is_pin_err = primary_is_pin_err
         room_label = primary_room_label
+        is_closed_err = _is_closed_or_ended_error(err_msg)
+        closed_by_refresh = (
+            bool(primary_refreshed)
+            and not is_pin_err
+            and not any(_is_open_for_student(r, today_iso=date_iso, now_hhmm=now_hhmm) for r in primary_refreshed)
+        )
+        if closed_by_refresh or is_closed_err:
+            save_session_cache(username, clear_open_class=True)
+            idle_lbl = _summarize_today_status(primary_refreshed or classes, today_iso=date_iso, now_hhmm=now_hhmm)
+            msg = err_msg or (f"{idle_lbl}." if idle_lbl != "No open attendance" else "Attendance closed.")
+            print(msg)
+            termux_notify("XMUM Attendance", msg)
+            maybe_bg_update()
+            return 0
         save_session_cache(username, open_class=open_cls[0])
         wifi_info = _get_wifi_now(wait_sec=1.5)
         ap_match = (

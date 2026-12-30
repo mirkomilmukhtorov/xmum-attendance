@@ -122,7 +122,13 @@ class AttendanceWidgetProvider : AppWidgetProvider() {
                     }
                 }
                 "none_open" -> {
-                    showToast(appCtx, "XMUM Attendance: No open attendance slot right now")
+                    val idleLbl = AttendanceClient.summarizeTodayStatus(outcome.classes)
+                    val toastTxt = if (idleLbl == "No open attendance") {
+                        "XMUM Attendance: No open attendance slot right now"
+                    } else {
+                        "XMUM Attendance: $idleLbl"
+                    }
+                    showToast(appCtx, toastTxt)
                     credStore.saveSessionCache(
                         username = user,
                         session = outcome.session,
@@ -131,7 +137,8 @@ class AttendanceWidgetProvider : AppWidgetProvider() {
                     )
                 }
                 else -> {
-                    val openCls = outcome.primaryClass?.takeIf { !it.settingId.isNullOrBlank() }
+                    val isClosed = AttendanceClient.isClosedOrEndedError(outcome.message)
+                    val openCls = outcome.primaryClass?.takeIf { !isClosed && it.isOpenForStudent && !it.settingId.isNullOrBlank() }
                     credStore.saveSessionCache(
                         username = user,
                         session = outcome.session,
@@ -139,6 +146,12 @@ class AttendanceWidgetProvider : AppWidgetProvider() {
                         openClass = openCls,
                         clearOpenClass = (openCls == null)
                     )
+                    if (isClosed) {
+                        val msg = outcome.message.ifBlank { "Attendance closed" }
+                        showToast(appCtx, "XMUM Attendance: $msg")
+                        postResultNotification(appCtx, "Attendance closed", msg, autoCheckinOnTap = false)
+                        return
+                    }
                     val title = if (outcome.needsPin) "Attendance PIN required" else "Check-in needs attention"
                     val body = if (outcome.needsPin) {
                         "$label — tap to enter PIN"

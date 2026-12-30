@@ -47,7 +47,12 @@ data class ClassSession(
     val isEnd: Boolean = false,
     val teacherMarkedAbsentLocked: Boolean = false,
     val courseId: String = "",
-    val week: String = ""
+    val week: String = "",
+    val backGroundColor: String = "",
+    val studentOtherStatus: String = "",
+    val notEnrolled: Boolean = false,
+    val attendanceMethod: String = "",
+    val attendanceStatusName: String = ""
 ) {
     val title: String
         get() = listOf(courseCode, courseName).filter { it.isNotBlank() }.joinToString(" ").ifBlank { "Class" }
@@ -62,8 +67,17 @@ data class ClassSession(
 
     val isSignedIn: Boolean get() = statusCode == "1"
 
-    fun isEnded(todayIso: String? = null, nowHHmm: String? = null): Boolean {
-        if (studentCourseSign.trim() == "2" || isEnd) return true
+    val isNotApplicable: Boolean
+        get() = statusCode == "2" || notEnrolled || studentOtherStatus.trim() in setOf("1", "2", "4", "5", "6")
+
+    val isOnLeave: Boolean
+        get() = !isSignedIn && studentOtherStatus.trim() == "3"
+
+    val isAttendanceClosed: Boolean
+        get() = studentCourseSign.trim() == "2" || isEnd
+
+    fun isClassTimeEnded(todayIso: String? = null, nowHHmm: String? = null): Boolean {
+        if (backGroundColor.trim() == "2") return true
         val dateStr = arrangeDate.trim().take(10)
         val hasExplicitTime = (todayIso != null) || (nowHHmm != null)
         if (!hasExplicitTime && dateStr.isEmpty()) return false
@@ -76,13 +90,22 @@ data class ClassSession(
         }
         val endM = AttendanceClient.toMinutes(endClassTime)
         val nowM = AttendanceClient.toMinutes(refHHmm)
-        return endM >= 0 && nowM >= 0 && nowM > endM + 5
+        return endM >= 0 && nowM >= 0 && nowM > endM
+    }
+
+    fun isEnded(todayIso: String? = null, nowHHmm: String? = null): Boolean {
+        if (isAttendanceClosed) return true
+        return isClassTimeEnded(todayIso, nowHHmm)
     }
 
     fun isOpenForStudentAt(todayIso: String? = null, nowHHmm: String? = null): Boolean {
         if (settingId.isNullOrBlank() || statusCode == "1" || statusCode == "2") return false
+        if (isNotApplicable || isOnLeave) return false
         if (teacherMarkedAbsentLocked) return false
         if (isEnded(todayIso, nowHHmm)) return false
+        if (statusCode.isEmpty() && (backGroundColor.isNotBlank() || studentCourseSign.isNotBlank() || attendanceStatusName.isNotBlank())) {
+            return false
+        }
         val dateStr = arrangeDate.trim().take(10)
         if (dateStr.isNotEmpty()) {
             val refDate = (todayIso ?: AttendanceClient.getMytDateIso()).trim().take(10)
@@ -186,6 +209,14 @@ object AttendanceClient {
 
     private val MYT_OFFSET: ZoneOffset = ZoneOffset.ofHours(8)
     private val PIN_KEYWORDS = listOf("code", "pin", "验证码", "签到码", "口令")
+    private val EXPLICIT_CLOSED_KEYWORDS = listOf("ended", "closed", "expired", "已结束", "已关闭", "已过期", "已停止")
+    private val CLOSED_KEYWORDS = listOf(
+        "has ended", "already ended", "attendance ended", "ended", "closed", "expired",
+        "not started", "not start", "not open", "not begun", "can no longer sign in",
+        "no longer sign in", "cannot sign in", "not applicable", "marked this attendance as absent",
+        "已结束", "考勤已结束", "签到已结束", "已关闭", "已过期", "已超时",
+        "未开始", "未发起", "尚未开始", "不能再签到", "不可签到", "标记为缺勤", "已停止"
+    )
 
     private val CAS_AUTH_MESSAGES = mapOf(
         "PASSERROR" to "CAS rejected your password for this Student ID. Update your password to continue.",
@@ -196,7 +227,78 @@ object AttendanceClient {
 
     fun isPinError(message: String): Boolean {
         val low = message.lowercase()
-        return PIN_KEYWORDS.any { low.contains(it) }
+        return PIN_KEYWORDS.any { low.contains(it) } && EXPLICIT_CLOSED_KEYWORDS.none { low.contains(it) }
+    }
+
+    fun isClosedOrEndedError(message: String): Boolean {
+        val low = message.trim().lowercase()
+        if (low.isEmpty()) return false
+        if (PIN_KEYWORDS.any { low.contains(it) } && EXPLICIT_CLOSED_KEYWORDS.none { low.contains(it) }) return false
+        return CLOSED_KEYWORDS.any { low.contains(it) }
+    }
+
+    fun classifyClassBadge(
+        cls: ClassSession,
+        dayOffset: Long = 0L,
+        todayIso: String? = null,
+        nowHHmm: String? = null
+    ): Pair<String, String> {
+        val openNow = dayOffset == 0L && cls.isOpenForStudentAt(todayIso, nowHHmm)
+        val closedAtt = cls.isAttendanceClosed
+        val timeEnded = cls.isClassTimeEnded(todayIso, nowHHmm)
+        val hasRecordedSlot = !cls.settingId.isNullOrBlank() && (
+            cls.statusCode.isNotEmpty() ||
+                (cls.backGroundColor.isBlank() && cls.studentCourseSign.isBlank() && cls.attendanceStatusName.isBlank())
+        )
+        return when {
+            cls.isSignedIn -> Pair("Signed In", "success")
+            openNow -> Pair("Open", "warn")
+            cls.isOnLeave -> Pair("On Leave", "info")
+            cls.isNotApplicable -> Pair("N/A", "neutral")
+            cls.teacherMarkedAbsentLocked -> Pair("Absent", "danger")
+            dayOffset > 0L -> Pair("Upcoming", "info")
+            dayOffset < 0L -> if (hasRecordedSlot) Pair("Absent", "danger") else Pair("Past", "neutral")
+            closedAtt && !timeEnded -> if (hasRecordedSlot) Pair("Closed", "danger") else Pair("Closed", "neutral")
+            timeEnded || closedAtt -> if (hasRecordedSlot) Pair("Absent", "danger") else Pair("Ended", "neutral")
+            else -> Pair("Not Open", "neutral")
+        }
+    }
+
+    fun summarizeTodayStatus(
+        classes: List<ClassSession>,
+        todayIso: String = getMytDateIso(),
+        nowHHmm: String = getMytHHmm()
+    ): String {
+        val openCls = classes.filter { it.isOpenForStudentAt(todayIso, nowHHmm) }
+        if (openCls.isNotEmpty()) return "${openCls.size} open"
+        if (classes.isEmpty()) return "No open attendance"
+        val relevant = classes.filter { !it.isNotApplicable && !it.isOnLeave }
+        if (relevant.isNotEmpty() && relevant.all { it.isSignedIn }) return "All signed in"
+
+        val nowM = toMinutes(nowHHmm)
+        fun isOngoing(c: ClassSession): Boolean {
+            if (c.isClassTimeEnded(todayIso, nowHHmm)) return false
+            val bg = c.backGroundColor.trim()
+            if (bg == "1") return true
+            if (bg == "0") return false
+            val sM = toMinutes(c.startClassTime)
+            val eM = toMinutes(c.endClassTime)
+            return nowM >= 0 && sM >= 0 && eM >= 0 && nowM in sM..eM
+        }
+
+        if (relevant.any { !it.isSignedIn && (it.isAttendanceClosed || it.teacherMarkedAbsentLocked) && isOngoing(it) }) {
+            return "Attendance closed"
+        }
+        if (relevant.isNotEmpty() && relevant.all { it.isSignedIn || it.isEnded(todayIso, nowHHmm) || it.teacherMarkedAbsentLocked }) {
+            val anyMissed = relevant.any {
+                !it.isSignedIn && (!it.settingId.isNullOrBlank() || it.isAttendanceClosed || it.teacherMarkedAbsentLocked)
+            }
+            return if (anyMissed) "Attendance ended" else "All classes ended"
+        }
+        if (relevant.any { !it.isSignedIn && isOngoing(it) }) {
+            return "Attendance not open yet"
+        }
+        return "No open attendance"
     }
 
     fun getMytDateIso(deltaDays: Long = 0L): String {
@@ -492,6 +594,11 @@ object AttendanceClient {
                 put("teacherMarkedAbsentLocked", validOpen.teacherMarkedAbsentLocked)
                 put("courseId", validOpen.courseId)
                 put("week", validOpen.week)
+                put("backGroundColor", validOpen.backGroundColor)
+                put("studentOtherStatus", validOpen.studentOtherStatus)
+                put("notEnrolled", validOpen.notEnrolled)
+                put("attendanceMethod", validOpen.attendanceMethod)
+                put("attendanceStatusName", validOpen.attendanceStatusName)
             }
             obj.put("openClass", ocObj)
             obj.put("openClassSavedAtMs", nowMs)
@@ -540,7 +647,12 @@ object AttendanceClient {
                         isEnd = isTruthyFlag(ocObj.opt("isEnd")),
                         teacherMarkedAbsentLocked = isTruthyFlag(ocObj.opt("teacherMarkedAbsentLocked")),
                         courseId = ocObj.optStr("courseId"),
-                        week = ocObj.optStr("week")
+                        week = ocObj.optStr("week"),
+                        backGroundColor = ocObj.optStr("backGroundColor"),
+                        studentOtherStatus = ocObj.optStr("studentOtherStatus"),
+                        notEnrolled = isTruthyFlag(ocObj.opt("notEnrolled")),
+                        attendanceMethod = ocObj.optStr("attendanceMethod"),
+                        attendanceStatusName = ocObj.optStr("attendanceStatusName")
                     )
                 } else {
                     null
@@ -829,7 +941,12 @@ object AttendanceClient {
                     isEnd = isTruthyFlag(raw.opt("isEnd")),
                     teacherMarkedAbsentLocked = isTruthyFlag(raw.opt("teacherMarkedAbsentLocked")),
                     courseId = raw.optStr("courseId"),
-                    week = raw.optStr("week")
+                    week = raw.optStr("week"),
+                    backGroundColor = raw.optStr("backGroundColor"),
+                    studentOtherStatus = raw.optStr("studentOtherStatus"),
+                    notEnrolled = isTruthyFlag(raw.opt("notEnrolled")),
+                    attendanceMethod = raw.optStr("attendanceMethod"),
+                    attendanceStatusName = raw.optStr("attendanceStatusName")
                 )
             )
         }
@@ -917,7 +1034,20 @@ object AttendanceClient {
                     speculativePrefetch = false
                 )
             }
-            val activeSigned = classes.firstOrNull { isClassActiveNow(it, nowHHmm) && it.isSignedIn }
+            val nowM = toMinutes(nowHHmm)
+            val hasUnsignedNow = classes.any { c ->
+                val arr = c.arrangeDate.trim().take(10)
+                val sameDay = arr.isEmpty() || arr == nowDateIso
+                val sM = toMinutes(c.startClassTime)
+                val eM = toMinutes(c.endClassTime)
+                sameDay && !c.isSignedIn && !c.isEnded(nowDateIso, nowHHmm) && !c.isNotApplicable && !c.isOnLeave &&
+                    !c.teacherMarkedAbsentLocked && nowM >= 0 && sM >= 0 && eM >= 0 && nowM in sM..eM
+            }
+            val activeSigned = if (hasUnsignedNow) {
+                null
+            } else {
+                classes.firstOrNull { isClassActiveNow(it, nowHHmm) && it.isSignedIn }
+            }
             if (activeSigned != null) {
                 return CheckinOutcome("already_signed_in", dateIso, sem, classes, primaryClass = activeSigned, session = sess)
             }
@@ -1051,6 +1181,23 @@ object AttendanceClient {
                 verify = verify,
                 speculativePrefetch = false
             )
+        }
+
+        if (primaryRefreshed.isNotEmpty() && !isPinError(primaryFailMsg)) {
+            val stillOpenRefreshed = primaryRefreshed.filter {
+                it.isOpenForStudentAt(nowDateIso, nowHHmm) &&
+                    (cleanTarget.isEmpty() || it.settingId?.trim() == cleanTarget)
+            }
+            if (stillOpenRefreshed.isEmpty()) {
+                return CheckinOutcome(
+                    status = "none_open",
+                    dateIso = dateIso,
+                    semesterId = sem,
+                    classes = primaryRefreshed,
+                    message = primaryFailMsg,
+                    session = sess
+                )
+            }
         }
 
         return CheckinOutcome(
@@ -1208,6 +1355,8 @@ object AttendanceClient {
             val ended = cls.isEnded(nowDateIso, nowHHmm)
             val arrDate = cls.arrangeDate.trim().take(10)
             val isFutureOrActive = st !in setOf("0", "1", "2") &&
+                !cls.isNotApplicable &&
+                !cls.isOnLeave &&
                 cls.studentCourseSign.trim() != "2" &&
                 !ended &&
                 (arrDate.isEmpty() || arrDate >= nowDateIso)
