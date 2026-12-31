@@ -20,11 +20,12 @@
 
 XMUM's Academic Portal (`acad.xmu.edu.my`) verifies classroom presence via your device's **Campus Wi-Fi IP (`10.x.x.x`)** and blocks third-party web requests with CORS. This suite runs **directly on your own laptop or phone** in class:
 
-- **Campus Wi-Fi Auto-Connect, Srun Portal Login, Classroom-AP Locking & Wrong-Student Recovery (`Student` / `Student-5G`):**
+- **Campus Wi-Fi Auto-Connect, Background Srun Portal Login, Classroom-AP Locking & Wrong-Student Recovery (`Student` / `Student-5G`):**
   - On **macOS & Windows**, automatically connects to `Student-5G` (802.1X WPA2-Enterprise) or `Student` (Open Wi-Fi + automatic **Srun3000 captive portal** authentication), pinning your current SSID (`Student` stays `Student`, `Student-5G` stays `Student-5G`).
+  - **Automatic Background Srun Portal Sign-In & Optional Separate Wi-Fi Password:** Wakes immediately on macOS `SCDynamicStore` (`AirPort`, `CaptiveNetwork`, `IPv4`) events—even while minimized/hidden or when macOS redacts SSID—and authenticates `srun.xmu.edu.my` in the background. If your Campus Wi-Fi (LDAP) password differs from your Academic Portal (CAS) password, save it once under **Account → Campus Wi-Fi password** (defaults to your CAS password when blank; verifies credentials before logging out so a wrong Wi-Fi password never drops an active session).
   - If check-in fails because the Wi-Fi session belongs to **another student** (shared laptop / switched account), automatically forgets the stale Campus Wi-Fi session, re-authenticates with the active student's credentials, and retries check-in cleanly.
   - Skips Wi-Fi toggling when already on the classroom's mapped AP (matching both exact BSSID and same 32-MAC dual-band physical AP block). Otherwise scans nearby campus APs and **locks directly onto the classroom's known BSSID** via native `wlanapi.dll` (Windows) or CoreWLAN (macOS), falling back to multi-pass Wi-Fi refresh (up to 3 passes) if needed.
-  - **Zero-Poll Wi-Fi Detection on macOS:** Uses `SCDynamicStore` + `CFRunLoop` event notifications instead of periodic polling.
+  - **Zero-Poll Wi-Fi Detection on macOS:** Uses `SCDynamicStore` + `CFRunLoop` event notifications (`AirPort`, `CaptiveNetwork`, `IPv4`) instead of periodic polling.
 - **Multi-Day Schedule, Attendance Stats & Offline Cache:**
   - Browse **Yesterday / Today / Tomorrow** (or step ±14 days with a quick **Today** jump pill), complete with **academic week pills (`W1`–`W14`)**, **campus holiday banners**, live class countdowns, and color-coded status badges (`Signed In`, `Open`, `Upcoming`, `Absent`, `Not Open`).
   - **Stats Tab:** Per-course attendance percentages with an **80% threshold marker**, overall average, and exact **safe-skip counts** computed from your semester schedule.
@@ -145,7 +146,7 @@ xmum_attendance/
 ├── srun.py             # Srun3000 captive portal login for open 'Student' Wi-Fi
 ├── wifi.py             # Cross-platform Wi-Fi (Win32 wlanapi.dll, macOS CoreWLAN bridge, BSSID locking)
 ├── room_ap.py          # Local/remote Room-AP cache, macOS SCDynamicStore observer, live telemetry HUD
-├── credentials.py      # Multi-account storage (DPAPI / macOS Keychain / chmod 600) + offline schedule cache
+├── credentials.py      # Multi-account & optional Wi-Fi password storage (DPAPI / macOS encrypted file store / chmod 600) + offline cache
 ├── updater.py          # Background staged updates, SHA-256 checks, rollback-safe macOS/Windows swaps
 ├── notifier.py         # Native desktop notifications & adaptive in-app AttendanceWatcher
 ├── autorunner.py       # Event-gated CLI --watch runner
@@ -185,7 +186,8 @@ installers/
 
 - **Credentials never leave your device** except to authenticate directly with `https://cas.xmu.edu.my/lyuapServer/v1/tickets` over HTTPS (encrypted with XMUM CAS's public RSA key), and with Campus Wi-Fi / Srun portal on Desktop.
   - **Windows:** Encrypted per-user with Windows DPAPI (`CryptProtectData`) using atomic writes.
-  - **macOS / iOS:** Stored locally in Apple **Keychain** (`xmum-attendance` on macOS; iOS Keychain on iPhone).
+  - **macOS:** Stored locally in a machine-bound encrypted file (`~/.xmum-attendance-secrets.json`, `chmod 600`, zero Keychain prompts across updates) for both Academic Portal and optional separate Campus Wi-Fi passwords.
+  - **iOS:** Stored locally in **iOS Keychain**.
   - **Android:** Encrypted locally with **Android Keystore (AES-256-GCM)**, explicitly excluded from Android cloud backup and Device-to-Device transfer via `data_extraction_rules.xml` (`fullBackupContent="false"`). Termux writes `~/.xmum-attendance.env` atomically with `chmod 600`.
   - **Linux:** Stored locally in `~/.xmum-attendance.env` with `chmod 600`.
 - **Optional Community Room-AP Registry & Anonymous Usage Counter (`https://xmum-ap.149-118-48-80.sslip.io`):**
