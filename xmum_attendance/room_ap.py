@@ -72,6 +72,7 @@ def parse_windows_wifi_interface(stdout: str) -> Dict[str, Any]:
     ssid = ""
     bssid = ""
     band = ""
+    security = ""
     signal_pct: Optional[int] = None
     band_explicit = False
 
@@ -87,6 +88,8 @@ def parse_windows_wifi_interface(stdout: str) -> Dict[str, Any]:
             bssid = normalize_bssid(v)
         elif k == "ssid" and not ssid:
             ssid = v
+        elif k == "authentication" and not security:
+            security = "NONE" if v.lower() == "open" else v.upper()
         elif k == "band":
             band = v
             band_explicit = True
@@ -109,6 +112,7 @@ def parse_windows_wifi_interface(stdout: str) -> Dict[str, Any]:
         "ssid": ssid,
         "bssid": bssid,
         "band": band,
+        "security": security,
         "signal_pct": signal_pct,
         "redacted": False,
     }
@@ -118,6 +122,7 @@ def parse_macos_wifi_summary(stdout: str) -> Dict[str, Any]:
     """Parse `ipconfig getsummary <dev>` output; marks `redacted=True` when macOS hides BSSID."""
     ssid = ""
     bssid = ""
+    security = ""
     redacted = False
 
     for line in str(stdout or "").splitlines():
@@ -134,6 +139,8 @@ def parse_macos_wifi_summary(stdout: str) -> Dict[str, Any]:
         elif k == "ssid":
             if "redacted" not in v.lower():
                 ssid = v
+        elif k == "security" and v and "redacted" not in v.lower():
+            security = v.upper()
 
     if not bssid and not redacted:
         redacted = True
@@ -142,6 +149,7 @@ def parse_macos_wifi_summary(stdout: str) -> Dict[str, Any]:
         "ssid": ssid,
         "bssid": bssid,
         "band": "",
+        "security": security,
         "signal_pct": None,
         "redacted": redacted and not bssid,
     }
@@ -234,6 +242,7 @@ def _get_corewlan_ctx() -> Optional[Dict[str, Any]]:
         "sel_tx": objc.sel_registerName(b"transmitRate"),
         "sel_ssid": objc.sel_registerName(b"ssid"),
         "sel_bssid": objc.sel_registerName(b"bssid"),
+        "sel_security": objc.sel_registerName(b"security"),
         "sel_chan": objc.sel_registerName(b"wlanChannel"),
         "sel_cnum": objc.sel_registerName(b"channelNumber"),
         "sel_cband": objc.sel_registerName(b"channelBand"),
@@ -274,6 +283,15 @@ def get_macos_corewlan_info() -> Dict[str, Any]:
         tx_raw = float(msg_dbl(iface, ctx["sel_tx"]))
         ssid = _nsstr(msg_obj(iface, ctx["sel_ssid"]))
         bssid = normalize_bssid(_nsstr(msg_obj(iface, ctx["sel_bssid"])))
+        sec_raw = int(msg_int(iface, ctx["sel_security"]))
+        if sec_raw == 0:
+            security = "NONE"
+        elif sec_raw in (7, 8, 9, 10, 12):
+            security = "ENTERPRISE"
+        elif 1 <= sec_raw <= 15:
+            security = "PERSONAL"
+        else:
+            security = ""
 
         ch_num: Optional[int] = None
         band = ""
@@ -297,6 +315,7 @@ def get_macos_corewlan_info() -> Dict[str, Any]:
             "ssid": ssid,
             "bssid": bssid,
             "band": band,
+            "security": security,
             "channel": ch_num,
             "rssi_dbm": rssi_dbm,
             "noise_dbm": noise_dbm,
@@ -376,6 +395,8 @@ class MacOSWifiObserver:
 
     _PATTERNS = (
         b"State:/Network/Interface/.*/AirPort",
+        b"State:/Network/Interface/.*/CaptiveNetwork",
+        b"State:/Network/Interface/.*/IPv4",
         b"State:/Network/Global/IPv4",
     )
 
@@ -578,6 +599,8 @@ def get_current_wifi_info(
                     if parsed.get("bssid") and not merged.get("bssid"):
                         merged["bssid"] = parsed["bssid"]
                         merged["redacted"] = False
+                    if parsed.get("security") and not merged.get("security"):
+                        merged["security"] = parsed["security"]
                     result = merged
                 elif parsed:
                     result = parsed
@@ -1211,6 +1234,7 @@ def get_live_wifi_telemetry(
         "ssid": ssid,
         "bssid": bssid,
         "band": band,
+        "security": str(info.get("security") or "").strip().upper(),
         "channel": channel,
         "rssi_dbm": rssi_dbm,
         "signal_pct": signal_pct,

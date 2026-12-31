@@ -1740,25 +1740,106 @@ def rank_rooms_by_ap_signal(
     }
 
 
+def detect_open_campus_wifi(
+    wifi_info: Optional[Dict[str, Any]] = None,
+    *,
+    candidates: Sequence[str] = DEFAULT_STUDENT_SSIDS,
+    platform: Optional[str] = None,
+    run_fn: Callable[[List[str]], tuple[int, str, str]] = _default_run,
+    lookup_fn: Callable[[str], str] = _default_lookup,
+    iface_ip: Optional[str] = None,
+) -> tuple[bool, str, str]:
+    """Return ``(is_open_student, ssid, client_ip)`` for XMUM's open 'Student' captive-portal Wi-Fi.
+
+    Works even when macOS redacts SSID/BSSID (no Location Services) by checking
+    ``security == 'NONE'`` together with a campus ``10.x.x.x`` Wi-Fi IP and campus DNS.
+    """
+    plat = platform or sys.platform
+    cand_map: Dict[str, str] = {}
+    for s in candidates or []:
+        clean = str(s or "").strip()
+        if clean:
+            cand_map.setdefault(clean.lower(), clean)
+    open_ssid_name = cand_map.get("student", "Student")
+
+    info = dict(wifi_info) if isinstance(wifi_info, dict) else {}
+    if not info and run_fn is _default_run:
+        try:
+            from .room_ap import get_current_wifi_info
+
+            info = get_current_wifi_info(platform=plat)
+        except Exception:
+            info = {}
+
+    cur_ip = str(iface_ip if iface_ip is not None else (info.get("ip") or "")).strip()
+    if not cur_ip and plat == "darwin" and run_fn is _default_run:
+        try:
+            dev = _get_macos_wifi_dev(run_fn)
+            cur_ip = _macos_iface_ip_fast(dev) or ""
+        except Exception:
+            cur_ip = ""
+
+    cur_ssid = str(info.get("ssid") or "").strip()
+    if cur_ssid:
+        if not is_open_campus_ssid(cur_ssid):
+            return False, "", cur_ip
+        if cur_ip and not is_campus_ip(cur_ip):
+            return False, "", cur_ip
+        if not cur_ip and not is_campus_ip(lookup_fn(CAMPUS_HOST)):
+            return False, "", ""
+        return True, cur_ssid, cur_ip
+
+    sec = str(info.get("security") or "").strip().upper()
+    if sec != "NONE":
+        return False, "", cur_ip
+    if plat == "darwin" and cur_ip and not is_campus_ip(cur_ip):
+        return False, "", cur_ip
+    if not is_campus_ip(lookup_fn(CAMPUS_HOST)):
+        return False, "", cur_ip
+    if plat == "darwin" and not cur_ip:
+        return False, "", ""
+    return True, open_ssid_name, cur_ip
+
+
 def detect_current_campus_ssid(
     candidates: Sequence[str] = DEFAULT_STUDENT_SSIDS,
     *,
     platform: Optional[str] = None,
     run_fn: Callable[[List[str]], tuple[int, str, str]] = _default_run,
+    lookup_fn: Callable[[str], str] = _default_lookup,
+    wifi_info: Optional[Dict[str, Any]] = None,
+    iface_ip: Optional[str] = None,
 ) -> str:
     """Return the currently connected XMUM campus SSID ('Student' or 'Student-5G') if any."""
-    if run_fn is not _default_run:
+    if wifi_info is None and run_fn is not _default_run:
         return ""
-    cand_map = {str(s or "").strip().lower(): str(s or "").strip() for s in (candidates or []) if str(s or "").strip()}
+    cand_map: Dict[str, str] = {}
+    for s in candidates or []:
+        clean = str(s or "").strip()
+        if clean:
+            cand_map.setdefault(clean.lower(), clean)
     if not cand_map:
         return ""
     try:
-        from .room_ap import get_current_wifi_info
+        info = wifi_info
+        if info is None:
+            from .room_ap import get_current_wifi_info
 
-        info = get_current_wifi_info(platform=platform)
+            info = get_current_wifi_info(platform=platform)
         cur = str((info or {}).get("ssid") or "").strip()
-        if cur and cur.lower() in cand_map:
-            return cur
+        if cur:
+            return cur if cur.lower() in cand_map else ""
+        if "student" in cand_map:
+            is_open, open_ssid, _ = detect_open_campus_wifi(
+                info,
+                candidates=candidates,
+                platform=platform,
+                run_fn=run_fn,
+                lookup_fn=lookup_fn,
+                iface_ip=iface_ip,
+            )
+            if is_open and open_ssid:
+                return open_ssid
     except Exception:
         pass
     return ""
@@ -1822,7 +1903,7 @@ def ensure_campus_wifi(
             return out_fast
 
     if not pinned_ssid and run_fn is _default_run:
-        pinned_ssid = detect_current_campus_ssid(all_candidates, platform=plat, run_fn=run_fn)
+        pinned_ssid = detect_current_campus_ssid(all_candidates, platform=plat, run_fn=run_fn, lookup_fn=lookup_fn)
 
     candidates = [pinned_ssid] if pinned_ssid else list(all_candidates)
     cand_lower = {c.lower() for c in candidates}
@@ -1860,7 +1941,13 @@ def ensure_campus_wifi(
             if pinned_ssid:
                 out_already["ssid"] = pinned_ssid
             if pinned_ssid and is_open_campus_ssid(pinned_ssid):
-                srun_res = _maybe_ensure_srun(pinned_ssid, force_srun=False)
+                ip_hint_already = ""
+                if plat == "darwin" and run_fn is _default_run:
+                    try:
+                        ip_hint_already = _macos_iface_ip_fast(_get_macos_wifi_dev(run_fn)) or ""
+                    except Exception:
+                        ip_hint_already = ""
+                srun_res = _maybe_ensure_srun(pinned_ssid, force_srun=False, ip_hint=ip_hint_already)
                 if isinstance(srun_res, dict):
                     if srun_res.get("auth_failed"):
                         return {

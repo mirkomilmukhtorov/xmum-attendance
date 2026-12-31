@@ -48,6 +48,7 @@ from .credentials import (
     load_credentials,
     load_portal_session,
     load_prefs,
+    load_wifi_password,
     remove_saved_account,
     save_credentials,
     save_portal_session,
@@ -437,6 +438,7 @@ def _run_checkin_with_ap_refresh(
     prefetched: Optional[Dict[str, Any]] = None,
     fast_verify: bool = False,
     preferred_ssid: str = "",
+    wifi_password: Optional[str] = None,
     is_cancelled: Optional[Callable[[], bool]] = None,
     on_status: Optional[Callable[[str], None]] = None,
     on_detail: Optional[Callable[[str], None]] = None,
@@ -477,13 +479,14 @@ def _run_checkin_with_ap_refresh(
         return outcome, {}
 
     clean_user = str(username or "").strip().upper()
+    eff_wifi_password = str(wifi_password) if wifi_password else password
     prev_wifi_user = _read_last_wifi_user()
     diff_wifi_user = bool(prev_wifi_user and clean_user and prev_wifi_user != clean_user)
 
     wifi = _call_ensure_campus_wifi(
         force_refresh=False,
         wifi_username=username,
-        wifi_password=password,
+        wifi_password=eff_wifi_password,
         preferred_ssid=preferred_ssid,
         defer_srun=True,
     )
@@ -606,7 +609,7 @@ def _run_checkin_with_ap_refresh(
             force_refresh=True,
             target_bssids=reauth_targets,
             wifi_username=username,
-            wifi_password=password,
+            wifi_password=eff_wifi_password,
             forget_and_reauth=True,
             preferred_ssid=pinned_ssid,
         )
@@ -684,7 +687,7 @@ def _run_checkin_with_ap_refresh(
                 wifi_srun = _call_ensure_campus_wifi(
                     force_refresh=False,
                     wifi_username=username,
-                    wifi_password=password,
+                    wifi_password=eff_wifi_password,
                     preferred_ssid=pinned_ssid,
                     defer_srun=False,
                 )
@@ -919,7 +922,7 @@ def _run_checkin_with_ap_refresh(
                     wifi_srun = _call_ensure_campus_wifi(
                         force_refresh=False,
                         wifi_username=username,
-                        wifi_password=password,
+                        wifi_password=eff_wifi_password,
                         preferred_ssid=pinned_ssid,
                         defer_srun=False,
                     )
@@ -1048,7 +1051,7 @@ def _run_checkin_with_ap_refresh(
                 force_refresh=do_refresh,
                 target_bssids=target_bssids,
                 wifi_username=username,
-                wifi_password=password,
+                wifi_password=eff_wifi_password,
                 preferred_ssid=pinned_ssid,
             )
             if not pinned_ssid and wifi.get("ssid") and wifi.get("on_campus"):
@@ -1326,6 +1329,7 @@ def run_cli(args: argparse.Namespace) -> int:
                 semester_id=semester_id,
                 prefetched=prefetched,
                 fast_verify=True,
+                wifi_password=load_wifi_password(u, cas_password=p),
             )
 
         runner = AutoCheckinRunner(
@@ -1383,6 +1387,7 @@ def run_cli(args: argparse.Namespace) -> int:
             username,
             password,
             code=args.code or "",
+            wifi_password=load_wifi_password(username, cas_password=password),
             status_only=status_mode,
             no_wifi_switch=bool(args.no_wifi_switch),
             do_refresh=do_refresh,

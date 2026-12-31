@@ -5400,23 +5400,32 @@ console.log("IOS_PARITY_OK");
                     return f"{cb}({json.dumps({'error': 'ok', 'res': 'ok'})})"
                 if act == "login":
                     if q.get("username", [""])[0] == "BADUSER":
-                        return f"{cb}({json.dumps({'error': 'login_error', 'ecode': 'E2553', 'error_msg': 'Password error'})})"
+                        return f"{cb}({json.dumps({'error': 'login_error', 'ecode': 'E2901', 'error_msg': 'E2901: (Third party 1)LDAP password verification error.'})})"
+                    if state["online"]:
+                        return f"{cb}({json.dumps({'error': 'ok', 'suc_msg': 'ip_already_online_error', 'client_ip': state['ip']})})"
                     state["online"] = True
                     state["user"] = q["username"][0]
                     return f"{cb}({json.dumps({'error': 'ok', 'res': 'ok', 'suc_msg': 'login_ok', 'username': state['user'], 'client_ip': state['ip']})})"
             return f"{cb}({{}})"
 
-        # Different student currently on Srun -> automatically logs out CST2309001 and logs in DSC2502221
+        # Wrong Wi-Fi/LDAP password while another student is online must NEVER call logout and drop working Wi-Fi
+        res_bad_online = ensure_srun_portal_login("BADUSER", "wrong", get_fn=fake_srun_get, sleep_fn=lambda _: None)
+        self.assertFalse(res_bad_online["ok"])
+        self.assertTrue(res_bad_online["auth_failed"])
+        self.assertTrue(state["online"], "must preserve active Wi-Fi session on LDAP auth error")
+        self.assertEqual(state["user"], "CST2309001")
+        self.assertNotIn("logout", [q.get("action") for _, q in srun_calls])
+
+        # Different student with valid credentials -> verifies creds, logs out CST2309001, then logs in DSC2502221
+        srun_calls.clear()
         res_sw = ensure_srun_portal_login("DSC2502221", "pw", get_fn=fake_srun_get, sleep_fn=lambda _: None)
         self.assertTrue(res_sw["ok"])
         self.assertTrue(res_sw["reauthenticated"])
         self.assertEqual(state["user"], "DSC2502221")
-        paths = [p for p, _ in srun_calls]
-        self.assertEqual(paths, ["/cgi-bin/rad_user_info", "/cgi-bin/srun_portal", "/cgi-bin/get_challenge", "/cgi-bin/srun_portal"])
-        self.assertEqual(srun_calls[1][1]["action"], "logout")
-        self.assertEqual(srun_calls[1][1]["username"], "CST2309001")
-        self.assertEqual(srun_calls[3][1]["action"], "login")
-        self.assertEqual(srun_calls[3][1]["username"], "DSC2502221")
+        actions_seen = [q.get("action") for _, q in srun_calls if q.get("action")]
+        self.assertEqual(actions_seen, ["login", "logout", "login"])
+        logout_call = next(q for _, q in srun_calls if q.get("action") == "logout")
+        self.assertEqual(logout_call["username"], "CST2309001")
 
         # Already logged in as same student -> short-circuits with 1 info call
         srun_calls.clear()
@@ -10328,6 +10337,332 @@ const mod = require({json.dumps(str(ios_script))});
 """
             proc_s = subprocess.run(["node", "-e", node_status], capture_output=True, text=True, check=False)
             self.assertEqual(proc_s.returncode, 0, f"iOS status node test failed:\n{proc_s.stderr}\n{proc_s.stdout}")
+
+    def test_background_srun_captive_portal_auto_login_and_redacted_ssid(self):
+        from unittest import mock
+        from xmum_attendance.desktop_bridge import DesktopController
+        from xmum_attendance.room_ap import (
+            MacOSWifiObserver,
+            parse_macos_wifi_summary,
+            parse_windows_wifi_interface,
+        )
+        import xmum_attendance.wifi as wifi_mod
+
+        # 1. Security field parsing (macOS ipconfig getsummary + Windows netsh) & CaptiveNetwork SCDynamicStore pattern
+        mac_open = parse_macos_wifi_summary("  BSSID : <redacted>\n  SSID : <redacted>\n  Security : NONE\n")
+        self.assertEqual(mac_open["security"], "NONE")
+        self.assertTrue(mac_open["redacted"])
+        mac_ent = parse_macos_wifi_summary("  BSSID : <redacted>\n  SSID : <redacted>\n  Security : WPA2_ENTERPRISE\n")
+        self.assertEqual(mac_ent["security"], "WPA2_ENTERPRISE")
+        win_open = parse_windows_wifi_interface("    SSID : Student\n    Authentication : Open\n    Signal : 80%\n")
+        self.assertEqual(win_open["security"], "NONE")
+        self.assertIn(b"State:/Network/Interface/.*/CaptiveNetwork", MacOSWifiObserver._PATTERNS)
+        self.assertIn(b"State:/Network/Interface/.*/IPv4", MacOSWifiObserver._PATTERNS)
+
+        # 2. detect_open_campus_wifi & detect_current_campus_ssid handle redacted macOS SSID safely
+        ok_redacted, ssid_redacted, ip_redacted = wifi_mod.detect_open_campus_wifi(
+            {"ssid": "", "bssid": "", "security": "NONE", "redacted": True},
+            platform="darwin",
+            lookup_fn=lambda _h: "10.68.102.2",
+            iface_ip="10.72.199.220",
+        )
+        self.assertTrue(ok_redacted)
+        self.assertEqual(ssid_redacted, "Student")
+        self.assertEqual(ip_redacted, "10.72.199.220")
+        self.assertEqual(
+            wifi_mod.detect_current_campus_ssid(
+                platform="darwin",
+                lookup_fn=lambda _h: "10.68.102.2",
+                wifi_info={"ssid": "", "security": "NONE", "redacted": True},
+                iface_ip="10.72.199.220",
+            ),
+            "Student",
+        )
+
+        # Enterprise (Student-5G) with redacted SSID must NOT be misclassified as open Student
+        ok_ent, _, _ = wifi_mod.detect_open_campus_wifi(
+            {"ssid": "", "bssid": "", "security": "ENTERPRISE", "redacted": True},
+            platform="darwin",
+            lookup_fn=lambda _h: "10.68.102.2",
+            iface_ip="10.72.199.220",
+        )
+        self.assertFalse(ok_ent)
+
+        # Open cafe/airport Wi-Fi with non-campus IP or non-campus DNS must NOT trigger Srun
+        ok_cafe, _, _ = wifi_mod.detect_open_campus_wifi(
+            {"ssid": "", "bssid": "", "security": "NONE", "redacted": True},
+            platform="darwin",
+            lookup_fn=lambda _h: "203.0.113.5",
+            iface_ip="192.168.1.25",
+        )
+        self.assertFalse(ok_cafe)
+
+        # Before DHCP assigns a 10.x IP (empty or APIPA), do not fire premature Srun calls
+        ok_nodhcp, _, _ = wifi_mod.detect_open_campus_wifi(
+            {"ssid": "", "bssid": "", "security": "NONE", "redacted": True},
+            platform="darwin",
+            lookup_fn=lambda _h: "10.68.102.2",
+            iface_ip="169.254.12.34",
+        )
+        self.assertFalse(ok_nodhcp)
+
+        # Windows unredacted 'Student' with campus DNS resolves cleanly
+        ok_win, ssid_win, _ = wifi_mod.detect_open_campus_wifi(
+            {"ssid": "Student", "bssid": "aa:bb:cc:dd:ee:01", "security": "NONE"},
+            platform="win32",
+            lookup_fn=lambda _h: "10.68.102.2",
+            iface_ip="",
+        )
+        self.assertTrue(ok_win)
+        self.assertEqual(ssid_win, "Student")
+
+        # 3. ensure_campus_wifi(defer_srun=False) runs Srun when macOS redacts SSID on open Student Wi-Fi
+        srun_fallback_hits = []
+        with (
+            mock.patch.object(
+                wifi_mod,
+                "detect_current_campus_ssid",
+                return_value="Student",
+            ),
+            mock.patch.object(wifi_mod, "_get_macos_wifi_dev", return_value="en0"),
+            mock.patch.object(wifi_mod, "_macos_iface_ip_fast", return_value="10.72.199.220"),
+        ):
+            res_w = wifi_mod.ensure_campus_wifi(
+                lookup_fn=lambda _h: "10.68.102.2",
+                platform="darwin",
+                wifi_username="DSC2502221",
+                wifi_password="pw",
+                srun_login_fn=lambda u, p, **kw: (
+                    srun_fallback_hits.append((u, kw.get("ip")))
+                    or {"ok": True, "srun_authenticated": True, "ip": kw.get("ip") or "10.72.199.220"}
+                ),
+                defer_srun=False,
+            )
+        self.assertTrue(res_w["on_campus"])
+        self.assertTrue(res_w.get("srun_authenticated"))
+        self.assertEqual(res_w.get("ssid"), "Student")
+        self.assertEqual(srun_fallback_hits, [("DSC2502221", "10.72.199.220")])
+
+        # 4. DesktopController wakes on OS Wi-Fi/CaptiveNetwork event EVEN WHEN WINDOW IS HIDDEN and signs in to Srun
+        obs_holder = []
+        srun_events = []
+        srun_done_evt = threading.Event()
+        notifications = []
+
+        class _FakeCaptiveObserver:
+            def __init__(self, on_change):
+                self.on_change = on_change
+                self.stopped = False
+                obs_holder.append(self)
+
+            def start(self):
+                return True
+
+            def stop(self):
+                self.stopped = True
+
+        def fake_srun(u, p, **kw):
+            srun_events.append((u, p, kw.get("ip")))
+            srun_done_evt.set()
+            return {"ok": True, "srun_authenticated": True, "ip": kw.get("ip") or "10.72.199.220"}
+
+        args = argparse.Namespace(
+            reset=False, no_ap_sync=True, no_wifi_refresh=True, no_wifi_switch=False, status=True, code="", ap_hud=False
+        )
+        ctrl = DesktopController(
+            args,
+            load_creds_fn=lambda: ("DSC2502221", "pw"),
+            list_accounts_fn=lambda: ["DSC2502221"],
+            load_prefs_fn=lambda: {"refresh_wifi": True, "auto_checkin_ap": False},
+            save_prefs_fn=lambda _p: None,
+            wifi_info_fn=lambda: {"ssid": "", "bssid": "", "security": "NONE", "redacted": True},
+            wifi_observer_cls=_FakeCaptiveObserver,
+            srun_login_fn=fake_srun,
+            detect_open_wifi_fn=lambda info: (
+                (True, "Student", "10.72.199.220")
+                if (info or {}).get("security") == "NONE"
+                else (False, "", "")
+            ),
+            srun_cooldown_sec=0.05,
+            notify_fn=lambda t, m: notifications.append((t, m)),
+            enable_background_threads=False,
+        )
+        # Hide/minimize the window BEFORE loop starts — must remain idle until OS Wi-Fi event arrives
+        ctrl.handle_action({"action": "set_visibility", "visible": False})
+        t_bg = threading.Thread(target=ctrl._wifi_chip_loop, daemon=True)
+        t_bg.start()
+        try:
+            deadline = time.time() + 1.0
+            while not obs_holder and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(len(obs_holder), 1)
+            # Zero polling while hidden with no OS event
+            self.assertFalse(srun_done_evt.wait(timeout=0.12))
+            self.assertEqual(srun_events, [])
+
+            # OS fires Wi-Fi / CaptiveNetwork event while hidden -> wakes immediately & signs in to Srun!
+            obs_holder[0].on_change()
+            self.assertTrue(srun_done_evt.wait(timeout=1.5))
+            self.assertEqual(srun_events, [("DSC2502221", "pw", "10.72.199.220")])
+            self.assertEqual(ctrl.get_state()["wifiChip"]["state"], "campus")
+            self.assertEqual(ctrl.get_state()["wifiChip"]["label"], "Student")
+            self.assertEqual(len(notifications), 1)
+            self.assertIn("Student", notifications[0][1])
+        finally:
+            ctrl.shutdown()
+            t_bg.join(timeout=1.5)
+        self.assertTrue(obs_holder[0].stopped)
+
+        # 5. Auth failure suppresses repeated Srun attempts for the same bad password, and account reset clears it
+        bad_calls = []
+        creds_box = {"u": "DSC2502221", "p": "wrong"}
+        ctrl_auth = DesktopController(
+            args,
+            load_creds_fn=lambda: (creds_box["u"], creds_box["p"]),
+            list_accounts_fn=lambda: [creds_box["u"]],
+            load_prefs_fn=lambda: {"refresh_wifi": True, "auto_checkin_ap": False},
+            save_prefs_fn=lambda _p: None,
+            srun_login_fn=lambda u, p, **kw: (
+                bad_calls.append((u, p))
+                or ({"ok": False, "auth_failed": True, "error": "Password error"} if p == "wrong" else {"ok": True, "srun_authenticated": True, "ip": "10.72.199.220"})
+            ),
+            detect_open_wifi_fn=lambda _info: (True, "Student", "10.72.199.220"),
+            srun_cooldown_sec=0.0,
+            notify_fn=lambda _t, _m: None,
+            enable_background_threads=False,
+        )
+        ctrl_auth._try_auto_srun_login({"ssid": "Student"}, from_os_event=True, force_check=True)
+        ctrl_auth._try_auto_srun_login({"ssid": "Student"}, from_os_event=True, force_check=True)
+        self.assertEqual(len(bad_calls), 1, "must not spam Srun after auth_failed for same credentials")
+
+        # Updating password resets suppression and authenticates cleanly
+        creds_box["p"] = "correct"
+        with ctrl_auth._cond:
+            ctrl_auth._reset_account_session_locked()
+        res_ok = ctrl_auth._try_auto_srun_login({"ssid": "Student"}, from_os_event=True, force_check=True)
+        self.assertTrue(res_ok and res_ok.get("ok"))
+        self.assertEqual(len(bad_calls), 2)
+
+        # 6. Optional separate Campus Wi-Fi password: encrypted local storage, fallback to CAS, and DesktopController flow
+        import xmum_attendance.credentials as creds_mod
+        import xmum_attendance.app as app_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".xmum.env"
+            creds_mod.save_credentials("DSC2502221", "cas-pw-1", platform="linux", posix_path=env_file, use_keychain=False)
+            self.assertEqual(
+                creds_mod.load_wifi_password("DSC2502221", "cas-pw-1", platform="linux", posix_path=env_file, use_keychain=False, env={}),
+                "cas-pw-1",
+            )
+            self.assertFalse(creds_mod.has_custom_wifi_password("DSC2502221", platform="linux", posix_path=env_file, use_keychain=False, env={}))
+
+            self.assertTrue(
+                creds_mod.save_wifi_password("DSC2502221", "wifi-ldap-pw!", platform="linux", posix_path=env_file, use_keychain=False)
+            )
+            self.assertTrue(creds_mod.has_custom_wifi_password("DSC2502221", platform="linux", posix_path=env_file, use_keychain=False, env={}))
+            self.assertEqual(
+                creds_mod.load_wifi_password("DSC2502221", "cas-pw-1", platform="linux", posix_path=env_file, use_keychain=False, env={}),
+                "wifi-ldap-pw!",
+            )
+            # Updating CAS password preserves custom Wi-Fi password
+            creds_mod.save_credentials("DSC2502221", "cas-pw-2", platform="linux", posix_path=env_file, use_keychain=False)
+            self.assertEqual(
+                creds_mod.load_wifi_password("DSC2502221", "cas-pw-2", platform="linux", posix_path=env_file, use_keychain=False, env={}),
+                "wifi-ldap-pw!",
+            )
+            # Clearing custom Wi-Fi password falls back to CAS password
+            creds_mod.save_wifi_password("DSC2502221", "", platform="linux", posix_path=env_file, use_keychain=False)
+            self.assertFalse(creds_mod.has_custom_wifi_password("DSC2502221", platform="linux", posix_path=env_file, use_keychain=False, env={}))
+            self.assertEqual(
+                creds_mod.load_wifi_password("DSC2502221", "cas-pw-2", platform="linux", posix_path=env_file, use_keychain=False, env={}),
+                "cas-pw-2",
+            )
+
+        # macOS machine-bound file secret store round-trip for separate Wi-Fi password
+        if sys.platform == "darwin":
+            with tempfile.TemporaryDirectory() as tmp:
+                sec_file = Path(tmp) / "secrets.json"
+                acct_file = Path(tmp) / "accounts.json"
+                env_patch = {"XMUM_FILE_SECRETS": "1", "XMUM_SECRET_STORE_PATH": str(sec_file)}
+                with mock.patch.dict(os.environ, env_patch, clear=False):
+                    creds_mod.clear_keychain_mem_cache()
+                    creds_mod.save_credentials("DSC2502221", "cas-mac-pw", platform="darwin", accounts_path=acct_file, use_keychain=True)
+                    creds_mod.save_wifi_password("DSC2502221", "wifi-mac-pw", platform="darwin", use_keychain=True)
+                    self.assertNotIn("wifi-mac-pw", sec_file.read_text(encoding="utf-8"))
+                    creds_mod.clear_keychain_mem_cache()
+                    self.assertEqual(
+                        creds_mod.load_wifi_password("DSC2502221", "cas-mac-pw", platform="darwin", use_keychain=True, env={}),
+                        "wifi-mac-pw",
+                    )
+                    creds_mod.remove_saved_account("DSC2502221", platform="darwin", accounts_path=acct_file, use_keychain=True)
+                    self.assertFalse(creds_mod.has_custom_wifi_password("DSC2502221", platform="darwin", use_keychain=True, env={}))
+                    creds_mod.clear_keychain_mem_cache()
+
+        # DesktopController: Srun E2901 sets wifiAuthNeeded=True -> save_wifi_password clears flag & signs in immediately
+        wifi_store = {}
+        srun_pw_seen = []
+
+        def fake_srun_separate(u, pw, **kw):
+            srun_pw_seen.append((u, pw))
+            if pw == "wifi-real-pw":
+                return {"ok": True, "srun_authenticated": True, "ip": "10.72.199.220"}
+            return {"ok": False, "auth_failed": True, "error": "E2901: (Third party 1)LDAP password verification error."}
+
+        ctrl_sep = DesktopController(
+            args,
+            load_creds_fn=lambda: ("DSC2502221", "cas-only-pw"),
+            save_creds_fn=lambda u, p: None,
+            load_wifi_pw_fn=lambda u, cas_p="": wifi_store.get(u, cas_p),
+            save_wifi_pw_fn=lambda u, wp: (wifi_store.__setitem__(u, wp) if wp else wifi_store.pop(u, None)),
+            has_wifi_pw_fn=lambda u: bool(wifi_store.get(u)),
+            list_accounts_fn=lambda: ["DSC2502221"],
+            load_prefs_fn=lambda: {"refresh_wifi": True, "auto_checkin_ap": False},
+            save_prefs_fn=lambda _p: None,
+            srun_login_fn=fake_srun_separate,
+            detect_open_wifi_fn=lambda _info: (True, "Student", "10.72.199.220"),
+            srun_cooldown_sec=0.0,
+            notify_fn=lambda _t, _m: None,
+            enable_background_threads=False,
+        )
+        ctrl_sep._try_auto_srun_login({"ssid": "Student"}, from_os_event=True, force_check=True)
+        st_need = ctrl_sep.get_state()
+        self.assertTrue(st_need["wifiAuthNeeded"])
+        self.assertFalse(st_need["hasWifiPassword"])
+        self.assertNotIn("cas-only-pw", json.dumps(st_need))
+
+        # Saving custom Wi-Fi password clears wifiAuthNeeded and immediately authenticates Srun
+        res_save_wp = ctrl_sep.handle_action({"action": "save_wifi_password", "username": "DSC2502221", "wifiPassword": "wifi-real-pw"})
+        self.assertTrue(res_save_wp["ok"])
+        st_ok = ctrl_sep.get_state()
+        self.assertFalse(st_ok["wifiAuthNeeded"])
+        self.assertTrue(st_ok["hasWifiPassword"])
+        self.assertNotIn("wifi-real-pw", json.dumps(st_ok))
+        self.assertEqual(srun_pw_seen, [("DSC2502221", "cas-only-pw"), ("DSC2502221", "wifi-real-pw")])
+
+        # app._run_checkin_with_ap_refresh forwards explicit wifi_password to ensure_campus_wifi
+        seen_wifi_pws = []
+        with (
+            mock.patch.object(
+                app_mod,
+                "ensure_campus_wifi",
+                side_effect=lambda **kw: (seen_wifi_pws.append(kw.get("wifi_password")) or {"already_on_campus": True, "on_campus": True, "ssid": "Student"}),
+            ),
+            mock.patch.object(
+                app_mod,
+                "run_attendance_checkin",
+                return_value={"status": "none_open", "classes": [], "date_iso": "2026-12-31"},
+            ),
+        ):
+            app_mod._run_checkin_with_ap_refresh(
+                "DSC2502221", "cas-only-pw", do_refresh=False, wifi_password="wifi-real-pw"
+            )
+        self.assertEqual(seen_wifi_pws, ["wifi-real-pw"])
+
+        # desktop.html contains optional Wi-Fi password controls & banner
+        root = Path(__file__).resolve().parent.parent
+        html_src = (root / "xmum_attendance" / "ui_assets" / "desktop.html").read_text(encoding="utf-8")
+        for token in ("wifi-pw-form", "login-wifi-pass", "save_wifi_password", "wifi-auth-banner"):
+            self.assertIn(token, html_src)
 
 
 if __name__ == "__main__":

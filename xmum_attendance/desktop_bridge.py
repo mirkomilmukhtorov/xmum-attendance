@@ -49,16 +49,19 @@ from .credentials import (
     clear_credentials,
     clear_portal_session,
     clear_schedule_cache,
+    has_custom_wifi_password,
     list_saved_accounts,
     load_credentials,
     load_portal_session,
     load_prefs,
     load_schedule_cache,
+    load_wifi_password,
     remove_saved_account,
     save_credentials,
     save_portal_session,
     save_prefs,
     save_schedule_cache,
+    save_wifi_password,
     switch_saved_account,
 )
 from .notifier import AttendanceWatcher, send_notification
@@ -74,6 +77,8 @@ from .room_ap import (
     send_active_heartbeat,
 )
 from ._platform import is_campus_ssid, parse_hhmm_minutes, resource_path as _resource_path
+from .srun import ensure_srun_portal_login
+from .wifi import detect_open_campus_wifi, save_last_wifi_user
 from .updater import (
     apply_update,
     can_auto_update,
@@ -228,6 +233,9 @@ class DesktopController:
         fetch_calendar_fn: Callable[..., Dict[str, Any]] = fetch_academic_calendar,
         load_creds_fn: Callable[[], Tuple[str, str]] = load_credentials,
         save_creds_fn: Callable[[str, str], Any] = save_credentials,
+        load_wifi_pw_fn: Optional[Callable[[str, str], str]] = None,
+        save_wifi_pw_fn: Optional[Callable[[str, str], Any]] = None,
+        has_wifi_pw_fn: Optional[Callable[[str], bool]] = None,
         list_accounts_fn: Callable[[], List[str]] = list_saved_accounts,
         switch_account_fn: Callable[[str], Any] = switch_saved_account,
         remove_account_fn: Callable[[str], Any] = remove_saved_account,
@@ -242,6 +250,9 @@ class DesktopController:
         clear_session_cache_fn: Optional[Callable[[Optional[str]], Any]] = None,
         wifi_info_fn: Callable[[], Dict[str, Any]] = get_current_wifi_info,
         wifi_observer_cls: Optional[Any] = None,
+        srun_login_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+        detect_open_wifi_fn: Optional[Callable[..., Tuple[bool, str, str]]] = None,
+        srun_cooldown_sec: float = 3.0,
         hud_telemetry_fn: Callable[..., Dict[str, Any]] = get_live_wifi_telemetry,
         check_ap_fn: Callable[..., Dict[str, Any]] = check_room_ap_match,
         report_ap_fn: Callable[..., Any] = report_verified_room_ap,
@@ -280,6 +291,26 @@ class DesktopController:
         self._fetch_calendar_fn = fetch_calendar_fn
         self._load_creds = load_creds_fn
         self._save_creds = save_creds_fn
+        use_default_wifi_store = load_creds_fn is load_credentials and save_creds_fn is save_credentials
+        self._load_wifi_pw = (
+            load_wifi_pw_fn
+            if load_wifi_pw_fn is not None
+            else (load_wifi_password if use_default_wifi_store else (lambda _u, cas_p="": cas_p))
+        )
+        self._save_wifi_pw = (
+            save_wifi_pw_fn
+            if save_wifi_pw_fn is not None
+            else (save_wifi_password if use_default_wifi_store else (lambda _u, _wp: True))
+        )
+        self._has_wifi_pw = (
+            has_wifi_pw_fn
+            if has_wifi_pw_fn is not None
+            else (
+                has_custom_wifi_password
+                if use_default_wifi_store
+                else (lambda u: bool(self._load_wifi_pw(u, "")) if load_wifi_pw_fn is not None else False)
+            )
+        )
         self._list_accounts = list_accounts_fn
         self._switch_account = switch_account_fn
         self._remove_account = remove_account_fn
@@ -328,6 +359,23 @@ class DesktopController:
             else (MacOSWifiObserver if (enable_background_threads and sys.platform == "darwin") else None)
         )
         self._wifi_observer: Optional[Any] = None
+        self._srun_login_fn = (
+            srun_login_fn
+            if srun_login_fn is not None
+            else (ensure_srun_portal_login if enable_background_threads else None)
+        )
+        self._custom_srun_fn = srun_login_fn is not None
+        self._detect_open_wifi_fn = detect_open_wifi_fn or detect_open_campus_wifi
+        self._srun_cooldown_sec = max(0.0, float(srun_cooldown_sec))
+        self._srun_lock = threading.Lock()
+        self._srun_auth_failed_creds: Optional[Tuple[str, str]] = None
+        self._srun_last_attempt_at: float = 0.0
+        self._srun_last_ok_key: Tuple[str, str] = ("", "")
+        self._srun_last_ok_at: float = 0.0
+        self._wifi_auth_needed: bool = False
+        self._wifi_auth_error: str = ""
+        self._wifi_pw_cache: Dict[str, str] = {}
+        self._has_wifi_pw_cache: Dict[str, bool] = {}
         self._hud_telemetry_fn = hud_telemetry_fn
         self._check_ap_fn = check_ap_fn
         self._report_ap_fn = report_ap_fn
@@ -405,6 +453,7 @@ class DesktopController:
         self._wifi_cond = threading.Condition()
         self._window_visible: bool = True
         self._wifi_refresh_seq: int = 0
+        self._wifi_event_seq: int = 0
         self._refresh_account_cache()
 
         self._view: Dict[str, Any] = {
@@ -733,7 +782,56 @@ class DesktopController:
             "session": self._session,
         }
 
+    def _get_active_wifi_password(self, username: str, cas_password: str) -> str:
+        clean_u = str(username or "").strip().upper()
+        if not clean_u:
+            return cas_password
+        if self._load_wifi_pw is load_wifi_password:
+            with self._cond:
+                if clean_u in self._wifi_pw_cache:
+                    cached = self._wifi_pw_cache[clean_u]
+                    return cached or cas_password
+        try:
+            wp = str(self._load_wifi_pw(clean_u, cas_password) or "")
+        except Exception:
+            wp = ""
+        if self._load_wifi_pw is load_wifi_password:
+            custom = "" if wp == cas_password else wp
+            with self._cond:
+                self._wifi_pw_cache[clean_u] = custom
+                self._has_wifi_pw_cache[clean_u] = bool(custom)
+        return wp or cas_password
+
+    def _has_custom_wifi_pw_for(self, username: str) -> bool:
+        clean_u = str(username or "").strip().upper()
+        if not clean_u:
+            return False
+        if self._has_wifi_pw is has_custom_wifi_password:
+            with self._cond:
+                if clean_u in self._has_wifi_pw_cache:
+                    return self._has_wifi_pw_cache[clean_u]
+        try:
+            val = bool(self._has_wifi_pw(clean_u))
+        except Exception:
+            val = False
+        if self._has_wifi_pw is has_custom_wifi_password:
+            with self._cond:
+                self._has_wifi_pw_cache[clean_u] = val
+        return val
+
+    def _invalidate_wifi_pw_cache(self, username: Optional[str] = None) -> None:
+        clean_u = str(username or "").strip().upper()
+        with self._cond:
+            if clean_u:
+                self._wifi_pw_cache.pop(clean_u, None)
+                self._has_wifi_pw_cache.pop(clean_u, None)
+            else:
+                self._wifi_pw_cache.clear()
+                self._has_wifi_pw_cache.clear()
+
     def get_state(self) -> Dict[str, Any]:
+        active_u = self._active_user_cache
+        has_wifi_pw = self._has_custom_wifi_pw_for(active_u) if active_u else False
         with self._cond:
             return {
                 "seq": self._seq,
@@ -747,6 +845,9 @@ class DesktopController:
                 },
                 "activeUser": self._active_user_cache,
                 "savedAccounts": list(self._saved_accounts_cache),
+                "hasWifiPassword": has_wifi_pw,
+                "wifiAuthNeeded": self._wifi_auth_needed,
+                "wifiAuthError": self._wifi_auth_error,
                 "view": dict(self._view),
                 "wifiChip": dict(self._wifi_chip),
                 "hud": dict(self._hud_snap) if self._hud_snap is not None else None,
@@ -1421,9 +1522,11 @@ class DesktopController:
         with self._cond:
             self._cond.notify_all()
 
-    def _notify_wifi_changed(self) -> None:
+    def _notify_wifi_changed(self, *, os_event: bool = False) -> None:
         with self._wifi_cond:
             self._wifi_refresh_seq += 1
+            if os_event:
+                self._wifi_event_seq += 1
             self._wifi_cond.notify_all()
 
     def set_window_visible(self, visible: bool) -> None:
@@ -1435,22 +1538,40 @@ class DesktopController:
                 self._wifi_refresh_seq += 1
             self._wifi_cond.notify_all()
 
-    def _wait_wifi_cycle(self, delay: Optional[float], *, since_seq: Optional[int] = None) -> bool:
-        """Wait for `delay`s (or indefinitely when delay is None / window hidden) with zero busy polling."""
+    def _wait_wifi_cycle(
+        self,
+        delay: Optional[float],
+        *,
+        since_seq: Optional[int] = None,
+        since_event_seq: Optional[int] = None,
+    ) -> bool:
+        """Wait for `delay`s (or indefinitely when delay is None / window hidden) with zero busy polling.
+
+        OS-level Wi-Fi / CaptiveNetwork events (`since_event_seq`) always wake the loop even while
+        hidden or minimized so Srun captive-portal auto-login fires in the background at 0% idle CPU.
+        """
         with self._wifi_cond:
             seq = self._wifi_refresh_seq if since_seq is None else since_seq
             if delay is None:
-                while not self._stop_event.is_set() and (not self._window_visible or self._wifi_refresh_seq == seq):
+                while not self._stop_event.is_set():
+                    if since_event_seq is not None and self._wifi_event_seq != since_event_seq:
+                        return False
+                    if self._window_visible and self._wifi_refresh_seq != seq:
+                        return False
                     self._wifi_cond.wait()
-                return self._stop_event.is_set()
+                return True
             while not self._stop_event.is_set() and not self._window_visible:
+                if since_event_seq is not None and self._wifi_event_seq != since_event_seq:
+                    return False
                 self._wifi_cond.wait()
             if self._stop_event.is_set():
                 return True
-            if self._wifi_refresh_seq != seq:
+            if self._wifi_refresh_seq != seq or (since_event_seq is not None and self._wifi_event_seq != since_event_seq):
                 return False
             self._wifi_cond.wait(timeout=max(0.1, float(delay)))
             while not self._stop_event.is_set() and not self._window_visible:
+                if since_event_seq is not None and self._wifi_event_seq != since_event_seq:
+                    return False
                 self._wifi_cond.wait()
             return self._stop_event.is_set()
 
@@ -1991,12 +2112,141 @@ class DesktopController:
             self._start_update_worker(auto_mode=True, startup_gate=startup_gate)
         return True
 
+    def _try_auto_srun_login(
+        self,
+        wifi_info: Optional[Dict[str, Any]] = None,
+        *,
+        from_os_event: bool = False,
+        force_check: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Silently authenticate XMUM's Srun3000 captive portal when connected to open 'Student' Wi-Fi."""
+        srun_fn = self._srun_login_fn
+        if srun_fn is None or self._stop_event.is_set():
+            return None
+        if getattr(self.args, "no_wifi_switch", False):
+            return None
+        u, p = self._get_active_creds()
+        if not u or not p:
+            return None
+        wifi_p = self._get_active_wifi_password(u, p)
+        with self._cond:
+            if self._stop_event.is_set() or self._checkin_in_flight:
+                return None
+            if self._srun_auth_failed_creds == (u, wifi_p):
+                return None
+
+        try:
+            is_open, open_ssid, client_ip = self._detect_open_wifi_fn(wifi_info)
+        except Exception:
+            return None
+        if not is_open:
+            return None
+
+        if not self._srun_lock.acquire(blocking=False):
+            return None
+        try:
+            now_m = time.monotonic()
+            with self._cond:
+                if self._stop_event.is_set() or self._checkin_in_flight:
+                    return None
+                if self._srun_auth_failed_creds == (u, wifi_p):
+                    return None
+                if not force_check:
+                    min_gap = min(1.5, self._srun_cooldown_sec) if from_os_event else max(2.0, self._srun_cooldown_sec)
+                    if self._srun_last_attempt_at > 0.0 and (now_m - self._srun_last_attempt_at) < min_gap:
+                        return None
+                    ok_ttl = self._srun_cooldown_sec if from_os_event else max(30.0, self._srun_cooldown_sec)
+                    same_ok_target = (
+                        self._srun_last_ok_key[0] == u
+                        and (not client_ip or self._srun_last_ok_key[1] == client_ip)
+                    )
+                    if (
+                        same_ok_target
+                        and self._srun_last_ok_at > 0.0
+                        and (now_m - self._srun_last_ok_at) < ok_ttl
+                    ):
+                        return None
+                self._srun_last_attempt_at = now_m
+
+            def _call_srun() -> Any:
+                try:
+                    return srun_fn(u, wifi_p, ip=client_ip, force_reauth=False, platform=sys.platform)
+                except TypeError:
+                    return srun_fn(u, wifi_p, ip=client_ip, force_reauth=False)
+
+            res = _call_srun()
+            if (
+                isinstance(res, dict)
+                and res.get("portal_unreachable")
+                and from_os_event
+                and not self._stop_event.wait(1.0)
+            ):
+                res = _call_srun()
+
+            if not isinstance(res, dict):
+                return None
+
+            if res.get("auth_failed"):
+                with self._cond:
+                    self._srun_auth_failed_creds = (u, wifi_p)
+                    self._wifi_auth_needed = True
+                    self._wifi_auth_error = str(res.get("error") or "Wi-Fi portal rejected password")
+                    self._emit_locked()
+                return res
+
+            if res.get("ok"):
+                resolved_ip = str(res.get("ip") or client_ip or "")
+                with self._cond:
+                    self._srun_last_ok_key = (u, resolved_ip)
+                    self._srun_last_ok_at = time.monotonic()
+                    if self._wifi_auth_needed or self._wifi_auth_error:
+                        self._wifi_auth_needed = False
+                        self._wifi_auth_error = ""
+                        self._emit_locked()
+                if res.get("srun_authenticated"):
+                    if not self._custom_srun_fn:
+                        try:
+                            save_last_wifi_user(u)
+                        except Exception:
+                            pass
+                    if open_ssid:
+                        self._apply_wifi_chip({"ssid": open_ssid, "bssid": str((wifi_info or {}).get("bssid") or "")})
+                    try:
+                        self._notify_fn("XMUM Wi-Fi", f"Signed in to {open_ssid or 'Student'} Wi-Fi as {u}.")
+                    except Exception:
+                        pass
+            return res
+        except Exception:
+            return None
+        finally:
+            self._srun_lock.release()
+
+    def _schedule_auto_srun_login(
+        self,
+        wifi_info: Optional[Dict[str, Any]] = None,
+        *,
+        from_os_event: bool = False,
+        force_check: bool = False,
+    ) -> None:
+        if self._srun_login_fn is None or self._stop_event.is_set():
+            return
+        if self._enable_bg:
+            snap = dict(wifi_info) if isinstance(wifi_info, dict) else None
+            threading.Thread(
+                target=self._try_auto_srun_login,
+                args=(snap,),
+                kwargs={"from_os_event": from_os_event, "force_check": force_check},
+                daemon=True,
+            ).start()
+        else:
+            self._try_auto_srun_login(wifi_info, from_os_event=from_os_event, force_check=force_check)
+
     def _wifi_chip_loop(self) -> None:
         event_driven = False
         obs: Optional[Any] = None
         if self._wifi_observer_cls is not None:
             try:
-                obs = self._wifi_observer_cls(self._notify_wifi_changed)
+                obs = self._wifi_observer_cls(lambda: self._notify_wifi_changed(os_event=True))
                 if obs.start():
                     self._wifi_observer = obs
                     event_driven = True
@@ -2004,28 +2254,37 @@ class DesktopController:
                     obs = None
             except Exception:
                 obs = None
+        last_event_seq = 0
         try:
             while not self._stop_event.is_set():
                 with self._wifi_cond:
-                    while not self._stop_event.is_set() and not self._window_visible:
+                    while (
+                        not self._stop_event.is_set()
+                        and not self._window_visible
+                        and self._wifi_event_seq == last_event_seq
+                    ):
                         self._wifi_cond.wait()
                     cycle_seq = self._wifi_refresh_seq
+                    cur_event_seq = self._wifi_event_seq
                 if self._stop_event.is_set():
                     break
+                from_os_event = cur_event_seq != last_event_seq
+                last_event_seq = cur_event_seq
                 try:
                     info = self._wifi_info_fn()
                 except Exception:
                     info = {}
                 self._apply_wifi_chip(info)
+                self._schedule_auto_srun_login(info, from_os_event=from_os_event)
                 if event_driven:
-                    if self._wait_wifi_cycle(None, since_seq=cycle_seq):
+                    if self._wait_wifi_cycle(None, since_seq=cycle_seq, since_event_seq=last_event_seq):
                         break
-                    # Coalesce rapid multi-key SCDynamicStore bursts during AP roaming
+                    # Coalesce rapid multi-key SCDynamicStore bursts during AP roaming / DHCP / CaptiveNetwork
                     if self._stop_event.wait(0.25):
                         break
                 else:
                     delay = _compute_wifi_poll_interval(info)
-                    if self._wait_wifi_cycle(delay, since_seq=cycle_seq):
+                    if self._wait_wifi_cycle(delay, since_seq=cycle_seq, since_event_seq=last_event_seq):
                         break
         finally:
             if obs is not None:
@@ -2038,6 +2297,13 @@ class DesktopController:
 
     def _apply_wifi_chip(self, info: Dict[str, Any]) -> None:
         ssid = str((info or {}).get("ssid") or "").strip()
+        if not ssid and str((info or {}).get("security") or "").strip().upper() == "NONE":
+            try:
+                is_open, inferred_ssid, _ = self._detect_open_wifi_fn(info)
+                if is_open and inferred_ssid:
+                    ssid = inferred_ssid
+            except Exception:
+                pass
         on_campus = is_campus_ssid(ssid)
         bssid = str((info or {}).get("bssid") or "").strip().lower()
         room_now = ""
@@ -2090,6 +2356,12 @@ class DesktopController:
         self._prewarm_seq += 1
         self._hydrated_user = ""
         self._last_today.clear()
+        self._srun_auth_failed_creds = None
+        self._srun_last_attempt_at = 0.0
+        self._srun_last_ok_key = ("", "")
+        self._srun_last_ok_at = 0.0
+        self._wifi_auth_needed = False
+        self._wifi_auth_error = ""
 
     def _build_today_view(
         self,
@@ -2133,31 +2405,71 @@ class DesktopController:
         }
 
     def _hud_loop(self) -> None:
-        while not self._stop_event.is_set():
-            with self._wifi_cond:
-                while not self._stop_event.is_set() and not self._window_visible:
-                    self._wifi_cond.wait()
-            if self._stop_event.is_set():
-                break
-            room = self._hud_target_room()
+        obs: Optional[Any] = None
+        if self._wifi_observer_cls is not None:
             try:
-                snap = self._hud_telemetry_fn(room, sync_enabled=self._sync_on)
+                obs = self._wifi_observer_cls(lambda: self._notify_wifi_changed(os_event=True))
+                if obs.start():
+                    self._wifi_observer = obs
+                else:
+                    obs = None
             except Exception:
-                snap = None
-            if isinstance(snap, dict) and not self._stop_event.is_set():
-                self._apply_wifi_chip(snap)
-                next_hud = {
-                    "kind": str(snap.get("kind") or "neutral"),
-                    "headline": str(snap.get("headline") or "Live Wi-Fi telemetry"),
-                    "detail": str(snap.get("detail") or ""),
-                    "showUnlock": bool(snap.get("redacted")) and bool(snap.get("on_campus")) and (sys.platform == "darwin"),
-                }
-                with self._cond:
-                    if next_hud != self._hud_snap:
-                        self._hud_snap = next_hud
-                        self._emit_locked()
-            if self._wait_wifi_cycle(3.0):
-                break
+                obs = None
+        last_event_seq = 0
+        try:
+            while not self._stop_event.is_set():
+                with self._wifi_cond:
+                    while (
+                        not self._stop_event.is_set()
+                        and not self._window_visible
+                        and self._wifi_event_seq == last_event_seq
+                    ):
+                        self._wifi_cond.wait()
+                    cycle_seq = self._wifi_refresh_seq
+                    cur_event_seq = self._wifi_event_seq
+                    visible_now = self._window_visible
+                if self._stop_event.is_set():
+                    break
+                from_os_event = cur_event_seq != last_event_seq
+                last_event_seq = cur_event_seq
+                if not visible_now:
+                    try:
+                        info = self._wifi_info_fn()
+                    except Exception:
+                        info = {}
+                    self._apply_wifi_chip(info)
+                    self._schedule_auto_srun_login(info, from_os_event=from_os_event)
+                    if self._stop_event.wait(0.25):
+                        break
+                    continue
+                room = self._hud_target_room()
+                try:
+                    snap = self._hud_telemetry_fn(room, sync_enabled=self._sync_on)
+                except Exception:
+                    snap = None
+                if isinstance(snap, dict) and not self._stop_event.is_set():
+                    self._apply_wifi_chip(snap)
+                    self._schedule_auto_srun_login(snap, from_os_event=from_os_event)
+                    next_hud = {
+                        "kind": str(snap.get("kind") or "neutral"),
+                        "headline": str(snap.get("headline") or "Live Wi-Fi telemetry"),
+                        "detail": str(snap.get("detail") or ""),
+                        "showUnlock": bool(snap.get("redacted")) and bool(snap.get("on_campus")) and (sys.platform == "darwin"),
+                    }
+                    with self._cond:
+                        if next_hud != self._hud_snap:
+                            self._hud_snap = next_hud
+                            self._emit_locked()
+                if self._wait_wifi_cycle(3.0, since_seq=cycle_seq, since_event_seq=last_event_seq):
+                    break
+        finally:
+            if obs is not None:
+                try:
+                    obs.stop()
+                except Exception:
+                    pass
+                if self._wifi_observer is obs:
+                    self._wifi_observer = None
 
     def show_login(
         self,
@@ -2176,6 +2488,7 @@ class DesktopController:
         priority = clean_prefill or str(previous_user or saved_u or "").strip().upper()
         if priority and priority in saved:
             saved = [priority] + [a for a in saved if a != priority]
+        wifi_accts_map = {a: self._has_custom_wifi_pw_for(a) for a in saved}
         with self._cond:
             self._startup_update_gate = False
             self._active_req_id += 1
@@ -2215,6 +2528,7 @@ class DesktopController:
                 "prefillUser": clean_prefill,
                 "focusPassword": bool(focus_password),
                 "savedAccounts": saved,
+                "wifiAccounts": wifi_accts_map,
                 "activeAccount": self._active_user_cache if self._active_user_cache in saved else "",
                 "canGoBack": can_go_back,
                 "chooserMode": use_chooser,
@@ -2490,6 +2804,8 @@ class DesktopController:
                     runner_extra["fast_verify"] = True
                 if ssid_hint and _supports_kwarg(self._checkin_runner, "preferred_ssid"):
                     runner_extra["preferred_ssid"] = ssid_hint
+                if _supports_kwarg(self._checkin_runner, "wifi_password"):
+                    runner_extra["wifi_password"] = self._get_active_wifi_password(username, password)
                 outcome, wifi = self._checkin_runner(
                     username,
                     password,
@@ -2731,11 +3047,18 @@ class DesktopController:
                         except Exception:
                             pass
             finally:
+                should_check_srun = False
                 with self._cond:
                     if req_id == self._active_req_id:
                         self._checkin_in_flight = False
+                        should_check_srun = (
+                            not self._stop_event.is_set()
+                            and not (self._view.get("screen") == "error" and self._view.get("isAuthError"))
+                        )
                         self._cond.notify_all()
                         self._maybe_start_auto_restart_countdown_locked()
+                if should_check_srun:
+                    self._schedule_auto_srun_login(None, from_os_event=False)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -3295,6 +3618,8 @@ class DesktopController:
         if action in ("login_save", "update_password"):
             u = str(payload.get("username") or "").strip().upper()
             p = str(payload.get("password") or "")
+            wifi_p = str(payload.get("wifiPassword") or "")
+            clear_wifi_p = bool(payload.get("clearWifiPassword", False))
             if not u or not p:
                 err_txt = "Enter Student ID and password." if action == "login_save" else "Enter password."
                 if action == "login_save":
@@ -3305,6 +3630,10 @@ class DesktopController:
                 return {"ok": False, "error": err_txt}
             try:
                 self._save_creds(u, p)
+                if wifi_p:
+                    self._save_wifi_pw(u, wifi_p)
+                elif clear_wifi_p:
+                    self._save_wifi_pw(u, "")
             except Exception as exc:
                 err_txt = f"Could not save credentials: {exc}"
                 with self._cond:
@@ -3312,6 +3641,7 @@ class DesktopController:
                         self._view["error"] = err_txt
                         self._emit_locked()
                 return {"ok": False, "error": err_txt}
+            self._invalidate_wifi_pw_cache(u)
             self._refresh_account_cache()
             with self._cond:
                 self._reset_account_session_locked()
@@ -3322,6 +3652,31 @@ class DesktopController:
             self._hydrate_offline_cache(u)
             self.start_checkin()
             return {"ok": True}
+
+        if action == "save_wifi_password":
+            u = str(payload.get("username") or self._active_user_cache or "").strip().upper()
+            wp = str(payload.get("wifiPassword") or "")
+            if not u:
+                return {"ok": False, "error": "Sign in to an account first."}
+            try:
+                self._save_wifi_pw(u, wp)
+            except Exception as exc:
+                return {"ok": False, "error": f"Could not save Wi-Fi password: {exc}"}
+            self._invalidate_wifi_pw_cache(u)
+            with self._cond:
+                self._srun_auth_failed_creds = None
+                self._srun_last_attempt_at = 0.0
+                self._srun_last_ok_key = ("", "")
+                self._srun_last_ok_at = 0.0
+                self._wifi_auth_needed = False
+                self._wifi_auth_error = ""
+                if self._view.get("screen") == "login":
+                    wmap = dict(self._view.get("wifiAccounts") or {})
+                    wmap[u] = bool(wp)
+                    self._view["wifiAccounts"] = wmap
+                self._emit_locked()
+            self._schedule_auto_srun_login(None, from_os_event=True, force_check=True)
+            return {"ok": True, "hasWifiPassword": bool(wp)}
 
         if action == "switch_account_open":
             saved_u, _ = self._refresh_account_cache()
@@ -3403,6 +3758,7 @@ class DesktopController:
                     prev_user = self._previous_user
                     had_prev = self._previous_view is not None
                 self._remove_account(acct)
+                self._invalidate_wifi_pw_cache(acct)
                 try:
                     self._clear_schedule_cache(acct)
                 except Exception:

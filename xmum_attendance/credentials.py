@@ -17,6 +17,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from ._platform import app_data_path, atomic_write_json, run_cmd
 
 KEYCHAIN_SERVICE = "xmum-attendance"
+WIFI_KEYCHAIN_SERVICE = "xmum-attendance-wifi"
 _KEYCHAIN_B64_PREFIX = "xmum-b64:"
 _ACCT_RE = re.compile(r'"acct"<blob>="([^"]+)"')
 _SCHEDULE_CACHE_LOCK = threading.Lock()
@@ -956,7 +957,13 @@ def _read_windows_store(w_target: Path) -> tuple[str, Dict[str, str]]:
         return "", {}
 
 
-def _write_windows_store(w_target: Path, active: str, accounts: Dict[str, str]) -> Path:
+def _write_windows_store(
+    w_target: Path,
+    active: str,
+    accounts: Dict[str, str],
+    *,
+    wifi_accounts_enc: Optional[Dict[str, str]] = None,
+) -> Path:
     clean_accounts = {str(k).strip().upper(): str(v) for k, v in accounts.items() if str(k).strip() and v}
     if not clean_accounts:
         if w_target.exists():
@@ -965,14 +972,52 @@ def _write_windows_store(w_target: Path, active: str, accounts: Dict[str, str]) 
     active_u = str(active or "").strip().upper()
     if active_u not in clean_accounts:
         active_u = next(iter(clean_accounts))
+    preserved_wifi: Dict[str, str] = {}
+    if wifi_accounts_enc is not None:
+        preserved_wifi = {
+            str(k).strip().upper(): str(v)
+            for k, v in wifi_accounts_enc.items()
+            if str(k).strip().upper() in clean_accounts and v
+        }
+    elif w_target.is_file():
+        try:
+            raw_prev = json.loads(w_target.read_text(encoding="utf-8"))
+            if isinstance(raw_prev, dict) and isinstance(raw_prev.get("wifi_accounts"), dict):
+                preserved_wifi = {
+                    str(k).strip().upper(): str(v)
+                    for k, v in raw_prev["wifi_accounts"].items()
+                    if str(k).strip().upper() in clean_accounts and v
+                }
+        except Exception:
+            preserved_wifi = {}
     enc_map = {u: _dpapi_protect(pw) for u, pw in clean_accounts.items()}
-    payload = {
+    payload: Dict[str, Any] = {
         "active": active_u,
         "accounts": enc_map,
         "username": active_u,
         "password_dpapi": enc_map[active_u],
     }
+    if preserved_wifi:
+        payload["wifi_accounts"] = preserved_wifi
     return atomic_write_json(w_target, payload, platform="win32")
+
+
+def _read_posix_wifi_map(p_target: Path) -> Dict[str, str]:
+    parsed = _parse_env_file(p_target)
+    out: Dict[str, str] = {}
+    raw_multi = parsed.get("XMUM_WIFI_PASSWORDS_JSON")
+    if raw_multi:
+        try:
+            loaded = json.loads(raw_multi)
+            if isinstance(loaded, dict):
+                for k, v in loaded.items():
+                    u = str(k or "").strip().upper()
+                    pw = str(v or "")
+                    if u and pw:
+                        out[u] = pw
+        except Exception:
+            pass
+    return out
 
 
 def _read_posix_store(p_target: Path) -> tuple[str, Dict[str, str]]:
@@ -999,7 +1044,13 @@ def _read_posix_store(p_target: Path) -> tuple[str, Dict[str, str]]:
     return active_u, accounts
 
 
-def _write_posix_store(p_target: Path, active: str, accounts: Dict[str, str]) -> Path:
+def _write_posix_store(
+    p_target: Path,
+    active: str,
+    accounts: Dict[str, str],
+    *,
+    wifi_accounts: Optional[Dict[str, str]] = None,
+) -> Path:
     clean_accounts = {str(k).strip().upper(): str(v) for k, v in accounts.items() if str(k).strip() and v}
     if not clean_accounts:
         if p_target.exists():
@@ -1008,6 +1059,15 @@ def _write_posix_store(p_target: Path, active: str, accounts: Dict[str, str]) ->
     active_u = str(active or "").strip().upper()
     if active_u not in clean_accounts:
         active_u = next(iter(clean_accounts))
+    preserved_wifi = (
+        {
+            str(k).strip().upper(): str(v)
+            for k, v in wifi_accounts.items()
+            if str(k).strip().upper() in clean_accounts and v
+        }
+        if wifi_accounts is not None
+        else {u: pw for u, pw in _read_posix_wifi_map(p_target).items() if u in clean_accounts}
+    )
     p_target.parent.mkdir(parents=True, exist_ok=True)
     lines = [
         "# Local XMUM Attendance credentials (stored locally, chmod 600)",
@@ -1016,6 +1076,8 @@ def _write_posix_store(p_target: Path, active: str, accounts: Dict[str, str]) ->
     ]
     if len(clean_accounts) > 1:
         lines.append(f"XMUM_ACCOUNTS_JSON={json.dumps(json.dumps(clean_accounts))}")
+    if preserved_wifi:
+        lines.append(f"XMUM_WIFI_PASSWORDS_JSON={json.dumps(json.dumps(preserved_wifi))}")
     payload = "\n".join(lines) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=f".{p_target.name}.", dir=str(p_target.parent))
     try:
@@ -1394,6 +1456,7 @@ def remove_saved_account(
     if plat == "darwin" and should_use_kc:
         try:
             _keychain_delete(account=clean_u, run_fn=security_run_fn)
+            _keychain_delete(service=WIFI_KEYCHAIN_SERVICE, account=clean_u, run_fn=security_run_fn)
         except Exception:
             pass
         idx_path = _resolve_accounts_path(accounts_path=accounts_path, posix_path=posix_path, platform=plat)
@@ -1425,6 +1488,7 @@ def clear_credentials(
     if plat == "darwin" and should_use_kc:
         try:
             _keychain_delete(run_fn=security_run_fn)
+            _keychain_delete(service=WIFI_KEYCHAIN_SERVICE, run_fn=security_run_fn)
         except Exception:
             pass
     idx_path = _resolve_accounts_path(accounts_path=accounts_path, posix_path=posix_path, platform=plat)
@@ -1439,6 +1503,197 @@ def clear_credentials(
             pass
     if win_path is None and posix_path is None:
         clear_portal_session(None, platform=plat)
+
+
+def save_wifi_password(
+    username: str,
+    wifi_password: str,
+    *,
+    platform: Optional[str] = None,
+    win_path: Optional[Path] = None,
+    posix_path: Optional[Path] = None,
+    use_keychain: Optional[bool] = None,
+    security_run_fn: Optional[Callable[..., tuple[int, str, str]]] = None,
+) -> bool:
+    """Save (or clear when blank) an optional separate Campus Wi-Fi / Srun password for ``username``."""
+    clean_u = str(username or "").strip().upper()
+    if not clean_u:
+        return False
+    clean_wp = str(wifi_password or "").replace("\r", "").replace("\n", "")
+    if not clean_wp:
+        clear_wifi_password(
+            clean_u,
+            platform=platform,
+            win_path=win_path,
+            posix_path=posix_path,
+            use_keychain=use_keychain,
+            security_run_fn=security_run_fn,
+        )
+        return True
+
+    plat = platform or sys.platform
+    if plat == "win32":
+        w_target = win_path or default_windows_cred_path()
+        active_u, accounts = _read_windows_store(w_target)
+        if not accounts or clean_u not in accounts:
+            return False
+        wifi_enc: Dict[str, str] = {}
+        try:
+            raw = json.loads(w_target.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("wifi_accounts"), dict):
+                wifi_enc = {str(k).strip().upper(): str(v) for k, v in raw["wifi_accounts"].items() if v}
+        except Exception:
+            pass
+        wifi_enc[clean_u] = _dpapi_protect(clean_wp)
+        _write_windows_store(w_target, active_u or clean_u, accounts, wifi_accounts_enc=wifi_enc)
+        return True
+
+    should_use_kc = (posix_path is None) if use_keychain is None else bool(use_keychain)
+    if plat == "darwin" and should_use_kc:
+        try:
+            if _keychain_save(clean_u, clean_wp, service=WIFI_KEYCHAIN_SERVICE, run_fn=security_run_fn):
+                return True
+        except Exception:
+            pass
+
+    p_target = posix_path or default_posix_cred_path()
+    active_u, accounts = _read_posix_store(p_target)
+    if not accounts or clean_u not in accounts:
+        return False
+    wifi_map = _read_posix_wifi_map(p_target)
+    wifi_map[clean_u] = clean_wp
+    _write_posix_store(p_target, active_u or clean_u, accounts, wifi_accounts=wifi_map)
+    return True
+
+
+def clear_wifi_password(
+    username: Optional[str] = None,
+    *,
+    platform: Optional[str] = None,
+    win_path: Optional[Path] = None,
+    posix_path: Optional[Path] = None,
+    use_keychain: Optional[bool] = None,
+    security_run_fn: Optional[Callable[..., tuple[int, str, str]]] = None,
+) -> None:
+    """Remove a separate Campus Wi-Fi password for ``username`` (or all users when None)."""
+    clean_u = str(username or "").strip().upper()
+    plat = platform or sys.platform
+    if plat == "win32":
+        w_target = win_path or default_windows_cred_path()
+        if not w_target.is_file():
+            return
+        active_u, accounts = _read_windows_store(w_target)
+        if not accounts:
+            return
+        wifi_enc: Dict[str, str] = {}
+        if clean_u:
+            try:
+                raw = json.loads(w_target.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and isinstance(raw.get("wifi_accounts"), dict):
+                    wifi_enc = {
+                        str(k).strip().upper(): str(v)
+                        for k, v in raw["wifi_accounts"].items()
+                        if str(k).strip().upper() != clean_u and v
+                    }
+            except Exception:
+                wifi_enc = {}
+        _write_windows_store(w_target, active_u, accounts, wifi_accounts_enc=wifi_enc)
+        return
+
+    should_use_kc = (posix_path is None) if use_keychain is None else bool(use_keychain)
+    if plat == "darwin" and should_use_kc:
+        try:
+            _keychain_delete(service=WIFI_KEYCHAIN_SERVICE, account=clean_u or None, run_fn=security_run_fn)
+        except Exception:
+            pass
+
+    p_target = posix_path or default_posix_cred_path()
+    if p_target.is_file():
+        active_u, accounts = _read_posix_store(p_target)
+        if accounts:
+            wifi_map = {u: pw for u, pw in _read_posix_wifi_map(p_target).items() if clean_u and u != clean_u}
+            _write_posix_store(p_target, active_u, accounts, wifi_accounts=wifi_map)
+
+
+def load_wifi_password(
+    username: str,
+    cas_password: str = "",
+    *,
+    env: Optional[Dict[str, str]] = None,
+    platform: Optional[str] = None,
+    win_path: Optional[Path] = None,
+    posix_path: Optional[Path] = None,
+    use_keychain: Optional[bool] = None,
+    security_run_fn: Optional[Callable[..., tuple[int, str, str]]] = None,
+) -> str:
+    """Return custom Campus Wi-Fi / Srun password for ``username``, or fall back to ``cas_password``."""
+    env_map = env if env is not None else os.environ
+    env_wp = str(env_map.get("XMUM_WIFI_PASSWORD") or "").strip("\r\n")
+    if env_wp:
+        return env_wp
+
+    clean_u = str(username or "").strip().upper()
+    if not clean_u:
+        return cas_password
+
+    plat = platform or sys.platform
+    if plat == "win32":
+        w_target = win_path or default_windows_cred_path()
+        if w_target.is_file():
+            try:
+                raw = json.loads(w_target.read_text(encoding="utf-8"))
+                wmap = raw.get("wifi_accounts") if isinstance(raw, dict) else None
+                if isinstance(wmap, dict):
+                    blob = wmap.get(clean_u)
+                    if blob:
+                        pw = _dpapi_unprotect(str(blob))
+                        if pw:
+                            return pw
+            except Exception:
+                pass
+        return cas_password
+
+    should_use_kc = (posix_path is None) if use_keychain is None else bool(use_keychain)
+    if plat == "darwin" and should_use_kc:
+        try:
+            ku, kp = _keychain_load(service=WIFI_KEYCHAIN_SERVICE, account=clean_u, run_fn=security_run_fn)
+            if ku and kp:
+                return kp
+        except Exception:
+            pass
+
+    p_target = posix_path or default_posix_cred_path()
+    if p_target.is_file():
+        pw = _read_posix_wifi_map(p_target).get(clean_u, "")
+        if pw:
+            return pw
+
+    return cas_password
+
+
+def has_custom_wifi_password(
+    username: str,
+    *,
+    env: Optional[Dict[str, str]] = None,
+    platform: Optional[str] = None,
+    win_path: Optional[Path] = None,
+    posix_path: Optional[Path] = None,
+    use_keychain: Optional[bool] = None,
+    security_run_fn: Optional[Callable[..., tuple[int, str, str]]] = None,
+) -> bool:
+    """Return True if ``username`` has a separate Campus Wi-Fi password saved."""
+    return bool(
+        load_wifi_password(
+            username,
+            cas_password="",
+            env=env,
+            platform=platform,
+            win_path=win_path,
+            posix_path=posix_path,
+            use_keychain=use_keychain,
+            security_run_fn=security_run_fn,
+        )
+    )
 
 
 _DEFAULT_PREFS: Dict[str, Any] = {

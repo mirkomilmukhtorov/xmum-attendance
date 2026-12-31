@@ -451,22 +451,14 @@ def ensure_srun_portal_login(
         }
 
     logged_out_prev = False
-    if already_online and (force_reauth or (cur_user and cur_user.upper() != clean_user.upper())):
-        try:
-            logout_res = srun_logout(
-                cur_user or clean_user,
-                ip=cur_ip,
-                ac_id=ac_id,
-                base_url=base_url,
-                timeout=timeout,
-                get_fn=get_fn,
-                sleep_fn=sleep_fn,
-            )
-            logged_out_prev = bool(isinstance(logout_res, dict) and logout_res.get("ok"))
-            sleep_fn(0.5)
-        except Exception:
-            pass
+    need_switch = bool(
+        already_online and (force_reauth or (cur_user and cur_user.upper() != clean_user.upper()))
+    )
 
+    # Probe srun_login BEFORE calling srun_logout: live srun.xmu.edu.my verifies LDAP credentials
+    # first (returning E2901 on wrong password without dropping the active session, or
+    # ip_already_online_error on valid credentials). Never knock a working Wi-Fi session offline
+    # when the student's Wi-Fi/LDAP password differs from CAS.
     try:
         login_res = srun_login(
             clean_user,
@@ -481,10 +473,14 @@ def ensure_srun_portal_login(
     except Exception as exc:
         return {"ok": False, "portal_unreachable": True, "error": str(exc)}
 
-    # If the gateway still reports ip_already_online_error, force logout once and retry login
-    if not login_res.get("ok") and login_res.get("already_online_conflict") and not logged_out_prev:
+    if login_res.get("auth_failed"):
+        return login_res
+
+    # If the gateway reports ip_already_online_error (or we are switching/reauthing an active session
+    # and login did not succeed yet), log out the existing session once and complete login.
+    if not login_res.get("ok") and (login_res.get("already_online_conflict") or need_switch):
         try:
-            logout_res2 = srun_logout(
+            logout_res = srun_logout(
                 cur_user or clean_user,
                 ip=login_res.get("ip") or cur_ip,
                 ac_id=ac_id,
@@ -493,8 +489,7 @@ def ensure_srun_portal_login(
                 get_fn=get_fn,
                 sleep_fn=sleep_fn,
             )
-            if isinstance(logout_res2, dict) and logout_res2.get("ok"):
-                logged_out_prev = True
+            logged_out_prev = bool(isinstance(logout_res, dict) and logout_res.get("ok"))
             sleep_fn(0.5)
             login_res = srun_login(
                 clean_user,
@@ -513,5 +508,5 @@ def ensure_srun_portal_login(
 
     if login_res.get("ok"):
         login_res["srun_authenticated"] = True
-        login_res["reauthenticated"] = bool(logged_out_prev)
+        login_res["reauthenticated"] = bool(logged_out_prev or need_switch)
     return login_res

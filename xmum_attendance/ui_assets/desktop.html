@@ -2544,6 +2544,58 @@
       border-top: 1px solid var(--divider);
     }
 
+    .wifi-pw-section {
+      margin-top: 14px;
+      padding-top: 12px;
+      border-top: 1px solid var(--divider);
+      text-align: left;
+    }
+
+    .wifi-pw-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+
+    .wifi-pw-pill {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--neutral-bg);
+      color: var(--neutral-fg);
+    }
+
+    .wifi-pw-pill[data-tone="ok"] {
+      background: var(--success-bg);
+      color: var(--success-fg);
+    }
+
+    .wifi-pw-pill[data-tone="warn"] {
+      background: var(--warn-bg);
+      color: var(--warn-fg);
+    }
+
+    .wifi-pw-hint {
+      margin: 0 0 8px;
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.35;
+    }
+
+    .wifi-pw-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .wifi-pw-row .input-shell {
+      flex: 1 1 auto;
+      min-width: 0;
+    }
+
     .saved-list {
       display: flex;
       flex-direction: column;
@@ -3541,6 +3593,7 @@
       };
       let hudNode = null;
       let installNode = null;
+      let wifiAuthNode = null;
 
       function prefersReducedMotion() {
         return Boolean(reducedMotionQuery && reducedMotionQuery.matches);
@@ -4041,6 +4094,43 @@
         bDismiss.hidden = busy;
       }
 
+      function renderWifiAuthBanner(nextState) {
+        const show = Boolean(
+          nextState &&
+          nextState.wifiAuthNeeded &&
+          nextState.activeUser &&
+          (!nextState.view || nextState.view.screen !== "login")
+        );
+        if (!show) {
+          if (wifiAuthNode && wifiAuthNode.parentNode) wifiAuthNode.parentNode.removeChild(wifiAuthNode);
+          wifiAuthNode = null;
+          return;
+        }
+        if (!wifiAuthNode || wifiAuthNode.parentNode !== elTopStack) {
+          wifiAuthNode = document.createElement("div");
+          wifiAuthNode.className = "install-banner";
+          wifiAuthNode.id = "wifi-auth-banner";
+          wifiAuthNode.setAttribute("role", "region");
+          wifiAuthNode.setAttribute("aria-label", "Campus Wi-Fi password");
+          wifiAuthNode.innerHTML = `
+            <div class="install-banner-copy">
+              <div class="install-banner-title">Campus Wi-Fi password needed</div>
+              <div class="install-banner-note" id="wifi-auth-note"></div>
+            </div>
+            <div class="install-banner-actions">
+              <button type="button" class="btn btn-primary btn-sm" id="btn-wifi-auth-set">Set password</button>
+            </div>`;
+          wifiAuthNode.querySelector("#btn-wifi-auth-set").addEventListener("click", () => {
+            sendAction("switch_account_open");
+          });
+          elTopStack.appendChild(wifiAuthNode);
+        }
+        const nEl = wifiAuthNode.querySelector("#wifi-auth-note");
+        if (nEl) {
+          nEl.textContent = "Student Wi-Fi rejected your portal password. Set your Wi-Fi password for auto-login.";
+        }
+      }
+
       function renderTopStack(nextState) {
         const upd = nextState.update;
         if (!upd) {
@@ -4051,6 +4141,7 @@
           patchUpdateBanner(upd);
         }
         renderInstallPrompt(nextState.update ? null : nextState.installPrompt);
+        renderWifiAuthBanner(nextState);
         renderHudNode(Boolean(nextState.hudEnabled), nextState.hud);
       }
 
@@ -4385,6 +4476,8 @@
           thresholdPercent: v.thresholdPercent || 80,
           overallRate: v.overallRatePercent,
           savedKey: (v.savedAccounts || []).join(","),
+          wifiAccountsKey: JSON.stringify(v.wifiAccounts || {}),
+          wifiAuthNeeded: Boolean(nextState.wifiAuthNeeded),
           activeAccount: v.activeAccount || "",
           canGoBack: Boolean(v.canGoBack),
           chooserMode: Boolean(v.chooserMode),
@@ -4840,6 +4933,27 @@
             ? `<div class="login-topbar"><button type="button" class="back-link" id="btn-login-back">${backSvg}<span>Back</span></button></div>`
             : "";
 
+          const wifiMap = (v.wifiAccounts && typeof v.wifiAccounts === "object") ? v.wifiAccounts : {};
+          const activeHasCustomWifi = Boolean(activeAcct && wifiMap[activeAcct]);
+          const prefillHasCustomWifi = Boolean(v.prefillUser && wifiMap[String(v.prefillUser).toUpperCase()]);
+          const wifiNeedsPw = Boolean(nextState.wifiAuthNeeded);
+          const wifiSectionHtml = (chooserMode && activeAcct) ? `
+            <div class="wifi-pw-section" id="wifi-pw-section">
+              <div class="wifi-pw-head">
+                <span class="field-label" style="margin:0">Campus Wi-Fi password</span>
+                <span class="wifi-pw-pill" data-tone="${wifiNeedsPw ? "warn" : (activeHasCustomWifi ? "ok" : "neutral")}">${wifiNeedsPw ? "Update needed" : (activeHasCustomWifi ? "Custom saved" : "Same as portal")}</span>
+              </div>
+              <p class="wifi-pw-hint">${wifiNeedsPw ? "Student Wi-Fi rejected your portal password. Enter your Campus Wi-Fi password below for automatic login." : "Only needed if your Campus Wi-Fi (Student) password differs from your Academic Portal password."}</p>
+              <form id="wifi-pw-form" class="wifi-pw-row">
+                <div class="input-shell">
+                  <input id="wifi-pw-only" type="password" placeholder="${activeHasCustomWifi ? "Enter new Wi-Fi password" : "Enter Wi-Fi password"}" autocomplete="current-password" />
+                  <button type="button" class="reveal-btn" data-toggle-pw="wifi-pw-only">Show</button>
+                </div>
+                <button type="submit" class="btn btn-primary btn-sm" id="btn-save-wifi-pw">Save</button>
+                ${activeHasCustomWifi ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-reset-wifi-pw" title="Use Academic Portal password for Wi-Fi">Reset</button>` : ""}
+              </form>
+            </div>` : "";
+
           const savedHtml = saved.length > 0 ? `
             <div class="saved-section${chooserMode ? "" : " below-form"}">
               ${chooserMode ? "" : `<p class="schedule-label">Saved accounts</p>`}
@@ -4858,6 +4972,7 @@
                 }).join("")}
               </div>
               ${chooserMode ? `<button type="button" class="btn btn-secondary btn-md add-acct-btn" id="btn-toggle-add">+ Add another account</button>` : ""}
+              ${wifiSectionHtml}
             </div>` : "";
 
           const formHtml = `
@@ -4869,11 +4984,18 @@
                     <input id="login-user" type="text" value="${esc(v.prefillUser || "")}" placeholder="CST2309001" autocomplete="username" />
                   </div>
                 </div>
-                <div class="field-group" style="margin-bottom:6px">
-                  <label class="field-label" for="login-pass">Password</label>
+                <div class="field-group">
+                  <label class="field-label" for="login-pass">Academic Portal password</label>
                   <div class="input-shell">
                     <input id="login-pass" type="password" placeholder="Enter password" autocomplete="current-password" />
                     <button type="button" class="reveal-btn" data-toggle-pw="login-pass">Show</button>
+                  </div>
+                </div>
+                <div class="field-group" style="margin-bottom:6px">
+                  <label class="field-label" for="login-wifi-pass">Campus Wi-Fi password <span style="font-weight:400;color:var(--muted)">(optional)</span></label>
+                  <div class="input-shell">
+                    <input id="login-wifi-pass" type="password" placeholder="${prefillHasCustomWifi ? "Saved · leave blank to keep" : "Same as Academic Portal password"}" autocomplete="current-password" />
+                    <button type="button" class="reveal-btn" data-toggle-pw="login-wifi-pass">Show</button>
                   </div>
                 </div>
                 <div class="form-error" id="login-err">${esc(v.error || "")}</div>
@@ -4894,6 +5016,7 @@
           wirePasswordToggles(elCardBody);
           const uInp = document.getElementById("login-user");
           const pInp = document.getElementById("login-pass");
+          const wpInp = document.getElementById("login-wifi-pass");
           const errEl = document.getElementById("login-err");
           const subEl = document.getElementById("login-sub");
           const headEl = document.getElementById("login-head");
@@ -4911,6 +5034,11 @@
             if (btnToggleAdd) btnToggleAdd.hidden = true;
             if (typeof prefill === "string") uInp.value = prefill;
             pInp.value = "";
+            if (wpInp) {
+              wpInp.value = "";
+              const hasCustom = Boolean(prefill && wifiMap[String(prefill).toUpperCase()]);
+              wpInp.placeholder = hasCustom ? "Saved · leave blank to keep" : "Same as Academic Portal password";
+            }
             errEl.textContent = "";
             if (prefill) {
               if (headEl) headEl.textContent = "Update password";
@@ -4940,16 +5068,46 @@
               if (btnToggleAdd) btnToggleAdd.hidden = false;
               uInp.value = "";
               pInp.value = "";
+              if (wpInp) wpInp.value = "";
               errEl.textContent = "";
               if (headEl) headEl.textContent = v.heading || "Accounts";
               if (subEl) subEl.textContent = v.subtitle || "Select an account to sign in";
             });
           }
 
+          const wifiPwForm = document.getElementById("wifi-pw-form");
+          if (wifiPwForm) {
+            const wifiOnlyInp = document.getElementById("wifi-pw-only");
+            const btnResetWifi = document.getElementById("btn-reset-wifi-pw");
+            wifiPwForm.addEventListener("submit", async (e) => {
+              e.preventDefault();
+              const val = (wifiOnlyInp && wifiOnlyInp.value) || "";
+              if (!val) {
+                showToast("Enter Campus Wi-Fi password");
+                if (wifiOnlyInp) wifiOnlyInp.focus();
+                return;
+              }
+              const r = await sendAction("save_wifi_password", { username: activeAcct, wifiPassword: val });
+              if (r && r.ok) {
+                if (wifiOnlyInp) wifiOnlyInp.value = "";
+                showToast("Wi-Fi password saved");
+              } else {
+                showToast((r && r.error) || "Could not save Wi-Fi password");
+              }
+            });
+            if (btnResetWifi) {
+              btnResetWifi.addEventListener("click", async () => {
+                const r = await sendAction("save_wifi_password", { username: activeAcct, wifiPassword: "" });
+                if (r && r.ok) showToast("Using portal password for Wi-Fi");
+              });
+            }
+          }
+
           document.getElementById("login-form").addEventListener("submit", async (e) => {
             e.preventDefault();
             const u = (uInp.value || "").trim().toUpperCase();
             const p = pInp.value || "";
+            const wp = (wpInp && wpInp.value) || "";
             if (!u || !p) {
               errEl.textContent = "Enter Student ID and password.";
               return;
@@ -4958,7 +5116,9 @@
             const submitBtn = e.target.querySelector('button[type="submit"]');
             if (submitBtn) { submitBtn.disabled = true; submitBtn.setAttribute("aria-busy", "true"); }
             try {
-              const r = await sendAction("login_save", { username: u, password: p });
+              const payload = { username: u, password: p };
+              if (wp) payload.wifiPassword = wp;
+              const r = await sendAction("login_save", payload);
               if ((!r || !r.ok) && submitBtn) { submitBtn.disabled = false; submitBtn.removeAttribute("aria-busy"); }
             } catch {
               if (submitBtn) { submitBtn.disabled = false; submitBtn.removeAttribute("aria-busy"); }
